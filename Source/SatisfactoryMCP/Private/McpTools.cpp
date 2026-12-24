@@ -26,6 +26,7 @@
 #include "Resources/FGBuildDescriptor.h"
 #include "Resources/FGResourceDescriptor.h"
 #include "Resources/FGResourceNode.h"
+#include "Buildables/FGBuildableResourceExtractorBase.h"
 #include "FGBuildableSubsystem.h" // FNetConstructionID lives here
 #include "FGLightweightBuildableSubsystem.h"
 #include "FGGamePhaseManager.h"
@@ -398,9 +399,12 @@ namespace
 					continue;
 				}
 				TArray<FInventoryStack> Stacks;
-				if (UFGInventoryComponent* Inv = (*It)->GetStorageInventory())
+				// GetStorageInventory() AVs with drifted headers; enumerate components instead.
+				TArray<UFGInventoryComponent*> Invs;
+				(*It)->GetComponents<UFGInventoryComponent>(Invs);
+				for (UFGInventoryComponent* Inv : Invs)
 				{
-					Inv->GetInventoryStacks(Stacks, false);
+					if (Inv) Inv->GetInventoryStacks(Stacks, false);
 				}
 				if (!bIncludeEmpty && Stacks.Num() == 0)
 				{
@@ -829,16 +833,13 @@ namespace
 					const float D = FVector::Dist((*It)->GetActorLocation(), Center);
 					if (D < 1500.f)
 					{
-						TargetInv = (*It)->GetFuelInventory();
-						if (!TargetInv) TargetInv = PropInv(*It, TEXT("mFuelInventory"));
-						if (!TargetInv)
+						// NEVER call GetFuelInventory()/PropInv here: virtuals on generator
+						// subclasses AV-crash with our older headers. Components are safe.
+						TArray<UFGInventoryComponent*> Invs;
+						(*It)->GetComponents<UFGInventoryComponent>(Invs);
+						for (UFGInventoryComponent* I : Invs)
 						{
-							TArray<UFGInventoryComponent*> Invs;
-							(*It)->GetComponents<UFGInventoryComponent>(Invs);
-							for (UFGInventoryComponent* I : Invs)
-							{
-								if (I) { TargetInv = I; break; }
-							}
+							if (I) { TargetInv = I; break; }
 						}
 						if (TargetInv) break;
 					}
@@ -854,8 +855,13 @@ namespace
 					{
 						if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
 						const float D = FVector::Dist((*It)->GetActorLocation(), Center);
-						UFGInventoryComponent* SI = (*It)->GetStorageInventory();
-						if (!SI) SI = PropInv(*It, TEXT("mInventory"));
+						// GetStorageInventory()/PropInv AV with older headers: components only.
+						UFGInventoryComponent* SI = nullptr;
+						{
+							TArray<UFGInventoryComponent*> Invs;
+							(*It)->GetComponents<UFGInventoryComponent>(Invs);
+							for (UFGInventoryComponent* I : Invs) { if (I) { SI = I; break; } }
+						}
 						if (D < BestDist && SI)
 						{
 							BestDist = D;
@@ -869,11 +875,16 @@ namespace
 						{
 							if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
 							const float D = FVector::Dist((*It)->GetActorLocation(), Center);
-							if (D < 3000.f && (*It)->GetFuelInventory())
-							{
-								TargetInv = (*It)->GetFuelInventory();
-								break;
-							}
+								if (D < 3000.f)
+								{
+									TArray<UFGInventoryComponent*> Invs;
+									(*It)->GetComponents<UFGInventoryComponent>(Invs);
+									for (UFGInventoryComponent* I : Invs)
+									{
+										if (I) { TargetInv = I; break; }
+									}
+									if (TargetInv) break;
+								}
 						}
 					}
 					if (!TargetInv)
@@ -917,20 +928,12 @@ namespace
 				}
 				const AActor* Tgt = TargetInv->GetOwner();
 				const FString TgtCls = Tgt ? Tgt->GetClass()->GetName() : TEXT("?");
-				int32 DbgGen = 0, DbgSto = 0;
-				FString DbgInv;
-				AFGBuildableGeneratorFuel* NearGen = nullptr;
-				float NearD = TNumericLimits<float>::Max();
-				for (TActorIterator<AFGBuildableGeneratorFuel> It(World); It; ++It) { ++DbgGen; const float D = FVector::Dist((*It)->GetActorLocation(), FVector(NX*100.0,NY*100.0,NZ*100.0)); if (D < NearD) { NearD = D; NearGen = *It; } }
-				for (TActorIterator<AFGBuildableStorage> It(World); It; ++It) { ++DbgSto; }
-				if (NearGen)
-				{
-					TArray<UFGInventoryComponent*> Invs;
-					NearGen->GetComponents<UFGInventoryComponent>(Invs);
-					DbgInv = FString::Printf(TEXT("neargen=%s d=%.1f comps=%d"), *NearGen->GetClass()->GetName(), NearD / 100.0, Invs.Num());
-					for (UFGInventoryComponent* I : Invs) DbgInv += FString::Printf(TEXT("|%s"), *GetNameSafe(I));
-				}
-				Result = FString::Printf(TEXT("{\"item\":\"%s\",\"added\":%d,\"requested\":%d,\"target\":\"%s\",\"bStorage\":%s,\"gens\":%d,\"stor\":%d,\"dbg\":\"%s\"}"), *UFGItemDescriptor::GetItemName(Desc).ToString(), Added, Count, *TgtCls, bStorage ? TEXT("true") : TEXT("false"), DbgGen, DbgSto, *DbgInv);
+				const FString DbgInv = FString::Printf(TEXT("size=%d,begun=%d,reg=%d,items=%d"),
+					TargetInv->GetSizeLinear(),
+					Tgt && Tgt->HasActorBegunPlay() ? 1 : 0,
+					TargetInv->IsRegistered() ? 1 : 0,
+					TargetInv->GetNumItems(Desc));
+				Result = FString::Printf(TEXT("{\"item\":\"%s\",\"added\":%d,\"requested\":%d,\"target\":\"%s\",\"bStorage\":%s,\"dbg\":\"%s\"}"), *UFGItemDescriptor::GetItemName(Desc).ToString(), Added, Count, *TgtCls, bStorage ? TEXT("true") : TEXT("false"), *DbgInv);
 			}
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -1236,6 +1239,212 @@ namespace
 		return FString::Printf(TEXT("{\"built\":\"%s\",\"at\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"yaw\":%.0f,\"children\":%d,\"extraCostDeducted\":%d}"),
 			*Cls, Loc.X / 100.0, Loc.Y / 100.0, Loc.Z / 100.0,
 			bHasBuilt ? Built->GetActorRotation().Yaw : 0.f, Children.Num(), Deducted);
+	}
+
+	FMcpToolResult ToolResourceNode(const TSharedPtr<FJsonObject>& Args)
+	{
+		double X = 0, Y = 0, R = 40;
+		if (!Args->TryGetNumberField(TEXT("x"), X) || !Args->TryGetNumberField(TEXT("y"), Y))
+		{
+			return {true, TEXT("{\"error\":\"x,y required\"}")};
+		}
+		Args->TryGetNumberField(TEXT("radius_m"), R);
+		bool bClear = false, bProbe = false, bFix = false;
+		int32 FixStep = 4;
+		Args->TryGetBoolField(TEXT("clear_occupied"), bClear);
+		// probe_miner removed for release: the hologram probe loop AV-crashes the game.
+		Args->TryGetBoolField(TEXT("fix_miner"), bFix);
+		Args->TryGetNumberField(TEXT("step"), FixStep);
+
+		UWorld* World = GetGameWorld();
+		if (!World)
+		{
+			return {true, TEXT("{\"error\":\"no active game world\"}")};
+		}
+		FString Result;
+		RunOnGameThread([&World, X, Y, R, bClear, bProbe, bFix, FixStep, &Result]()
+		{
+			const FVector Center(X * 100.0, Y * 100.0, -4500.0);
+			AFGResourceNodeBase* N = nullptr;
+			double BestD = 1e9;
+			for (TActorIterator<AFGResourceNodeBase> It(World); It; ++It)
+			{
+				AFGResourceNodeBase* C = *It;
+				if (!C || !IsValid(C)) continue;
+				const double D = FVector::DistSquared(C->GetActorLocation(), Center);
+				if (D < BestD) { BestD = D; N = C; }
+			}
+			if (!N || BestD > (R * 100.0) * (R * 100.0))
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"no resource node within %.0f m\"}"), R);
+				return;
+			}
+			bool bOcc = false;
+			UE_LOG(LogTemp, Warning, TEXT("MCPFIX p1 node=%s"), *GetNameSafe(N));
+			for (TFieldIterator<FBoolProperty> Bit(N->GetClass()); Bit; ++Bit)
+			{
+				if (FCString::Stricmp(*Bit->GetName(), TEXT("mIsOccupied")) == 0)
+				{
+					bOcc = Bit->GetPropertyValue_InContainer(N);
+					if (bClear && bOcc)
+					{
+						const bool bFalse = false;
+						Bit->SetPropertyValue_InContainer(N, bFalse);
+						bOcc = false;
+					}
+					break;
+				}
+			}
+			FString FixInfo = TEXT("null");
+			if (bFix)
+			{
+				AFGBuildableResourceExtractorBase* Miner = nullptr;
+				double MD = 1e9;
+				for (TActorIterator<AFGBuildableResourceExtractorBase> It(World); It; ++It)
+				{
+					AFGBuildableResourceExtractorBase* M = *It;
+					if (!M || !IsValid(M)) continue;
+					const double D = FVector::DistSquared(M->GetActorLocation(), N->GetActorLocation());
+					if (D < MD) { MD = D; Miner = M; }
+				}
+				UE_LOG(LogTemp, Warning, TEXT("MCPFIX p2 miner=%s md=%.0f"), *GetNameSafe(Miner), MD);
+				if (!Miner || MD > 2500.0 * 2500.0)
+				{
+					FixInfo = TEXT("{\"error\":\"no extractor within 25 m\"}");
+				}
+				else
+				{
+					// Property-offset experiments failed (FindFProperty reads vtable-region garbage
+					// on this runtime build; writing through it would corrupt memory). Use the
+					// vanilla claim path only: SetResourceNode takes a plain AFGResourceNode*
+					// (no interface types anywhere) and does assign + claim + OnExtractableResourceSet.
+					AFGResourceNode* RN = Cast<AFGResourceNode>(N);
+					if (!RN)
+					{
+						FixInfo = FString::Printf(TEXT("{\"error\":\"node %s is not AFGResourceNode\"}"), *GetNameSafe(N->GetClass()));
+					}
+					else
+					{
+						// step 5 = read-only diagnostic: dump every object property whose name
+						// mentions Extract/Resource with owner class, offset and raw pointer.
+						// No dereference anywhere (garbage pointers must never be touched).
+						if (FixStep == 5)
+						{
+							FString Dump = TEXT("[");
+							bool bFirst = true;
+							for (TFieldIterator<FProperty> P(Miner->GetClass(), EFieldIteratorFlags::IncludeSuper); P; ++P)
+							{
+								FProperty* Prop = *P;
+								FObjectProperty* OP2 = CastField<FObjectProperty>(Prop);
+								if (!OP2) continue;
+								FString PN = Prop->GetName();
+								if (!PN.Contains(TEXT("Extract")) && !PN.Contains(TEXT("Resource"))) continue;
+								UObject* Raw = OP2->GetObjectPropertyValue(Miner);
+								if (!bFirst) Dump += TEXT(",");
+								bFirst = false;
+								Dump += FString::Printf(TEXT("{\"name\":\"%s\",\"owner\":\"%s\",\"off\":%u,\"raw\":\"%p\"}"),
+									*PN, *GetNameSafe(Prop->GetOwnerClass()), Prop->GetOffset_ForInternal(), Raw);
+							}
+							Dump += TEXT("]");
+							UE_LOG(LogTemp, Warning, TEXT("MCPFIX step5 dump: %s"), *Dump);
+							FixInfo = Dump;
+						}
+						else
+						{
+							// NEVER call N->SetIsOccupied() on BP_ResourceDeposit_C: it AV-crashes
+							// the game (verified twice). SetResourceNode claims the node internally.
+							Miner->SetResourceNode(RN);
+							UE_LOG(LogTemp, Warning, TEXT("MCPFIX p6 SetResourceNode done"));
+						FixInfo = FString::Printf(TEXT("{\"miner\":\"%s\",\"step\":%d,\"at\":{\"x\":%.1f,\"y\":%.1f},\"claimed\":true}"),
+							*GetNameSafe(Miner->GetClass()), FixStep,
+							Miner->GetActorLocation().X / 100.0, Miner->GetActorLocation().Y / 100.0);
+						}
+					}
+				}
+			}
+			FString SnapInfo = TEXT("null");
+			FString Dqs = TEXT("\"\"");
+			FString HoloAt = TEXT("{}");
+			if (bProbe)
+			{
+				TSubclassOf<UFGRecipe> Recipe = nullptr;
+				FString ProductName;
+				TArray<FString> Near;
+				if (!ResolveBuildRecipe(TEXT("Miner"), Recipe, ProductName, Near))
+				{
+					Result = FString::Printf(TEXT("{\"error\":\"miner recipe not found\",\"occupied\":%s}"), bOcc ? TEXT("true") : TEXT("false"));
+					return;
+				}
+				APlayerController* PC = World->GetFirstPlayerController();
+				AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+				AFGHologram* H = AFGHologram::SpawnHologramFromRecipe(Recipe, Char ? (AActor*)Char : (AActor*)World->GetWorldSettings(), N->GetActorLocation(), Char);
+				if (H)
+				{
+					FVector NodeLoc = N->GetActorLocation();
+					FHitResult NodeHit;
+					bool bReal = false;
+					const FVector NUp = NodeLoc + FVector(0, 0, 2000.0);
+					const FVector NDn = NodeLoc - FVector(0, 0, 3000.0);
+					FCollisionQueryParams NP(FName(TEXT("McpNodeTrace2")));
+					for (ECollisionChannel Ch : { ECC_Visibility, ECC_WorldStatic, ECC_GameTraceChannel1 })
+					{
+						if (World->LineTraceSingleByChannel(NodeHit, NUp, NDn, Ch, NP) && NodeHit.GetActor() == N)
+						{
+							bReal = true;
+							break;
+						}
+					}
+					if (!bReal)
+					{
+						NodeLoc.Z += 150.0;
+						NodeHit = MakePointHit(NodeLoc, N, FVector::UpVector);
+						TArray<UActorComponent*> Comps;
+						N->GetComponents(Comps);
+						for (UActorComponent* C : Comps)
+						{
+							if (UPrimitiveComponent* P = Cast<UPrimitiveComponent>(C)) { NodeHit.Component = P; break; }
+						}
+					}
+					H->PreHologramPlacement(NodeHit, false);
+					const bool bSnap = H->TrySnapToActor(NodeHit);
+					H->SetHologramLocationAndRotation(NodeHit);
+					H->UpdateHologramPlacement(NodeHit);
+					H->UpdateHologramPlacement(NodeHit);
+					if (!H->HasActorBegunPlay()) { H->DispatchBeginPlay(); }
+					APlayerController* PC2 = World->GetFirstPlayerController();
+					AFGCharacterPlayer* Char2 = PC2 ? Cast<AFGCharacterPlayer>(PC2->GetPawn()) : nullptr;
+					UFGInventoryComponent* Inv2 = Char2 ? Char2->GetInventory() : nullptr;
+					for (int32 t = 0; t < 30; ++t) { H->Tick(0.05f); }
+					H->ValidatePlacementAndCost(Inv2);
+					UObject* SnapObj = nullptr;
+					for (TFieldIterator<FInterfaceProperty> Iit(H->GetClass()); Iit; ++Iit)
+					{
+						if (FCString::Stricmp(*Iit->GetName(), TEXT("mSnappedExtractableResource")) == 0)
+						{
+							const FScriptInterface* SI = Iit->GetPropertyValuePtr(H);
+							if (SI) { SnapObj = SI->GetObject(); }
+							break;
+						}
+					}
+					const FVector HL = H->GetActorLocation();
+					SnapInfo = FString::Printf(TEXT("{\"snapRet\":%s,\"realHit\":%s,\"obj\":\"%s\"}"),
+						bSnap ? TEXT("true") : TEXT("false"), bReal ? TEXT("true") : TEXT("false"),
+						SnapObj ? *SnapObj->GetClass()->GetName() : TEXT("NULL"));
+					Dqs = FString(TEXT("\"")) + HoloDisqualifierText(H) + FString(TEXT("\""));
+					HoloAt = FString::Printf(TEXT("{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f}"), HL.X / 100.0, HL.Y / 100.0, HL.Z / 100.0);
+					H->Destroy();
+				}
+				else
+				{
+					SnapInfo = TEXT("{\"error\":\"hologram spawn failed\"}");
+				}
+			}
+			const FVector NL = N->GetActorLocation();
+			Result = FString::Printf(TEXT("{\"node\":\"%s\",\"at\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"occupied\":%s,\"fix\":%s,\"snapped\":%s,\"disqualifiers\":%s,\"holoAt\":%s}"),
+				*GetNameSafe(N->GetClass()), NL.X / 100.0, NL.Y / 100.0, NL.Z / 100.0,
+				bOcc ? TEXT("true") : TEXT("false"), *FixInfo, *SnapInfo, *Dqs, *HoloAt);
+		});
+		return {false, Result};
 	}
 
 	FMcpToolResult ToolBuild(const TSharedPtr<FJsonObject>& Args)
@@ -1892,6 +2101,125 @@ namespace
 			}
 			Result = FString::Printf(TEXT("{\"built\":\"Build_PowerLine\",\"at\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"sameCircuit\":true,\"a\":%s,\"b\":%s}"),
 				WL.X / 100.0, WL.Y / 100.0, WL.Z / 100.0, *AInfo, *BInfo);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
+	FMcpToolResult ToolWireChain(const TSharedPtr<FJsonObject>& Args)
+	{
+		double AX = 0, AY = 0, AZ = 0, BX = 0, BY = 0, BZ = 0, RA = 4.0, RB = 4.0, Spacing = 25.0;
+		if (!Args->TryGetNumberField(TEXT("x1"), AX) || !Args->TryGetNumberField(TEXT("y1"), AY) || !Args->TryGetNumberField(TEXT("z1"), AZ) ||
+			!Args->TryGetNumberField(TEXT("x2"), BX) || !Args->TryGetNumberField(TEXT("y2"), BY) || !Args->TryGetNumberField(TEXT("z2"), BZ))
+			return FMcpToolResult{true, TEXT("{\"error\":\"x1,y1,z1,x2,y2,z2 (meters) required\"}")};
+		Args->TryGetNumberField(TEXT("r1"), RA);
+		Args->TryGetNumberField(TEXT("r2"), RB);
+		Args->TryGetNumberField(TEXT("spacing_m"), Spacing);
+		UWorld* World = GetGameWorld();
+		if (!World) return FMcpToolResult{true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, AX, AY, AZ, BX, BY, BZ, RA, RB, Spacing, &Result]()
+		{
+			const FVector A(AX * 100.0, AY * 100.0, AZ * 100.0);
+			const FVector B(BX * 100.0, BY * 100.0, BZ * 100.0);
+			FString AInfo, BInfo;
+			UFGPowerConnectionComponent* CompA = FindPowerConnectorNear(World, A, RA * 100.0, AInfo);
+			UFGPowerConnectionComponent* CompB = FindPowerConnectorNear(World, B, RB * 100.0, BInfo);
+			if (!CompA || !CompB)
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"power connector not found\",\"a\":%s,\"b\":%s}"),
+					CompA ? *AInfo : TEXT("null"), CompB ? *BInfo : TEXT("null"));
+				return;
+			}
+			TArray<FString> NearNames;
+			UClass* PoleCls = FindClassByPattern(AFGBuildablePowerPole::StaticClass(), TEXT("Pole"), NearNames);
+			if (!PoleCls)
+			{
+				static const TCHAR* Paths[] = {
+					TEXT("/Game/FactoryGame/Buildable/Factory/PowerPole/PowerPole_01.PowerPole_01_C"),
+					TEXT("/Game/FactoryGame/Buildable/Factory/PowerPole/Build_PowerPole.Build_PowerPole_C"),
+					TEXT("/Game/FactoryGame/Buildable/Factory/PowerPole/PowerPole1.PowerPole1_C"),
+					TEXT("/Game/FactoryGame/Buildable/Factory/PowerPole/SmallPowerPole.SmallPowerPole_C"),
+				};
+				for (const TCHAR* P : Paths)
+				{
+					PoleCls = StaticLoadClass(AFGBuildablePowerPole::StaticClass(), nullptr, P);
+					if (PoleCls) break;
+				}
+			}
+			if (!PoleCls)
+			{
+				FString Ns; for (const FString& N : NearNames) Ns += N + TEXT("|");
+				Result = FString::Printf(TEXT("{\"error\":\"power pole class not found\",\"near\":\"%s\"}"), *Ns);
+				return;
+			}
+			auto CircuitOf = [](UFGPowerConnectionComponent* C) -> UObject*
+			{
+				UObject* Circ = nullptr;
+				if (UFunction* F = C->FindFunction(FName(TEXT("GetPowerCircuit")))) C->ProcessEvent(F, &Circ);
+				return Circ;
+			};
+			UClass* WireCls = FindClassByPattern(AFGBuildableWire::StaticClass(), TEXT("PowerLine"), NearNames);
+			if (!WireCls)
+				WireCls = StaticLoadClass(AFGBuildableWire::StaticClass(), nullptr,
+					TEXT("/Game/FactoryGame/Buildable/Factory/PowerLine/Build_PowerLine.Build_PowerLine_C"));
+			if (!WireCls) { Result = TEXT("{\"error\":\"wire class not found\"}"); return; }
+			auto ConnectPair = [&](UFGPowerConnectionComponent* Ca, UFGPowerConnectionComponent* Cb) -> bool
+			{
+				const FVector P0 = Ca->GetComponentLocation();
+				const FVector P1 = Cb->GetComponentLocation();
+				FTransform WT;
+				WT.SetTranslation((P0 + P1) * 0.5);
+				WT.SetRotation((P1 - P0).GetSafeNormal().ToOrientationQuat());
+				AFGBuildableWire* Wire = World->SpawnActorDeferred<AFGBuildableWire>(WireCls, WT, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+				if (!Wire) return false;
+				UGameplayStatics::FinishSpawningActor(Wire, WT);
+				if (!Wire->Connect(Ca, Cb)) { Wire->Destroy(); return false; }
+				return true;
+			};
+			const FVector P0 = CompA->GetComponentLocation();
+			const FVector P1 = CompB->GetComponentLocation();
+			const double Len = FVector::Dist(P0, P1);
+			const double StepU = FMath::Max(600.0, Spacing * 100.0);
+			const int32 N = FMath::Max(0, FMath::CeilToInt(Len / StepU) - 1);
+			UFGPowerConnectionComponent* Prev = CompA;
+			int32 Poles = 0, Wires = 0;
+			for (int32 i = 1; i <= N; ++i)
+			{
+				const double T = (double)i / (double)(N + 1);
+				const FVector MP = P0 + (P1 - P0) * T;
+				FString TmpInfo;
+				UFGPowerConnectionComponent* Cur = FindPowerConnectorNear(World, MP, 400.0, TmpInfo);
+				if (!Cur)
+				{
+					FHitResult Hit;
+					FCollisionQueryParams Q(SCENE_QUERY_STAT(McpChainZ), false);
+					const FVector S(MP.X, MP.Y, MP.Z + 5000.0), E(MP.X, MP.Y, MP.Z - 5000.0);
+					double GZ = MP.Z;
+					if (World->LineTraceSingleByChannel(Hit, S, E, ECC_WorldStatic, Q)) GZ = Hit.ImpactPoint.Z;
+					FTransform PT(FRotator(0.0, (P1 - P0).Rotation().Yaw, 0.0), FVector(MP.X, MP.Y, GZ));
+					AFGBuildablePowerPole* Pole = World->SpawnActorDeferred<AFGBuildablePowerPole>(
+						PoleCls, PT, nullptr, nullptr, ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+					if (!Pole) { Result = FString::Printf(TEXT("{\"error\":\"pole spawn failed at step %d\"}"), i); return; }
+					UGameplayStatics::FinishSpawningActor(Pole, PT);
+					Poles++;
+					const FVector Top = Pole->GetActorLocation() + FVector(0, 0, 500.0);
+					Cur = FindPowerConnectorNear(World, Top, 900.0, TmpInfo);
+					if (!Cur)
+					{
+						Pole->Destroy();
+						Result = FString::Printf(TEXT("{\"error\":\"pole has no connector at step %d\",\"poleClass\":\"%s\"}"), i, *PoleCls->GetName());
+						return;
+					}
+				}
+				if (!ConnectPair(Prev, Cur)) { Result = FString::Printf(TEXT("{\"error\":\"wire failed at step %d\"}"), i); return; }
+				Wires++;
+				Prev = Cur;
+			}
+			if (!ConnectPair(Prev, CompB)) { Result = TEXT("{\"error\":\"final wire failed\"}"); return; }
+			Wires++;
+			const bool bSame = CircuitOf(CompA) && CircuitOf(CompA) == CircuitOf(CompB);
+			Result = FString::Printf(TEXT("{\"poles\":%d,\"wires\":%d,\"sameCircuit\":%s,\"poleClass\":\"%s\",\"a\":%s,\"b\":%s}"),
+				Poles, Wires, bSame ? TEXT("true") : TEXT("false"), *PoleCls->GetName(), *AInfo, *BInfo);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -2804,9 +3132,9 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_buildables_summary","description":"Histogram of all built objects grouped by class name, sorted by count.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters). Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
-	{"name":"list_storages","description":"Storage containers with contents (item names, counts). Args: limit (default 25), include_empty (bool), near_x/near_y/near_z + radius_m filter.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"},"include_empty":{"type":"boolean"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"}}}},
 	{"name":"set_recipe","description":"Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z","product"]}},
 	{"name":"get_ground_z","description":"Terrain/building surface Z (meters) at x,y via down-ward trace. Args: x,y (meters).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}},
+	{"name":"resource_node","description":"Inspect nearest resource node: occupied flag, fix_miner assigns the node to a nearby spawned miner (vanilla SetResourceNode path). Args: x, y (meters), radius_m (default 40), clear_occupied (bool), fix_miner (bool), step (int, diagnostics).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius_m":{"type":"number"},"clear_occupied":{"type":"boolean"},"fix_miner":{"type":"boolean"}},"required":["x","y"]}},
 	{"name":"get_resource_nodes","description":"Resource nodes: resource name, purity (Impure/Normal/Pure), location in meters. Args: limit (default 60).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
 	{"name":"list_recipes","description":"Game crafting/build recipes (products + ingredients with display names; buildable recipes marked with hologram class). Args: item (substring filter on product names, e.g. 'conveyor'), limit (default 40).","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"limit":{"type":"integer"}}}},
 	{"name":"teleport_player","description":"Teleport the player to x,y,z in meters.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"]}},
@@ -2825,6 +3153,7 @@ FString FMcpTools::GetToolsListJson()
 )json";
 	static const TCHAR* ToolsJsonB = LR"json(
 	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
+	{"name":"wire_chain","description":"Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"},"spacing_m":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output). Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
 	{"name":"power_check","description":"Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle). Args: near_x,near_y,radius_m.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
 	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
@@ -2884,6 +3213,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	{
 		return ToolListStorages(Args);
 	}
+	if (ToolName == TEXT("resource_node"))
+	{
+		return ToolResourceNode(Args);
+	}
 	if (ToolName == TEXT("get_resource_nodes"))
 	{
 		return ToolResourceNodes(Args);
@@ -2910,6 +3243,8 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 		return ToolPowerCheck(Args);
 	if (ToolName == TEXT("wire"))
 		return ToolWire(Args);
+	if (ToolName == TEXT("wire_chain"))
+		return ToolWireChain(Args);
 	if (ToolName == TEXT("get_machine_status"))
 	{
 		return ToolMachineStatus(Args);
