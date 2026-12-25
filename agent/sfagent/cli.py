@@ -9,6 +9,13 @@
               [--knowledge knowledge.sqlite3] [--max-steps 40] [--log run.jsonl]
       Run the agent against one or more MCP servers. The first --server is the game.
       Tokens: --token NAME=TOKEN or --token-file PATH (applies to the first server).
+
+  sfagent crew --bot Rusty --bot Sparky=ollama/<model> --model anthropic/<model> [server options as for run]
+      Spawn bot teammates and let them take orders from in-game chat. A bot can name
+      its own model (NAME=MODEL); others use --model.
+
+  sfagent say "Rusty, build an iron ingot line" [--as Steve] [server options]
+      Post a chat message (handy with the pretend game, where there's no game window).
 """
 
 from __future__ import annotations
@@ -35,14 +42,7 @@ def _cmd_pretend(args) -> int:
     return 0
 
 
-def _cmd_run(args) -> int:
-    from .llm import LiteLLMChat
-    from .loop import Agent
-
-    model = args.model or os.environ.get("SFAGENT_MODEL")
-    if not model:
-        print("set --model or SFAGENT_MODEL (a LiteLLM model string)", file=sys.stderr)
-        return 2
+def _servers(args) -> list[McpServer]:
     tokens = dict(t.split("=", 1) for t in args.token)
     servers = []
     for i, spec in enumerate(args.server or ["game=http://127.0.0.1:8898/mcp"]):
@@ -51,24 +51,77 @@ def _cmd_run(args) -> int:
         if token is None and i == 0 and args.token_file:
             token = Path(args.token_file).read_text(encoding="utf-8").strip()
         servers.append(McpServer(name, HttpTransport(url, token)).connect())
+    return servers
+
+
+def _show(e):
+    who = f"{e['bot']} " if e.get("bot") else ""
+    if e["event"] == "tool":
+        print(f"  {who}[{e['step']}] {e['name']}({json.dumps(e['args'])[:120]}) -> {'ERROR ' if e['error'] else ''}{e['result'][:160]}")
+    elif e["event"] == "model" and e.get("content"):
+        print(f"{who}[{e['step']}] {e['content'][:300]}")
+    elif e["event"] == "chat":
+        print(f"<{e['bot']}> {e['text']}")
+
+
+def _cmd_run(args) -> int:
+    from .llm import LiteLLMChat
+    from .loop import Agent
+
+    model = args.model or os.environ.get("SFAGENT_MODEL")
+    if not model:
+        print("set --model or SFAGENT_MODEL (a LiteLLM model string)", file=sys.stderr)
+        return 2
+    servers = _servers(args)
     knowledge = None
     if args.knowledge:
         from .knowledge import KnowledgeStore
 
         knowledge = KnowledgeStore(args.knowledge)
 
-    def show(e):
-        if e["event"] == "tool":
-            print(f"  [{e['step']}] {e['name']}({json.dumps(e['args'])[:120]}) -> {'ERROR ' if e['error'] else ''}{e['result'][:160]}")
-        elif e["event"] == "model" and e.get("content"):
-            print(f"[{e['step']}] {e['content'][:300]}")
-
     agent = Agent(ToolRouter(servers), LiteLLMChat(model, api_base=args.api_base), args.goal,
                   knowledge=knowledge, creative=not args.survival, allow=set(args.allow),
-                  max_steps=args.max_steps, log_path=args.log, on_event=show)
+                  max_steps=args.max_steps, log_path=args.log, on_event=_show)
     result = agent.run()
     print(json.dumps(result.__dict__, indent=2))
     return 0 if result.success else 1
+
+
+def _cmd_crew(args) -> int:
+    from .crew import Crew
+    from .llm import LiteLLMChat
+
+    models = {}
+    for spec in args.bot:
+        name, _, m = spec.partition("=")
+        m = m or args.model or os.environ.get("SFAGENT_MODEL")
+        if not m:
+            print(f"no model for {name}: use --model or {name}=MODEL", file=sys.stderr)
+            return 2
+        models[name] = LiteLLMChat(m, api_base=args.api_base)
+    crew = Crew(ToolRouter(_servers(args)), models, on_event=_show,
+                agent_kwargs={"creative": not args.survival, "allow": set(args.allow), "max_steps": args.max_steps,
+                              "log_path": args.log})
+    crew.ensure_bots()
+    print(f"crew ready: {', '.join(models)}. Talk to them in game chat, e.g. \"{next(iter(models))}, build an iron ingot line\".")
+    try:
+        crew.start()
+    except KeyboardInterrupt:
+        crew.shutdown()
+    return 0
+
+
+def _cmd_say(args) -> int:
+    router = ToolRouter(_servers(args))
+    r = router.call("send_chat_message", {"sender": args.as_, "text": args.text})
+    print(r.text)
+    return 1 if r.is_error else 0
+
+
+def _server_args(r) -> None:
+    r.add_argument("--server", action="append", help="NAME=URL, repeatable; first is the game")
+    r.add_argument("--token", action="append", default=[], help="NAME=TOKEN")
+    r.add_argument("--token-file", default=None)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -84,17 +137,30 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--goal", required=True)
     r.add_argument("--model", default=None)
     r.add_argument("--api-base", default=None, help="custom OpenAI-compatible endpoint")
-    r.add_argument("--server", action="append", help="NAME=URL, repeatable; first is the game")
-    r.add_argument("--token", action="append", default=[], help="NAME=TOKEN")
-    r.add_argument("--token-file", default=None)
+    _server_args(r)
     r.add_argument("--survival", action="store_true", help="deny give_item, teleport and similar")
     r.add_argument("--allow", action="append", default=[], help="allow a tool that is denied by default, e.g. dismantle")
     r.add_argument("--knowledge", default=None)
     r.add_argument("--max-steps", type=int, default=40)
     r.add_argument("--log", default=None)
 
+    c = sub.add_parser("crew")
+    c.add_argument("--bot", action="append", required=True, help="NAME or NAME=MODEL, repeatable")
+    c.add_argument("--model", default=None)
+    c.add_argument("--api-base", default=None)
+    _server_args(c)
+    c.add_argument("--survival", action="store_true")
+    c.add_argument("--allow", action="append", default=[])
+    c.add_argument("--max-steps", type=int, default=40)
+    c.add_argument("--log", default=None)
+
+    sy = sub.add_parser("say")
+    sy.add_argument("text")
+    sy.add_argument("--as", dest="as_", default="Player")
+    _server_args(sy)
+
     args = p.parse_args(argv)
-    return _cmd_pretend(args) if args.cmd == "pretend-game" else _cmd_run(args)
+    return {"pretend-game": _cmd_pretend, "run": _cmd_run, "crew": _cmd_crew, "say": _cmd_say}[args.cmd](args)
 
 
 if __name__ == "__main__":

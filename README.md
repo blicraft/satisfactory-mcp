@@ -72,11 +72,13 @@ Source/SatisfactoryMCP/
 ```
 agent/                     — Python side: the sfagent package
   sfagent/loop.py          — agent loop for any LLM (LiteLLM), budgets, guardrails, JSONL log
+  sfagent/crew.py          — bot teammates that take orders from in-game chat, one agent per bot
   sfagent/mcp_client.py    — MCP client and multi-server router
   sfagent/fakegame/        — pretend game that serves this mod's tools for testing without Satisfactory
   sfagent/knowledge/       — schema, SQLite store, YouTube transcript and Gemini ingestion, LLM extraction, CLI
-  tests/                   — 26 pytest tests
+  tests/                   — 32 pytest tests
 docs/YOUTUBE_LEARNING.md   — how video learning works and why it is grounding, not training
+docs/COMPANIONS.md         — bot teammates: design, proposed companion tools, and the C++ work still to do
 ```
 
 ## License

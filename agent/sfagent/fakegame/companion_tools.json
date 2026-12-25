@@ -1,0 +1,17 @@
+{
+ "note": "Proposed companion API for bot teammates. The pretend game implements it; the C++ mod does not yet. See docs/COMPANIONS.md.",
+ "bot_param": {"type": "string", "description": "Name of the bot teammate acting. Builds, costs, reach and area claims then apply to that bot instead of the player."},
+ "tools_taking_bot": ["build", "build_many", "build_belt", "wire", "wire_chain", "set_recipe", "dismantle", "give_item"],
+ "tools": [
+  {"name": "spawn_bot", "description": "(companion API) Add a bot teammate with its own body and inventory at x,y,z (meters). Args: name, x, y, z.", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}, "required": ["name", "x", "y", "z"]}},
+  {"name": "list_bots", "description": "(companion API) All bot teammates: name, position (meters), moving or idle, current task.", "inputSchema": {"type": "object", "properties": {}}},
+  {"name": "bot_state", "description": "(companion API) One bot's position, destination, inventory, task and claims. Args: bot.", "inputSchema": {"type": "object", "properties": {"bot": {"type": "string"}}, "required": ["bot"]}},
+  {"name": "bot_move", "description": "(companion API) Walk a bot to x,y,z (meters). Returns distance and estimated seconds; the bot keeps walking while time passes. A bot can build within 30 m of where it stands. Args: bot, x, y, z.", "inputSchema": {"type": "object", "properties": {"bot": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}}, "required": ["bot", "x", "y", "z"]}},
+  {"name": "bot_set_task", "description": "(companion API) Set the short task line shown above a bot and in list_bots. Args: bot, task.", "inputSchema": {"type": "object", "properties": {"bot": {"type": "string"}, "task": {"type": "string"}}, "required": ["bot", "task"]}},
+  {"name": "claim_area", "description": "(companion API) Reserve a circle of the map for a bot's job so other bots don't build there. Fails if it overlaps another bot's claim. Args: bot, x, y, radius_m (default 25, max 80), purpose.", "inputSchema": {"type": "object", "properties": {"bot": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"}, "radius_m": {"type": "number"}, "purpose": {"type": "string"}}, "required": ["bot", "x", "y"]}},
+  {"name": "release_area", "description": "(companion API) Give up a claim when the job is done. Args: bot, claim_id.", "inputSchema": {"type": "object", "properties": {"bot": {"type": "string"}, "claim_id": {"type": "integer"}}, "required": ["bot", "claim_id"]}},
+  {"name": "list_claims", "description": "(companion API) All current area claims: id, bot, center, radius, purpose.", "inputSchema": {"type": "object", "properties": {}}},
+  {"name": "get_chat_messages", "description": "Chat messages after since_id, oldest first: id, sender, text, worldTimeSeconds. Args: since_id (default 0), limit (default 50).", "inputSchema": {"type": "object", "properties": {"since_id": {"type": "integer"}, "limit": {"type": "integer"}}}},
+  {"name": "send_chat_message", "description": "Post a chat message that every player sees. Args: sender (a bot name), text.", "inputSchema": {"type": "object", "properties": {"sender": {"type": "string"}, "text": {"type": "string"}}, "required": ["sender", "text"]}}
+ ]
+}

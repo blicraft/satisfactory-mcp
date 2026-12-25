@@ -27,7 +27,7 @@ def test_tools_match_mod_schemas():
     w = frozen_world()
     names = [t["name"] for t in w.tools_list()]
     assert "build" in names and "build_belt" in names and "get_machine_status" in names
-    assert len(names) == 30
+    assert len(names) == 40  # 30 from the mod + 10 proposed companion tools
     err, r = call(w, "list_trains")
     assert err and "does not implement" in r["error"]
     err, r = call(w, "no_such_tool")
@@ -142,7 +142,7 @@ def http_game():
 def test_http_client_round_trip(http_game):
     world, url, token = http_game
     s = McpServer("game", HttpTransport(url, token)).connect()
-    assert s.is_pretend and len(s.tools) == 30
+    assert s.is_pretend and len(s.tools) == 40
     r = s.call("get_player_state", {})
     assert not r.is_error and json.loads(r.text)["positionMeters"]["z"] == 10.0
     r = s.call("build", {"query": "Smelter", "x": 1, "y": 1, "z": 10, "dry_run": True})

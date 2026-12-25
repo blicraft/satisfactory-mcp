@@ -12,6 +12,11 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
   tools: `finish`, `wait`, `search_knowledge`. Guardrails: `dismantle` is off
   unless allowed, and `--survival` hides give_item, teleport and similar.
   Every step is logged to a JSONL file if you pass `--log`.
+- `sfagent/crew.py`: **bot teammates**. Watches in-game chat, turns messages
+  like "Rusty, build an iron ingot line" into jobs, and runs one agent per bot
+  (each can use a different model). "Team, ..." goes to a free bot;
+  "Rusty, status" and "Rusty, stop" are answered directly. See
+  [../docs/COMPANIONS.md](../docs/COMPANIONS.md).
 - `sfagent/mcp_client.py`: a small MCP client for the mod's HTTP JSON-RPC
   endpoint, and a router that combines several servers (for example the game
   plus a Satisfactory Modeler bridge; clashing tool names get a prefix).
@@ -22,7 +27,9 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
   small simulation: resource nodes, miners, smelters, constructors, storage,
   belts, power lines with a 100 m reach, a fueled coal generator near spawn,
   build costs, clearance checks and dry runs. 20 of the mod's 30 tools work;
-  the rest return an error. Rates are the standard early-game ones; build costs
+  the rest return an error. It also implements the proposed companion tools
+  (bots with bodies, inventories, walking, area claims, and chat), which the
+  C++ mod doesn't have yet. Rates are the standard early-game ones; build costs
   are approximate. It is a stand-in for testing, not a model of the game.
 - `sfagent/knowledge/`: what the bot learns from videos you pick. See
   [../docs/YOUTUBE_LEARNING.md](../docs/YOUTUBE_LEARNING.md).
@@ -32,12 +39,19 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
 ```bash
 cd agent
 python -m pip install -e '.[dev]'
-python -m pytest                         # 26 tests, no game or API key needed
+python -m pytest                         # 32 tests, no game or API key needed
 
 sfagent pretend-game --port 8898 --token demo &
 export ANTHROPIC_API_KEY=...             # or OPENAI_API_KEY, or run Ollama locally
 sfagent run --model anthropic/<model> --token game=demo \
   --goal "Build a working iron ingot line and confirm ingots reach storage" --log run.jsonl
+```
+
+Bot teammates taking chat orders:
+
+```bash
+sfagent crew --bot Rusty --bot Sparky --model anthropic/<model> --token game=demo &
+sfagent say "Rusty, build an iron ingot line" --as Steve --token game=demo
 ```
 
 ## With the real game (Creative save)

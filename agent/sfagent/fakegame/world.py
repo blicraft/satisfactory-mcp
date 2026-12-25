@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Callable
 
 TOOLS_FILE = Path(__file__).with_name("mod_tools.json")
+COMPANION_FILE = Path(__file__).with_name("companion_tools.json")
 
 # Tools the pretend game implements. Everything else in mod_tools.json returns an error.
 IMPLEMENTED = {
@@ -24,7 +25,13 @@ IMPLEMENTED = {
     "find_buildables", "get_player_inventory", "set_recipe", "get_ground_z",
     "get_resource_nodes", "list_recipes", "teleport_player", "give_item", "build",
     "build_many", "build_belt", "wire", "wire_chain", "get_machine_status", "power_check", "dismantle",
+    # companion API (proposed for the mod, see docs/COMPANIONS.md)
+    "spawn_bot", "list_bots", "bot_state", "bot_move", "bot_set_task", "claim_area", "release_area",
+    "list_claims", "get_chat_messages", "send_chat_message",
 }
+BOT_REACH_M = 30.0
+BOT_SPEED_MPS = 8.0
+MAX_CLAIM_M = 80.0
 
 PURITY_RATE = {"Impure": 30.0, "Normal": 60.0, "Pure": 120.0}  # Miner Mk.1, items/min
 BELT_RATE = {"Build_ConveyorBeltMk1_C": 60.0}
@@ -82,6 +89,36 @@ def _dist(a: tuple[float, float, float], b: tuple[float, float, float]) -> float
 
 
 @dataclass
+class Bot:
+    name: str
+    pos: tuple[float, float, float]
+    target: tuple[float, float, float] | None = None
+    task: str = "idle"
+    inventory: dict[str, int] = field(default_factory=dict)
+
+
+@dataclass
+class Claim:
+    id: int
+    bot: str
+    x: float
+    y: float
+    radius: float
+    purpose: str = ""
+
+
+def _load_tools() -> list[dict[str, Any]]:
+    tools = json.loads(TOOLS_FILE.read_text(encoding="utf-8"))
+    comp = json.loads(COMPANION_FILE.read_text(encoding="utf-8"))
+    for t in tools:
+        if t["name"] in comp["tools_taking_bot"]:
+            schema = json.loads(json.dumps(t["inputSchema"]))
+            schema.setdefault("properties", {})["bot"] = comp["bot_param"]
+            t["inputSchema"] = schema
+    return tools + comp["tools"]
+
+
+@dataclass
 class Connector:
     owner: "Thing"
     direction: str  # "in" | "out"
@@ -113,7 +150,11 @@ class FakeWorld:
         self._clock = clock or (lambda: (time.monotonic() - self._t0) * speed)
         self._last_sim = 0.0
         self.extra_seconds = 0.0
-        self.tools = [t for t in json.loads(TOOLS_FILE.read_text(encoding="utf-8"))]
+        self.tools = _load_tools()
+        self.bots: dict[str, Bot] = {}
+        self.claims: list[Claim] = []
+        self._next_claim = 1
+        self.chat: list[dict[str, Any]] = []
         self.player = (0.0, 0.0, 10.0)
         self.inventory: dict[str, int] = {
             "Portable Miner": 4, "Iron Plate": 200, "Iron Rod": 100, "Wire": 200, "Concrete": 100,
@@ -180,6 +221,36 @@ class FakeWorld:
     def _pos(self, a: dict[str, Any], px: str = "x", py: str = "y", pz: str = "z") -> tuple[float, float, float]:
         return float(a[px]), float(a[py]), float(a.get(pz, self.player[2]))
 
+    # ---------- bots ----------
+
+    def _bot(self, a: dict[str, Any]) -> Bot | None:
+        name = a.get("bot")
+        if not name:
+            return None
+        if name not in self.bots:
+            raise ValueError(f"no bot named {name!r}; spawn_bot first")
+        return self.bots[name]
+
+    def _inv(self, bot: Bot | None) -> dict[str, int]:
+        return bot.inventory if bot else self.inventory
+
+    def _rules(self, bot: Bot | None, pos) -> list[str]:
+        """Reach and claim rules for a bot acting at pos. The human player is never blocked by claims."""
+        if bot is None:
+            return []
+        reasons = []
+        if math.dist(bot.pos[:2], pos[:2]) > BOT_REACH_M:
+            reasons.append(f"{bot.name} is {math.dist(bot.pos[:2], pos[:2]):.0f} m away; walk within {BOT_REACH_M:.0f} m first")
+        for c in self.claims:
+            if c.bot != bot.name and math.dist((c.x, c.y), pos[:2]) <= c.radius:
+                reasons.append(f"inside {c.bot}'s claimed area (claim {c.id}: {c.purpose or 'no purpose given'})")
+        return reasons
+
+    def say(self, sender: str, text: str) -> dict[str, Any]:
+        msg = {"id": len(self.chat) + 1, "sender": sender, "text": text, "worldTimeSeconds": round(self.now(), 1)}
+        self.chat.append(msg)
+        return msg
+
     # ---------- simulation ----------
 
     def _root(self, i: int) -> int:
@@ -202,6 +273,14 @@ class FakeWorld:
         now = self.now()
         dt = max(0.0, now - self._last_sim)
         self._last_sim = now
+        for b in self.bots.values():
+            if b.target:
+                d = math.dist(b.pos, b.target)
+                step = BOT_SPEED_MPS * dt
+                if step >= d:
+                    b.pos, b.target = b.target, None
+                else:
+                    b.pos = tuple(p + (q - p) * step / d for p, q in zip(b.pos, b.target))
         rates: dict[int, dict[str, float]] = {}  # thing id -> output items/min
         inflow: dict[int, dict[str, float]] = {}
 
@@ -262,8 +341,10 @@ class FakeWorld:
 
     def t_give_item(self, a):
         item, count = str(a["item"]), max(1, min(10000, int(a.get("count", 1))))
-        self.inventory[item] = self.inventory.get(item, 0) + count
-        return {"item": item, "added": count, "requested": count, "target": "player", "bStorage": False}
+        bot = self._bot(a)
+        inv = self._inv(bot)
+        inv[item] = inv.get(item, 0) + count
+        return {"item": item, "added": count, "requested": count, "target": bot.name if bot else "player", "bStorage": False}
 
     def t_get_ground_z(self, a):
         return {"groundZ_m": 10.0}
@@ -320,8 +401,9 @@ class FakeWorld:
             out.append(self._summary_item(t))
         return {"totalMatches": len(out), "items": out[: int(a.get("limit", 50))]}
 
-    def _check_place(self, kind: Kind, pos) -> tuple[list[str], dict[str, Any] | None]:
-        reasons: list[str] = []
+    def _check_place(self, kind: Kind, pos, bot: Bot | None = None) -> tuple[list[str], dict[str, Any] | None]:
+        reasons: list[str] = self._rules(bot, pos)
+        inv = self._inv(bot)
         node = None
         for t in self._machines():
             if _dist(t.pos, pos) < CLEARANCE_M:
@@ -333,7 +415,7 @@ class FakeWorld:
                 reasons.append("Must be placed on a free resource node")
             else:
                 node = free[0]
-        missing = [f"{i} ({self.inventory.get(i, 0)}/{c})" for i, c in kind.cost.items() if self.inventory.get(i, 0) < c]
+        missing = [f"{i} ({inv.get(i, 0)}/{c})" for i, c in kind.cost.items() if inv.get(i, 0) < c]
         if missing:
             reasons.append("Not enough materials: " + ", ".join(missing))
         return reasons, node
@@ -348,15 +430,17 @@ class FakeWorld:
             near = [n for n in self.nodes if _dist((n["x"], n["y"], n["z"]), pos) <= MINER_NODE_RADIUS_M]
             if near:
                 pos = (near[0]["x"], near[0]["y"], near[0]["z"])
-        reasons, node = self._check_place(kind, pos)
+        bot = self._bot(a)
+        reasons, node = self._check_place(kind, pos, bot)
         at = {"x": round(pos[0], 2), "y": round(pos[1], 2), "z": round(pos[2], 2)}
         if a.get("dry_run"):
             return {"dryRun": True, "valid": not reasons, "reasons": "; ".join(reasons), "at": at}
         if reasons:
             return {"error": "placement rejected by game rules", "holoClass": kind.cls.replace("Build_", "Holo_"),
                     "reasons": "; ".join(reasons)}
+        inv = self._inv(bot)
         for i, c in kind.cost.items():
-            self.inventory[i] -= c
+            inv[i] -= c
         t = self._place(kind, pos, float(a.get("yaw", 0)))
         if node:
             node["occupied"] = True
@@ -367,6 +451,8 @@ class FakeWorld:
         results = []
         built = failed = 0
         for item in a["items"]:
+            if a.get("bot") and "bot" not in item:
+                item = {**item, "bot": a["bot"]}
             _, text = self.call("build", item)
             r = json.loads(text)
             results.append(r)
@@ -401,16 +487,21 @@ class FakeWorld:
         if not out_c or not in_c:
             return {"error": "connector not found", "fromOutput": self._conn_info(out_c, frm),
                     "toInput": self._conn_info(in_c, to)}
+        bot = self._bot(a)
+        inv = self._inv(bot)
+        rules = self._rules(bot, out_c.pos) + [r for r in self._rules(bot, in_c.pos) if "claimed" in r]
+        if rules:
+            return {"error": "belt placement did not complete", "reasons": "; ".join(dict.fromkeys(rules))}
         length = _dist(out_c.pos, in_c.pos)
         cost = max(1, math.ceil(length / 4.0))
-        if self.inventory.get("Iron Plate", 0) < cost:
-            return {"error": "belt placement did not complete", "reasons": f"Not enough materials: Iron Plate ({self.inventory.get('Iron Plate', 0)}/{cost})"}
+        if inv.get("Iron Plate", 0) < cost:
+            return {"error": "belt placement did not complete", "reasons": f"Not enough materials: Iron Plate ({inv.get('Iron Plate', 0)}/{cost})"}
         mid = tuple((p + q) / 2 for p, q in zip(out_c.pos, in_c.pos))
         at = {"x": round(mid[0], 1), "y": round(mid[1], 1), "z": round(mid[2], 1)}
         if a.get("dry_run"):
             return {"dryRun": True, "valid": True, "reasons": "", "at": at}
         a_info, b_info = self._conn_info(out_c, frm), self._conn_info(in_c, to)
-        self.inventory["Iron Plate"] -= cost
+        inv["Iron Plate"] -= cost
         belt = self._place(BELT_KIND, mid)
         belt.src, belt.dst = out_c, in_c
         out_c.belt = in_c.belt = belt
@@ -441,9 +532,10 @@ class FakeWorld:
         r1, r2 = self._root(t1.id), self._root(t2.id)
         if r1 == r2:
             return {"alreadyConnected": True, "a": info(t1, p1), "b": info(t2, p2)}
-        if self.inventory.get("Wire", 0) < 1:
+        inv = self._inv(self._bot(a))
+        if inv.get("Wire", 0) < 1:
             return {"error": "wire connect failed", "reasons": "Not enough materials: Wire"}
-        self.inventory["Wire"] -= 1
+        inv["Wire"] -= 1
         self.circuits[r2] = r1
         mid = tuple((p + q) / 2 for p, q in zip(t1.socket, t2.socket))
         return {"built": "Build_PowerLine", "at": {"x": round(mid[0], 1), "y": round(mid[1], 1), "z": round(mid[2], 1)},
@@ -487,6 +579,9 @@ class FakeWorld:
         if not cands:
             return {"error": f"no factory within {radius:.0f} m"}
         t = min(cands, key=lambda m: _dist(m.pos, pos))
+        rules = self._rules(self._bot(a), t.pos)
+        if rules:
+            return {"error": "; ".join(rules)}
         options = [n for n, (cls, _, _) in RECIPES.items() if cls == t.kind.cls]
         if not options:
             return {"error": "nearest is not a manufacturer", "class": t.kind.cls}
@@ -555,6 +650,10 @@ class FakeWorld:
         if not cands:
             return {"error": f"nothing to dismantle within {radius:.0f} m"}
         t = min(cands, key=lambda m: _dist(m.pos, pos))
+        bot = self._bot(a)
+        rules = self._rules(bot, t.pos)
+        if rules:
+            return {"error": "; ".join(rules)}
         if a.get("apply") is False:
             return {"target": t.kind.cls, "distance_m": round(_dist(t.pos, pos), 1), "apply": False}
         for c in t.conns:
@@ -566,8 +665,9 @@ class FakeWorld:
             t.node["occupied"] = False
         if t in self.things:
             self.things.remove(t)
+        inv = self._inv(bot)
         for i, c in t.kind.cost.items():
-            self.inventory[i] = self.inventory.get(i, 0) + c
+            inv[i] = inv.get(i, 0) + c
         return {"dismantled": t.kind.cls, "gone": True}
 
     def _remove_belt(self, belt: Thing) -> None:
@@ -576,3 +676,91 @@ class FakeWorld:
                 c.belt = None
         if belt in self.things:
             self.things.remove(belt)
+
+    # ---------- companion API ----------
+
+    def t_spawn_bot(self, a):
+        name = str(a["name"]).strip()
+        if not name or name in self.bots:
+            return {"error": f"bot name {name!r} is empty or taken"}
+        pos = self._pos(a)
+        # A starter kit so a bot can build an early line; give_item with bot adds more.
+        kit = {"Portable Miner": 2, "Iron Plate": 60, "Iron Rod": 30, "Wire": 60, "Concrete": 30,
+               "Reinforced Iron Plate": 6, "Cable": 30}
+        self.bots[name] = Bot(name, pos, inventory=dict(kit))
+        self.say(name, f"{name} here, ready to help.")
+        return {"spawned": name, "at": dict(zip("xyz", pos))}
+
+    def _bot_json(self, b: Bot) -> dict[str, Any]:
+        return {"name": b.name, "positionMeters": {k: round(v, 1) for k, v in zip("xyz", b.pos)},
+                "moving": b.target is not None, "task": b.task}
+
+    def t_list_bots(self, a):
+        return {"bots": [self._bot_json(b) for b in self.bots.values()]}
+
+    def t_bot_state(self, a):
+        b = self._bot(a)
+        if b is None:
+            return {"error": "bot is required"}
+        j = self._bot_json(b)
+        j["destination"] = None if not b.target else {k: round(v, 1) for k, v in zip("xyz", b.target)}
+        j["inventory"] = [{"item": k, "count": v} for k, v in sorted(b.inventory.items()) if v > 0]
+        j["claims"] = [c.__dict__ for c in self.claims if c.bot == b.name]
+        j["reach_m"] = BOT_REACH_M
+        return j
+
+    def t_bot_move(self, a):
+        b = self._bot(a)
+        if b is None:
+            return {"error": "bot is required"}
+        target = self._pos(a)
+        b.target = target
+        d = math.dist(b.pos, target)
+        return {"moving": b.name, "distance_m": round(d, 1), "etaSeconds": round(d / BOT_SPEED_MPS, 1)}
+
+    def t_bot_set_task(self, a):
+        b = self._bot(a)
+        if b is None:
+            return {"error": "bot is required"}
+        b.task = str(a["task"])[:120]
+        return {"bot": b.name, "task": b.task}
+
+    def t_claim_area(self, a):
+        b = self._bot(a)
+        if b is None:
+            return {"error": "bot is required"}
+        x, y = float(a["x"]), float(a["y"])
+        r = max(5.0, min(float(a.get("radius_m", 25)), MAX_CLAIM_M))
+        for c in self.claims:
+            if c.bot != b.name and math.dist((c.x, c.y), (x, y)) < c.radius + r:
+                return {"error": f"overlaps {c.bot}'s claim {c.id} ({c.purpose or 'no purpose given'})",
+                        "claim": c.__dict__}
+        c = Claim(self._next_claim, b.name, x, y, r, str(a.get("purpose", ""))[:120])
+        self._next_claim += 1
+        self.claims.append(c)
+        return {"claimed": c.__dict__}
+
+    def t_release_area(self, a):
+        b = self._bot(a)
+        cid = int(a["claim_id"])
+        for c in self.claims:
+            if c.id == cid:
+                if b is None or c.bot != b.name:
+                    return {"error": f"claim {cid} belongs to {c.bot}"}
+                self.claims.remove(c)
+                return {"released": cid}
+        return {"error": f"no claim {cid}"}
+
+    def t_list_claims(self, a):
+        return {"claims": [c.__dict__ for c in self.claims]}
+
+    def t_get_chat_messages(self, a):
+        since = int(a.get("since_id", 0))
+        msgs = [m for m in self.chat if m["id"] > since][: int(a.get("limit", 50))]
+        return {"messages": msgs, "lastId": self.chat[-1]["id"] if self.chat else 0}
+
+    def t_send_chat_message(self, a):
+        text = str(a["text"]).strip()[:500]
+        if not text:
+            return {"error": "empty message"}
+        return {"sent": self.say(str(a.get("sender") or "bot")[:40], text)}

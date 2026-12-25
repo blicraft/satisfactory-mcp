@@ -22,6 +22,17 @@ SURVIVAL_DENIED = {
     "lightweight_convert", "lightweight_remove",
 }
 ALWAYS_ASK = {"dismantle"}
+BOT_DENIED = {"teleport_player", "spawn_bot"}  # a bot never moves the human or adds teammates
+BOT_ARG_BY_TOOL = {"send_chat_message": "sender"}  # tools that name the actor with another field
+
+BOT_PROMPT = """You are {bot}, a bot teammate working alongside the human player in the same world.
+You have your own body and inventory; the game applies your reach, costs and area claims automatically.
+- Before building, claim_area around the job site (so other bots stay out), walk there with bot_move,
+  and wait for the walk to finish. You can only build within your reach of where you stand.
+- Keep your task line short and current with bot_set_task.
+- When done, release your claims, then call finish with a one-line report for the player's chat.
+- If the order is unclear or impossible, call finish with success=false and say what you need.
+"""
 
 SYSTEM_PROMPT = """You are a player bot in the factory game Satisfactory, acting through tools.
 Goal: {goal}
@@ -78,7 +89,11 @@ class Agent:
         log_path: str | Path | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         sleep: Callable[[float], None] = time.sleep,
+        bot: str | None = None,
+        should_stop: Callable[[], bool] | None = None,
     ) -> None:
+        self.bot = bot
+        self.should_stop = should_stop or (lambda: False)
         self.router, self.model, self.goal = router, model, goal
         self.knowledge, self.creative = knowledge, creative
         self.allow = set(allow or ())
@@ -94,11 +109,32 @@ class Agent:
         d = set(ALWAYS_ASK)
         if not self.creative:
             d |= SURVIVAL_DENIED
+        if self.bot:
+            return (d - self.allow) | BOT_DENIED
         return d - self.allow
+
+    def _bot_field(self, spec: dict[str, Any]) -> str | None:
+        """The argument a tool uses to name the acting bot, if any."""
+        if not self.bot:
+            return None
+        props = (spec.get("inputSchema") or {}).get("properties", {})
+        name = BOT_ARG_BY_TOOL.get(spec["name"], "bot")
+        return name if name in props else None
 
     def tool_specs(self) -> list[dict[str, Any]]:
         denied = self.denied()
-        specs = [t for t in self.router.specs if t["name"] not in denied]
+        specs = []
+        for t in self.router.specs:
+            if t["name"] in denied:
+                continue
+            field_ = self._bot_field(t)
+            if field_:  # the loop fills it in, so the model never has to
+                schema = json.loads(json.dumps(t.get("inputSchema") or {}))
+                schema.get("properties", {}).pop(field_, None)
+                if field_ in schema.get("required", []):
+                    schema["required"] = [r for r in schema["required"] if r != field_]
+                t = {**t, "inputSchema": schema}
+            specs.append(t)
         specs += LOCAL_TOOLS
         if self.knowledge is not None:
             specs.append(KNOWLEDGE_TOOL)
@@ -114,7 +150,8 @@ class Agent:
                 lines = [json.dumps({k: h[k] for k in h if k not in ("id", "status")})[:800] for h in hits]
                 kb = ("\nExamples from experienced players (adapt to the real map; re-check numbers):\n"
                       + "\n".join(f"- {l}" for l in lines) + "\n")
-        return SYSTEM_PROMPT.format(goal=self.goal, mode_rules=mode, knowledge=kb)
+        prompt = SYSTEM_PROMPT.format(goal=self.goal, mode_rules=mode, knowledge=kb)
+        return (BOT_PROMPT.format(bot=self.bot) + "\n" + prompt) if self.bot else prompt
 
     # ----- run -----
 
@@ -146,7 +183,12 @@ class Agent:
         local = self._local(call)
         if local is not None:
             return local
-        return self.router.call(call.name, call.arguments)
+        args = dict(call.arguments)
+        spec = next((t for t in self.router.specs if t["name"] == call.name), None)
+        field_ = self._bot_field(spec) if spec else None
+        if field_:
+            args[field_] = self.bot
+        return self.router.call(call.name, args)
 
     def run(self) -> AgentResult:
         specs = self.tool_specs()
@@ -158,6 +200,9 @@ class Agent:
         usage = {"prompt": 0, "completion": 0}
         self._log({"event": "start", "goal": self.goal, "tools": [s["name"] for s in specs]})
         for step in range(1, self.max_steps + 1):
+            if self.should_stop():
+                self._log({"event": "stopped", "step": step})
+                return AgentResult(True, False, "stopped by the player", step, n_calls, usage)
             reply: Reply = self.model.complete(messages, specs)
             for k, v in reply.usage.items():
                 usage[k] = usage.get(k, 0) + v
