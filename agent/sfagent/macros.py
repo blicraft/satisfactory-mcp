@@ -1,0 +1,254 @@
+"""Whole-job actions built on top of the mod's tools, so small models make fewer, bigger decisions.
+
+These run in the agent (Python), not in the mod, so they work against the real
+game and the pretend game alike. Each takes a `call(tool, **args) -> dict`
+function that already fills in the acting bot, and a `wait(seconds)` function.
+
+  build_production_line  miner -> (splitter) -> machines -> (merger) -> storage, belted, powered, checked
+  summarize_area         a short report of what's built near a point and what's wrong with it
+"""
+
+from __future__ import annotations
+
+import math
+from typing import Any, Callable
+
+from .gamedata import BELT_RATE, MACHINE_NAMES, PURITY_RATE, RAW_RESOURCES, RECIPES
+
+Call = Callable[..., dict[str, Any]]
+Wait = Callable[[float], None]
+
+MACRO_TOOLS = [
+    {"name": "build_production_line",
+     "description": ("Build a complete one-step production line from a resource node: miner, then up to 3 machines "
+                     "(fed by a splitter), merged into a storage container, with belts, recipes and power wired from "
+                     "the nearest powered connector, then checked. Products: Iron Ingot, Copper Ingot, Concrete. "
+                     "Picks the nearest free node of the right resource unless you give node_x/node_y/node_z. "
+                     "machines defaults to as many as the node and a Mk.1 belt can feed."),
+     "inputSchema": {"type": "object", "properties": {
+         "product": {"type": "string"}, "machines": {"type": "integer"},
+         "node_x": {"type": "number"}, "node_y": {"type": "number"}, "node_z": {"type": "number"}},
+         "required": ["product"]}},
+    {"name": "summarize_area",
+     "description": "Short report of the factory near a point: machine counts, what's flowing, and problems "
+                    "(no recipe, unconnected belts, no power, idle). Args: x, y, z, radius_m (default 50).",
+     "inputSchema": {"type": "object", "properties": {
+         "x": {"type": "number"}, "y": {"type": "number"}, "z": {"type": "number"}, "radius_m": {"type": "number"}},
+         "required": ["x", "y"]}},
+]
+MACRO_NAMES = {t["name"] for t in MACRO_TOOLS}
+
+MAX_PER_SPLITTER = 3
+SHORT = {"Build_MinerMk1_C": "miner", "Build_SmelterMk1_C": "smelter", "Build_ConstructorMk1_C": "constructor",
+         "Build_StorageContainerMk1_C": "storage", "Build_ConveyorAttachmentSplitter_C": "splitter",
+         "Build_ConveyorAttachmentMerger_C": "merger", "Build_PowerPoleMk1_C": "pole",
+         "Build_GeneratorCoal_C": "coal generator"}
+
+
+def _err(msg: str, **extra) -> dict[str, Any]:
+    return {"error": msg, **extra}
+
+
+def _conn(m: dict[str, Any], direction: str, index: int = 0) -> dict[str, Any] | None:
+    cs = [c for c in m.get("connections", []) if c["dir"] == direction]
+    return cs[index] if index < len(cs) else None
+
+
+def _belt(call: Call, a: dict[str, Any], b: dict[str, Any], a_out: int = 0, b_in: int = 0) -> dict[str, Any]:
+    o, i = _conn(a, "out", a_out), _conn(b, "in", b_in)
+    if not o or not i:
+        return _err("missing connector", frm=a.get("class"), to=b.get("class"))
+    return call("build_belt", from_x=o["cx"], from_y=o["cy"], from_z=o["cz"], to_x=i["cx"], to_y=i["cy"], to_z=i["cz"],
+                radius_m=2)
+
+
+def _match(machines: list[dict[str, Any]], cls: str, x: float, y: float) -> dict[str, Any] | None:
+    cands = [m for m in machines if m["class"] == cls]
+    return min(cands, key=lambda m: math.dist((m["x"], m["y"]), (x, y)), default=None) if cands else None
+
+
+def _free_node(call: Call, resource: str, near: tuple[float, float]) -> dict[str, Any] | None:
+    nodes = [n for n in call("get_resource_nodes", limit=200).get("nodes", []) if n.get("resource") == resource]
+    best = None
+    for n in sorted(nodes, key=lambda n: (-PURITY_RATE.get(n.get("purity"), 0), math.dist(near, (n["x"], n["y"])))):
+        taken = call("find_buildables", name="Miner", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4).get("totalMatches", 0)
+        if not taken:
+            best = n
+            break
+    return best
+
+
+def _powered_socket(call: Call, x: float, y: float) -> dict[str, float] | None:
+    pc = call("power_check", near_x=x, near_y=y, radius_m=1000)
+    cands = []
+    for g in pc.get("generators", []):
+        if g.get("canStart"):
+            cands += g.get("sockets", [])
+    for c in pc.get("powerConsumers", []):
+        if c.get("actual", 0) > 0:
+            cands += c.get("sockets", [])
+    return min(cands, key=lambda s: math.dist((s["px"], s["py"]), (x, y)), default=None)
+
+
+def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str | None = None) -> dict[str, Any]:
+    product = str(args.get("product", "")).strip().title()
+    if product not in RECIPES:
+        return _err(f"unknown product {product!r}", supported=[p for p, r in RECIPES.items() if set(r[1]) <= RAW_RESOURCES])
+    machine_cls, rin, rout = RECIPES[product]
+    (resource, need), = rin.items()
+    if resource not in RAW_RESOURCES:
+        return _err(f"{product} is made from {resource}, not straight from a node. Build a {resource} line first, "
+                    f"then use the build tools for the {MACHINE_NAMES.get(machine_cls, machine_cls)}s.")
+    problems: list[str] = []
+
+    # 1. Where: the given node, or the best free node near the bot (or player).
+    if bot:
+        here = call("bot_state").get("positionMeters", {"x": 0, "y": 0, "z": 0})
+    else:
+        here = call("get_player_state").get("positionMeters", {"x": 0, "y": 0, "z": 0})
+    if args.get("node_x") is not None and args.get("node_y") is not None:
+        node = {"resource": resource, "x": float(args["node_x"]), "y": float(args["node_y"]),
+                "z": float(args.get("node_z", here["z"])), "purity": None}
+        for n in call("get_resource_nodes", limit=200).get("nodes", []):
+            if math.dist((n["x"], n["y"]), (node["x"], node["y"])) < 4:
+                node = n
+    else:
+        node = _free_node(call, resource, (here["x"], here["y"]))
+        if not node:
+            return _err(f"no free {resource} node found")
+
+    # 2. How many machines the node and one Mk.1 belt can feed.
+    supply = min(PURITY_RATE.get(node.get("purity"), 60.0), BELT_RATE["Build_ConveyorBeltMk1_C"])
+    most = max(1, min(MAX_PER_SPLITTER, int(supply // need)))
+    n = max(1, min(int(args.get("machines") or most), most))
+    if args.get("machines") and int(args["machines"]) > most:
+        problems.append(f"asked for {args['machines']} machines; the node and belt feed {most}, so built {most}")
+
+    x0, y0, z0 = node["x"], node["y"], node["z"]
+    plan = [("Miner Mk.1", "Build_MinerMk1_C", x0, y0)]
+    if n > 1:
+        plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", x0 + 10, y0))
+    offsets = [0, 10, -10][:n]
+    machine_query = MACHINE_NAMES[machine_cls]
+    plan += [(machine_query, machine_cls, x0 + 20, y0 + dy) for dy in offsets]
+    if n > 1:
+        plan.append(("Conveyor Merger", "Build_ConveyorAttachmentMerger_C", x0 + 30, y0))
+    plan.append(("Storage Container", "Build_StorageContainerMk1_C", x0 + 40, y0))
+    cx, cy = x0 + 20, y0
+
+    # 3. A bot claims the site and walks there.
+    claim_id = None
+    if bot:
+        c = call("claim_area", x=cx, y=cy, radius_m=28, purpose=f"{product} line")
+        if "error" in c:
+            return _err(f"site is taken: {c['error']}")
+        claim_id = c["claimed"]["id"]
+        mv = call("bot_move", x=cx, y=cy, z=z0)
+        wait(float(mv.get("etaSeconds", 0)) + 1)
+
+    # 4. Check, then build everything in one batch.
+    items = [{"query": q, "x": x, "y": y, "z": z0} for q, _, x, y in plan]
+    dry = call("build_many", items=[{**i, "dry_run": True} for i in items])
+    bad = [f"{items[k]['query']}: {r.get('reasons') or r.get('error')}" for k, r in enumerate(dry.get("results", []))
+           if not r.get("valid")]
+    if bad:
+        if claim_id:
+            call("release_area", claim_id=claim_id)
+        return _err("can't place the line here", reasons=bad)
+    built = call("build_many", items=items)
+    if built.get("failed"):
+        problems += [str(r.get("reasons") or r.get("error")) for r in built.get("results", []) if "built" not in r]
+
+    # 5. Find what we built and connect it.
+    ms = call("get_machine_status", near_x=cx, near_y=cy, near_z=z0, radius_m=35, limit=30).get("machines", [])
+    miner = _match(ms, "Build_MinerMk1_C", x0, y0)
+    machines = [_match(ms, machine_cls, x0 + 20, y0 + dy) for dy in offsets]
+    storage = _match(ms, "Build_StorageContainerMk1_C", x0 + 40, y0)
+    splitter = _match(ms, "Build_ConveyorAttachmentSplitter_C", x0 + 10, y0) if n > 1 else None
+    merger = _match(ms, "Build_ConveyorAttachmentMerger_C", x0 + 30, y0) if n > 1 else None
+    if not miner or not storage or None in machines or (n > 1 and (not splitter or not merger)):
+        return _err("built pieces not found afterwards", problems=problems)
+
+    belts = []
+    if n == 1:
+        belts += [_belt(call, miner, machines[0]), _belt(call, machines[0], storage)]
+    else:
+        belts.append(_belt(call, miner, splitter))
+        for k, m in enumerate(machines):
+            belts.append(_belt(call, splitter, m, a_out=k))
+            belts.append(_belt(call, m, merger, b_in=k))
+        belts.append(_belt(call, merger, storage))
+    problems += [f"belt: {b.get('reasons') or b.get('error')}" for b in belts if "built" not in b]
+
+    for m in machines:
+        r = call("set_recipe", x=m["x"], y=m["y"], z=m["z"], product=product, radius_m=2)
+        if not r.get("recipeSet"):
+            problems.append(f"recipe: {r.get('error')}")
+
+    # 6. Power: from the nearest powered connector to the miner, then miner to each machine.
+    src = _powered_socket(call, x0, y0)
+    msock = (miner.get("powerSockets") or [None])[0]
+    if not src or not msock:
+        problems.append("no powered connector found to wire from")
+    else:
+        far = math.dist((src["px"], src["py"]), (msock["px"], msock["py"]))
+        tool = "wire_chain" if far > 90 else "wire"
+        r = call(tool, x1=src["px"], y1=src["py"], z1=src["pz"], x2=msock["px"], y2=msock["py"], z2=msock["pz"])
+        if not (r.get("sameCircuit") or r.get("alreadyConnected")):
+            problems.append(f"power to miner: {r.get('error') or r.get('reason')}")
+        for m in machines:
+            s = (m.get("powerSockets") or [None])[0]
+            if s:
+                r = call("wire", x1=msock["px"], y1=msock["py"], z1=msock["pz"], x2=s["px"], y2=s["py"], z2=s["pz"])
+                if not (r.get("sameCircuit") or r.get("alreadyConnected")):
+                    problems.append(f"power to machine: {r.get('error') or r.get('reason')}")
+
+    # 7. Let it run, then check.
+    wait(20)
+    check = summarize_area(call, {"x": cx, "y": cy, "z": z0, "radius_m": 30})
+    kind = SHORT[machine_cls]
+    flowing = sum(1 for m in check.get("machines", []) if m.get("what") == kind and m.get("making") == product)
+    if bot and claim_id and flowing == n:
+        call("release_area", claim_id=claim_id)
+        claim_id = None
+    return {
+        "product": product, "node": {k: node.get(k) for k in ("resource", "purity", "x", "y", "z")},
+        "machines": n, "expectedPerMin": n * rout[product], "machinesProducing": flowing,
+        "storage": {"x": storage["x"], "y": storage["y"], "z": storage["z"]},
+        "claimStillHeld": claim_id, "problems": problems + check.get("problems", []),
+    }
+
+
+def summarize_area(call: Call, args: dict[str, Any]) -> dict[str, Any]:
+    x, y = float(args["x"]), float(args["y"])
+    z = float(args.get("z", 0))
+    radius = float(args.get("radius_m", 50))
+    ms = call("get_machine_status", near_x=x, near_y=y, near_z=z, radius_m=radius, limit=40).get("machines", [])
+    pc = call("power_check", near_x=x, near_y=y, radius_m=radius)
+    power = {(round(c["x"]), round(c["y"])): c for c in pc.get("powerConsumers", [])}
+    counts: dict[str, int] = {}
+    out, problems = [], []
+    for m in ms:
+        name = SHORT.get(m["class"], m["class"])
+        counts[name] = counts.get(name, 0) + 1
+        prods = m.get("recipeProducts")
+        product = prods[0]["item"] if isinstance(prods, list) and prods else None
+        o = [c for c in m.get("connections", []) if c["dir"] == "out"]
+        i = [c for c in m.get("connections", []) if c["dir"] == "in"]
+        making = next((c["carries"] for c in o if c.get("carries")), None)
+        entry = {"what": name, "at": [round(m["x"]), round(m["y"])], "making": making}
+        if m.get("pretendStoredItems"):
+            entry["holds"] = m["pretendStoredItems"]
+        out.append(entry)
+        where = f"{name} at {round(m['x'])},{round(m['y'])}"
+        if name in ("smelter", "constructor") and not product:
+            problems.append(f"{where}: no recipe")
+        if name in ("miner", "smelter", "constructor"):
+            if o and not any(c["connected"] for c in o):
+                problems.append(f"{where}: output not belted")
+            if name != "miner" and i and not any(c["connected"] for c in i):
+                problems.append(f"{where}: input not belted")
+            p = power.get((round(m["x"]), round(m["y"])))
+            if p is not None and p.get("actual", 0) <= 0:
+                problems.append(f"{where}: {'idle' if p.get('net') else 'no power'}")
+    return {"counts": counts, "machines": out, "problems": problems}

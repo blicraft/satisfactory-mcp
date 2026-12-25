@@ -14,6 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from . import macros
 from .llm import ChatModel, Reply, ToolCall
 from .mcp_client import ToolResult, ToolRouter
 
@@ -33,6 +34,14 @@ You have your own body and inventory; the game applies your reach, costs and are
 - When done, release your claims, then call finish with a one-line report for the player's chat.
 - If the order is unclear or impossible, call finish with success=false and say what you need.
 """
+
+# The small tool set for local or cheap models: whole-job actions plus a few looks.
+SIMPLE_TOOLS = {"get_player_state", "get_resource_nodes", "bot_state", "list_claims", "send_chat_message",
+                "build_production_line", "summarize_area", "finish", "wait", "search_knowledge"}
+
+SIMPLE_PROMPT = """You play Satisfactory through tools. Goal: {goal}
+Use build_production_line for whole lines and summarize_area to check. Call finish with a one-line summary when done or stuck.
+{mode_rules}{knowledge}"""
 
 SYSTEM_PROMPT = """You are a player bot in the factory game Satisfactory, acting through tools.
 Goal: {goal}
@@ -91,7 +100,13 @@ class Agent:
         sleep: Callable[[float], None] = time.sleep,
         bot: str | None = None,
         should_stop: Callable[[], bool] | None = None,
+        toolset: str = "full",
+        compact: bool = True,
+        keep_recent_results: int = 8,
     ) -> None:
+        if toolset not in ("full", "simple"):
+            raise ValueError("toolset must be 'full' or 'simple'")
+        self.toolset, self.compact, self.keep_recent_results = toolset, compact, keep_recent_results
         self.bot = bot
         self.should_stop = should_stop or (lambda: False)
         self.router, self.model, self.goal = router, model, goal
@@ -135,9 +150,11 @@ class Agent:
                     schema["required"] = [r for r in schema["required"] if r != field_]
                 t = {**t, "inputSchema": schema}
             specs.append(t)
-        specs += LOCAL_TOOLS
+        specs += macros.MACRO_TOOLS + LOCAL_TOOLS
         if self.knowledge is not None:
             specs.append(KNOWLEDGE_TOOL)
+        if self.toolset == "simple":
+            specs = [t for t in specs if t["name"] in SIMPLE_TOOLS]
         return specs
 
     def system_prompt(self) -> str:
@@ -150,7 +167,8 @@ class Agent:
                 lines = [json.dumps({k: h[k] for k in h if k not in ("id", "status")})[:800] for h in hits]
                 kb = ("\nExamples from experienced players (adapt to the real map; re-check numbers):\n"
                       + "\n".join(f"- {l}" for l in lines) + "\n")
-        prompt = SYSTEM_PROMPT.format(goal=self.goal, mode_rules=mode, knowledge=kb)
+        template = SIMPLE_PROMPT if self.toolset == "simple" else SYSTEM_PROMPT
+        prompt = template.format(goal=self.goal, mode_rules=mode, knowledge=kb)
         return (BOT_PROMPT.format(bot=self.bot) + "\n" + prompt) if self.bot else prompt
 
     # ----- run -----
@@ -163,15 +181,39 @@ class Agent:
             with self.log_path.open("a", encoding="utf-8") as f:
                 f.write(json.dumps(event) + "\n")
 
+    def _wait(self, seconds: float) -> dict[str, Any]:
+        seconds = max(0.0, min(float(seconds), self.max_wait_s))
+        pretend = self.router.pretend_server()
+        if pretend is not None:
+            r = pretend.transport.rpc("pretend/advance", {"seconds": seconds})
+            return {"waited_s": seconds, **(r or {})}
+        self.sleep(seconds)
+        return {"waited_s": seconds}
+
+    def _call_game(self, name: str, args: dict[str, Any]) -> ToolResult:
+        args = dict(args)
+        spec = next((t for t in self.router.specs if t["name"] == name), None)
+        field_ = self._bot_field(spec) if spec else None
+        if field_:
+            args[field_] = self.bot
+        return self.router.call(name, args)
+
+    def _game_json(self, _tool: str, **args) -> dict[str, Any]:
+        r = self._call_game(_tool, args)
+        try:
+            data = json.loads(r.text)
+        except json.JSONDecodeError:
+            data = {"error": r.text}
+        return data if isinstance(data, dict) else {"result": data}
+
     def _local(self, call: ToolCall) -> ToolResult | None:
         if call.name == "wait":
-            seconds = max(0.0, min(float(call.arguments.get("seconds", 0)), self.max_wait_s))
-            pretend = self.router.pretend_server()
-            if pretend is not None:
-                r = pretend.transport.rpc("pretend/advance", {"seconds": seconds})
-                return ToolResult(json.dumps({"waited_s": seconds, **(r or {})}), False)
-            self.sleep(seconds)
-            return ToolResult(json.dumps({"waited_s": seconds}), False)
+            return ToolResult(json.dumps(self._wait(call.arguments.get("seconds", 0))), False)
+        if call.name == "build_production_line":
+            r = macros.build_production_line(self._game_json, self._wait, call.arguments, bot=self.bot)
+            return ToolResult(json.dumps(r), "error" in r)
+        if call.name == "summarize_area":
+            return ToolResult(json.dumps(macros.summarize_area(self._game_json, call.arguments)), False)
         if call.name == "search_knowledge" and self.knowledge is not None:
             hits = self.knowledge.search(str(call.arguments.get("query", "")), limit=5)
             return ToolResult(json.dumps(hits)[: self.max_result_chars], False)
@@ -183,12 +225,34 @@ class Agent:
         local = self._local(call)
         if local is not None:
             return local
-        args = dict(call.arguments)
-        spec = next((t for t in self.router.specs if t["name"] == call.name), None)
-        field_ = self._bot_field(spec) if spec else None
-        if field_:
-            args[field_] = self.bot
-        return self.router.call(call.name, args)
+        return self._call_game(call.name, call.arguments)
+
+    @staticmethod
+    def compact_text(text: str) -> str:
+        """Re-encode JSON results without spaces and with short numbers, to save tokens."""
+        try:
+            data = json.loads(text)
+        except (json.JSONDecodeError, TypeError):
+            return text
+
+        def shrink(v):
+            if isinstance(v, float):
+                return round(v, 1) if abs(v) >= 1 else round(v, 2)
+            if isinstance(v, dict):
+                return {k: shrink(x) for k, x in v.items() if x not in (None, [], {}, "")}
+            if isinstance(v, list):
+                return [shrink(x) for x in v]
+            return v
+
+        return json.dumps(shrink(data), separators=(",", ":"), ensure_ascii=False)
+
+    def _trim_history(self, messages: list[dict[str, Any]]) -> None:
+        """Shorten old tool results so each turn re-sends less. The newest results stay whole."""
+        tool_idx = [i for i, m in enumerate(messages) if m["role"] == "tool"]
+        for i in tool_idx[: -self.keep_recent_results] if self.keep_recent_results else tool_idx:
+            c = messages[i]["content"]
+            if len(c) > 160 and not c.startswith("[older result"):
+                messages[i]["content"] = f"[older result, {len(c)} chars, trimmed] " + c[:120]
 
     def run(self) -> AgentResult:
         specs = self.tool_specs()
@@ -203,6 +267,8 @@ class Agent:
             if self.should_stop():
                 self._log({"event": "stopped", "step": step})
                 return AgentResult(True, False, "stopped by the player", step, n_calls, usage)
+            self._trim_history(messages)
+            usage["sent_chars"] = usage.get("sent_chars", 0) + len(json.dumps(messages)) + len(json.dumps(specs))
             reply: Reply = self.model.complete(messages, specs)
             for k, v in reply.usage.items():
                 usage[k] = usage.get(k, 0) + v
@@ -232,6 +298,8 @@ class Agent:
                 if n_calls > self.max_tool_calls:
                     return AgentResult(False, False, "tool call budget used up", step, n_calls, usage)
                 res = self._execute(call)
+                if self.compact:
+                    res = ToolResult(self.compact_text(res.text), res.is_error)
                 text = res.text if len(res.text) <= self.max_result_chars else res.text[: self.max_result_chars] + "...(truncated)"
                 self._log({"event": "tool", "step": step, "name": call.name, "args": call.arguments,
                            "error": res.is_error, "result": text[:1000]})

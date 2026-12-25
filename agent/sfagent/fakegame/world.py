@@ -16,6 +16,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
+from ..gamedata import BELT_RATE, PURITY_RATE, RECIPES
+
 TOOLS_FILE = Path(__file__).with_name("mod_tools.json")
 COMPANION_FILE = Path(__file__).with_name("companion_tools.json")
 
@@ -33,23 +35,9 @@ BOT_REACH_M = 30.0
 BOT_SPEED_MPS = 8.0
 MAX_CLAIM_M = 80.0
 
-PURITY_RATE = {"Impure": 30.0, "Normal": 60.0, "Pure": 120.0}  # Miner Mk.1, items/min
-BELT_RATE = {"Build_ConveyorBeltMk1_C": 60.0}
 WIRE_MAX_M = 100.0
 CLEARANCE_M = 4.0
 MINER_NODE_RADIUS_M = 3.0
-
-# recipe product -> (machine class, inputs per min, outputs per min)
-RECIPES: dict[str, tuple[str, dict[str, float], dict[str, float]]] = {
-    "Iron Ingot": ("Build_SmelterMk1_C", {"Iron Ore": 30}, {"Iron Ingot": 30}),
-    "Copper Ingot": ("Build_SmelterMk1_C", {"Copper Ore": 30}, {"Copper Ingot": 30}),
-    "Iron Plate": ("Build_ConstructorMk1_C", {"Iron Ingot": 30}, {"Iron Plate": 20}),
-    "Iron Rod": ("Build_ConstructorMk1_C", {"Iron Ingot": 15}, {"Iron Rod": 15}),
-    "Screw": ("Build_ConstructorMk1_C", {"Iron Rod": 10}, {"Screw": 40}),
-    "Wire": ("Build_ConstructorMk1_C", {"Copper Ingot": 15}, {"Wire": 30}),
-    "Cable": ("Build_ConstructorMk1_C", {"Wire": 60}, {"Cable": 30}),
-    "Concrete": ("Build_ConstructorMk1_C", {"Limestone": 45}, {"Concrete": 15}),
-}
 
 
 @dataclass
@@ -72,7 +60,10 @@ KINDS: list[Kind] = [
     Kind("Build_StorageContainerMk1_C", "Storage Container", {"Iron Plate": 10, "Iron Rod": 10}, 0, 1, 1, storage=True),
     Kind("Build_PowerPoleMk1_C", "Power Pole Mk.1", {"Wire": 3, "Iron Rod": 1, "Concrete": 1}, socket=True),
     Kind("Build_GeneratorCoal_C", "Coal Generator", {"Reinforced Iron Plate": 20, "Rotor": 10, "Cable": 30}, socket=True, generator_mw=75),
+    Kind("Build_ConveyorAttachmentSplitter_C", "Conveyor Splitter", {"Iron Plate": 2, "Cable": 2}, 0, 1, 3),
+    Kind("Build_ConveyorAttachmentMerger_C", "Conveyor Merger", {"Iron Plate": 2, "Iron Rod": 2}, 0, 3, 1),
 ]
+PASS_THROUGH = {"Build_ConveyorAttachmentSplitter_C", "Build_ConveyorAttachmentMerger_C"}
 BELT_KIND = Kind("Build_ConveyorBeltMk1_C", "Conveyor Belt Mk.1", {"Iron Plate": 1})
 
 
@@ -288,7 +279,10 @@ class FakeWorld:
             belt = conn.belt
             if not belt or not belt.src:
                 return {}
-            up = rates.get(belt.src.owner.id, {})
+            owner = belt.src.owner
+            # a splitter shares what it gets evenly between its connected outputs
+            n_out = sum(1 for c in owner.conns if c.direction == "out" and c.belt is not None) or 1
+            up = {k: v / n_out for k, v in rates.get(owner.id, {}).items()}
             cap = BELT_RATE[belt.kind.cls]
             total = sum(up.values()) or 1.0
             return {k: min(v, cap * v / total) for k, v in up.items()}
@@ -303,14 +297,16 @@ class FakeWorld:
                         for k, v in feed(c).items():
                             ins[k] = ins.get(k, 0.0) + v
                 inflow[t.id] = ins
-                out_conn = next((c for c in t.conns if c.direction == "out"), None)
-                blocked = out_conn is not None and out_conn.belt is None and not t.kind.storage
+                outs = [c for c in t.conns if c.direction == "out"]
+                blocked = bool(outs) and all(c.belt is None for c in outs) and not t.kind.storage
                 if t.kind.cls == "Build_MinerMk1_C" and t.node and self._powered(t) and not blocked:
                     out = {t.node["resource"]: PURITY_RATE[t.node["purity"]]}
                 elif t.recipe and self._powered(t) and not blocked:
                     _, rin, rout = RECIPES[t.recipe]
                     frac = min([ins.get(k, 0.0) / v for k, v in rin.items()] + [1.0])
                     out = {k: v * frac for k, v in rout.items()} if frac > 0 else {}
+                elif t.kind.cls in PASS_THROUGH and not blocked:
+                    out = dict(ins)
                 elif t.kind.storage:
                     out = {}  # storage keeps what it gets in this pretend game
                 rates[t.id] = out

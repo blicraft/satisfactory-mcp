@@ -17,6 +17,14 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
   (each can use a different model). "Team, ..." goes to a free bot;
   "Rusty, status" and "Rusty, stop" are answered directly. See
   [../docs/COMPANIONS.md](../docs/COMPANIONS.md).
+- `sfagent/macros.py`: **whole-job actions** that run in Python on top of the
+  mod's tools, so a model makes one decision instead of fifteen:
+  `build_production_line` (miner, splitter, up to 3 machines, merger,
+  storage, belts, recipes, power, then a check) and `summarize_area` (counts,
+  what's flowing, and a short list of problems).
+- `sfagent/bench.py`: **benchmark**. Five set jobs in the pretend game, scored
+  by what actually reaches storage in a minute (not by what the model claims),
+  with steps and tokens recorded for each run.
 - `sfagent/mcp_client.py`: a small MCP client for the mod's HTTP JSON-RPC
   endpoint, and a router that combines several servers (for example the game
   plus a Satisfactory Modeler bridge; clashing tool names get a prefix).
@@ -39,7 +47,7 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
 ```bash
 cd agent
 python -m pip install -e '.[dev]'
-python -m pytest                         # 32 tests, no game or API key needed
+python -m pytest                         # 39 tests, no game or API key needed
 
 sfagent pretend-game --port 8898 --token demo &
 export ANTHROPIC_API_KEY=...             # or OPENAI_API_KEY, or run Ollama locally
@@ -53,6 +61,36 @@ Bot teammates taking chat orders:
 sfagent crew --bot Rusty --bot Sparky --model anthropic/<model> --token game=demo &
 sfagent say "Rusty, build an iron ingot line" --as Steve --token game=demo
 ```
+
+## Using as few tokens as possible
+
+Token use is a design rule here. What the loop does about it:
+
+- **Whole-job actions:** `build_production_line` replaces about 15 tool calls.
+- **Small tool set:** `--tools simple` shows a model 9 tools instead of about 50,
+  with a short system prompt. Good for local models.
+- **Compact results:** tool results are re-encoded without spaces, with short
+  numbers and empty fields dropped.
+- **Trimmed history:** only the newest 8 tool results stay whole; older ones
+  shrink to a one-line stub, so long jobs don't re-send everything each turn.
+- **Measured:** every run records steps, tool calls and tokens (from the
+  provider, or characters sent / 4 when it doesn't report them).
+
+In the pretend game, a scripted step-by-step player built an iron line with 14
+tool calls and about 40,000 tokens sent; the whole-line action built a bigger
+line (60 ingots/min instead of 30) with 1 call and about 1,700. Those are
+scripted players, not real models, so treat them as the ceiling of the saving.
+
+## Benchmark models
+
+```bash
+sfagent bench --model ollama/<model> --model anthropic/<model> --toolset both --repeat 3
+sfagent bench-report                     # compares every model and tool set run so far
+```
+
+Jobs: an iron line, 60 iron ingots/min, concrete, a copper line built by a bot
+teammate, and Wire (which needs two steps and the full tool set). Score is
+measured output over target; a model that says "done" without building scores 0.
 
 ## With the real game (Creative save)
 

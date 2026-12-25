@@ -16,6 +16,15 @@
 
   sfagent say "Rusty, build an iron ingot line" [--as Steve] [server options]
       Post a chat message (handy with the pretend game, where there's no game window).
+
+  sfagent bench --model ollama/<model> [--model anthropic/<model>] [--toolset simple|full|both] [--repeat 3]
+              [--scenario iron_line] [--out bench_results.jsonl]
+      Score models on set jobs in the pretend game, with tokens used. No game or server needed.
+
+  sfagent bench-report [--file bench_results.jsonl]
+      Compare every model and tool set you've benchmarked.
+
+Add --tools simple to run or crew to give small models the short tool list.
 """
 
 from __future__ import annotations
@@ -80,7 +89,7 @@ def _cmd_run(args) -> int:
         knowledge = KnowledgeStore(args.knowledge)
 
     agent = Agent(ToolRouter(servers), LiteLLMChat(model, api_base=args.api_base), args.goal,
-                  knowledge=knowledge, creative=not args.survival, allow=set(args.allow),
+                  knowledge=knowledge, creative=not args.survival, allow=set(args.allow), toolset=args.tools,
                   max_steps=args.max_steps, log_path=args.log, on_event=_show)
     result = agent.run()
     print(json.dumps(result.__dict__, indent=2))
@@ -101,7 +110,7 @@ def _cmd_crew(args) -> int:
         models[name] = LiteLLMChat(m, api_base=args.api_base)
     crew = Crew(ToolRouter(_servers(args)), models, on_event=_show,
                 agent_kwargs={"creative": not args.survival, "allow": set(args.allow), "max_steps": args.max_steps,
-                              "log_path": args.log})
+                              "log_path": args.log, "toolset": args.tools})
     crew.ensure_bots()
     print(f"crew ready: {', '.join(models)}. Talk to them in game chat, e.g. \"{next(iter(models))}, build an iron ingot line\".")
     try:
@@ -116,6 +125,31 @@ def _cmd_say(args) -> int:
     r = router.call("send_chat_message", {"sender": args.as_, "text": args.text})
     print(r.text)
     return 1 if r.is_error else 0
+
+
+def _cmd_bench(args) -> int:
+    from .bench import report, run_bench
+    from .llm import LiteLLMChat
+
+    toolsets = ["simple", "full"] if args.toolset == "both" else [args.toolset]
+    models = {m: (lambda m=m: LiteLLMChat(m, api_base=args.api_base)) for m in args.model}
+
+    def show(r):
+        print(f"{r.scenario:12} {r.model[:30]:30} {r.toolset:6} {'PASS' if r.success else 'fail'} score={r.score:.2f} "
+              f"rate={r.rate_per_min}/min steps={r.steps} tokens={r.prompt_tokens + r.completion_tokens or r.sent_chars // 4}")
+
+    rows = run_bench(models, toolsets, repeat=args.repeat, only=args.scenario, out=args.out, on_result=show)
+    print()
+    print(report([r.__dict__ for r in rows]))
+    return 0
+
+
+def _cmd_bench_report(args) -> int:
+    from .bench import report
+
+    rows = [json.loads(l) for l in Path(args.file).read_text(encoding="utf-8").splitlines() if l.strip()]
+    print(report(rows))
+    return 0
 
 
 def _server_args(r) -> None:
@@ -143,6 +177,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--knowledge", default=None)
     r.add_argument("--max-steps", type=int, default=40)
     r.add_argument("--log", default=None)
+    r.add_argument("--tools", choices=["full", "simple"], default="full")
 
     c = sub.add_parser("crew")
     c.add_argument("--bot", action="append", required=True, help="NAME or NAME=MODEL, repeatable")
@@ -153,6 +188,18 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--allow", action="append", default=[])
     c.add_argument("--max-steps", type=int, default=40)
     c.add_argument("--log", default=None)
+    c.add_argument("--tools", choices=["full", "simple"], default="full")
+
+    b = sub.add_parser("bench")
+    b.add_argument("--model", action="append", required=True)
+    b.add_argument("--api-base", default=None)
+    b.add_argument("--toolset", choices=["simple", "full", "both"], default="both")
+    b.add_argument("--repeat", type=int, default=1)
+    b.add_argument("--scenario", action="append", default=None)
+    b.add_argument("--out", default="bench_results.jsonl")
+
+    br = sub.add_parser("bench-report")
+    br.add_argument("--file", default="bench_results.jsonl")
 
     sy = sub.add_parser("say")
     sy.add_argument("text")
@@ -160,7 +207,8 @@ def main(argv: list[str] | None = None) -> int:
     _server_args(sy)
 
     args = p.parse_args(argv)
-    return {"pretend-game": _cmd_pretend, "run": _cmd_run, "crew": _cmd_crew, "say": _cmd_say}[args.cmd](args)
+    return {"pretend-game": _cmd_pretend, "run": _cmd_run, "crew": _cmd_crew, "say": _cmd_say,
+            "bench": _cmd_bench, "bench-report": _cmd_bench_report}[args.cmd](args)
 
 
 if __name__ == "__main__":
