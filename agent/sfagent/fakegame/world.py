@@ -1,0 +1,578 @@
+"""A small pretend Satisfactory world that answers tool calls the way the mod does.
+
+It exists so the agent loop can be built and tested without the game. Tool
+names, input schemas and result JSON shapes follow the mod's McpTools.cpp.
+The simulation is deliberately simple: steady-state rates, no item buffers,
+straight-line belts. Recipe rates are the standard early-game ones; build
+costs are approximate. It is a test double, not a game model.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import time
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any, Callable
+
+TOOLS_FILE = Path(__file__).with_name("mod_tools.json")
+
+# Tools the pretend game implements. Everything else in mod_tools.json returns an error.
+IMPLEMENTED = {
+    "get_game_info", "get_player_state", "list_buildables", "get_buildables_summary",
+    "find_buildables", "get_player_inventory", "set_recipe", "get_ground_z",
+    "get_resource_nodes", "list_recipes", "teleport_player", "give_item", "build",
+    "build_many", "build_belt", "wire", "wire_chain", "get_machine_status", "power_check", "dismantle",
+}
+
+PURITY_RATE = {"Impure": 30.0, "Normal": 60.0, "Pure": 120.0}  # Miner Mk.1, items/min
+BELT_RATE = {"Build_ConveyorBeltMk1_C": 60.0}
+WIRE_MAX_M = 100.0
+CLEARANCE_M = 4.0
+MINER_NODE_RADIUS_M = 3.0
+
+# recipe product -> (machine class, inputs per min, outputs per min)
+RECIPES: dict[str, tuple[str, dict[str, float], dict[str, float]]] = {
+    "Iron Ingot": ("Build_SmelterMk1_C", {"Iron Ore": 30}, {"Iron Ingot": 30}),
+    "Copper Ingot": ("Build_SmelterMk1_C", {"Copper Ore": 30}, {"Copper Ingot": 30}),
+    "Iron Plate": ("Build_ConstructorMk1_C", {"Iron Ingot": 30}, {"Iron Plate": 20}),
+    "Iron Rod": ("Build_ConstructorMk1_C", {"Iron Ingot": 15}, {"Iron Rod": 15}),
+    "Screw": ("Build_ConstructorMk1_C", {"Iron Rod": 10}, {"Screw": 40}),
+    "Wire": ("Build_ConstructorMk1_C", {"Copper Ingot": 15}, {"Wire": 30}),
+    "Cable": ("Build_ConstructorMk1_C", {"Wire": 60}, {"Cable": 30}),
+    "Concrete": ("Build_ConstructorMk1_C", {"Limestone": 45}, {"Concrete": 15}),
+}
+
+
+@dataclass
+class Kind:
+    cls: str
+    product: str  # build recipe display name
+    cost: dict[str, int]
+    power_mw: float = 0.0
+    inputs: int = 0
+    outputs: int = 0
+    socket: bool = False
+    generator_mw: float = 0.0
+    storage: bool = False
+
+
+KINDS: list[Kind] = [
+    Kind("Build_MinerMk1_C", "Miner Mk.1", {"Portable Miner": 1, "Iron Plate": 10, "Concrete": 10}, 5, 0, 1, True),
+    Kind("Build_SmelterMk1_C", "Smelter", {"Iron Rod": 5, "Wire": 8}, 4, 1, 1, True),
+    Kind("Build_ConstructorMk1_C", "Constructor", {"Reinforced Iron Plate": 2, "Cable": 8}, 4, 1, 1, True),
+    Kind("Build_StorageContainerMk1_C", "Storage Container", {"Iron Plate": 10, "Iron Rod": 10}, 0, 1, 1, storage=True),
+    Kind("Build_PowerPoleMk1_C", "Power Pole Mk.1", {"Wire": 3, "Iron Rod": 1, "Concrete": 1}, socket=True),
+    Kind("Build_GeneratorCoal_C", "Coal Generator", {"Reinforced Iron Plate": 20, "Rotor": 10, "Cable": 30}, socket=True, generator_mw=75),
+]
+BELT_KIND = Kind("Build_ConveyorBeltMk1_C", "Conveyor Belt Mk.1", {"Iron Plate": 1})
+
+
+def _match_kind(query: str) -> Kind | None:
+    q = query.strip().lower().replace("mk1", "mk.1")
+    for k in KINDS + [BELT_KIND]:
+        if q in (k.product.lower(), k.cls.lower()) or q in k.product.lower() or q in k.cls.lower():
+            return k
+    return None
+
+
+def _dist(a: tuple[float, float, float], b: tuple[float, float, float]) -> float:
+    return math.dist(a, b)
+
+
+@dataclass
+class Connector:
+    owner: "Thing"
+    direction: str  # "in" | "out"
+    pos: tuple[float, float, float]
+    belt: "Thing | None" = None
+
+
+@dataclass
+class Thing:
+    id: int
+    kind: Kind
+    pos: tuple[float, float, float]
+    yaw: float = 0.0
+    recipe: str | None = None
+    node: dict[str, Any] | None = None
+    conns: list[Connector] = field(default_factory=list)
+    socket: tuple[float, float, float] | None = None
+    # belt only
+    src: Connector | None = None
+    dst: Connector | None = None
+    stored: dict[str, float] = field(default_factory=dict)
+
+
+class FakeWorld:
+    """State plus one method per mod tool. `call(name, args)` returns (is_error, json_text)."""
+
+    def __init__(self, clock: Callable[[], float] | None = None, speed: float = 1.0) -> None:
+        self._t0 = time.monotonic()
+        self._clock = clock or (lambda: (time.monotonic() - self._t0) * speed)
+        self._last_sim = 0.0
+        self.extra_seconds = 0.0
+        self.tools = [t for t in json.loads(TOOLS_FILE.read_text(encoding="utf-8"))]
+        self.player = (0.0, 0.0, 10.0)
+        self.inventory: dict[str, int] = {
+            "Portable Miner": 4, "Iron Plate": 200, "Iron Rod": 100, "Wire": 200, "Concrete": 100,
+            "Reinforced Iron Plate": 20, "Cable": 100, "Rotor": 10,
+        }
+        self.nodes: list[dict[str, Any]] = [
+            {"resource": "Iron Ore", "purity": "Normal", "x": 120.0, "y": 40.0, "z": 10.0, "occupied": False},
+            {"resource": "Iron Ore", "purity": "Pure", "x": 300.0, "y": -150.0, "z": 12.0, "occupied": False},
+            {"resource": "Copper Ore", "purity": "Normal", "x": -90.0, "y": 160.0, "z": 9.0, "occupied": False},
+            {"resource": "Limestone", "purity": "Impure", "x": -200.0, "y": -60.0, "z": 11.0, "occupied": False},
+        ]
+        self.things: list[Thing] = []
+        self._next_id = 1
+        # A fueled coal generator already stands near spawn, so power is available.
+        gen = self._place(KINDS[5], (20.0, -20.0, 10.0))
+        self.generator_fueled = {gen.id}
+        self.circuits: dict[int, int] = {}  # socket-owner id -> circuit root id
+        self.rates: dict[int, dict[str, float]] = {}
+
+    # ---------- plumbing ----------
+
+    def now(self) -> float:
+        return self._clock() + self.extra_seconds
+
+    def advance(self, seconds: float) -> None:
+        """Move game time forward (tests and the agent's wait tool in pretend mode)."""
+        self.extra_seconds += seconds
+        self._simulate()
+
+    def tools_list(self) -> list[dict[str, Any]]:
+        return self.tools
+
+    def call(self, name: str, args: dict[str, Any] | None) -> tuple[bool, str]:
+        args = args or {}
+        self._simulate()
+        if name not in {t["name"] for t in self.tools}:
+            return True, json.dumps({"error": f"unknown tool: {name}"})
+        if name not in IMPLEMENTED:
+            return True, json.dumps({"error": f"pretend game does not implement {name}"})
+        try:
+            result = getattr(self, "t_" + name)(args)
+        except (KeyError, TypeError, ValueError) as e:
+            return True, json.dumps({"error": f"bad arguments: {e}"})
+        self._simulate()
+        is_error = isinstance(result, dict) and "error" in result and name not in ("build_many",)
+        return is_error, json.dumps(result)
+
+    def _place(self, kind: Kind, pos: tuple[float, float, float], yaw: float = 0.0) -> Thing:
+        t = Thing(self._next_id, kind, pos, yaw)
+        self._next_id += 1
+        x, y, z = pos
+        for i in range(kind.inputs):
+            t.conns.append(Connector(t, "in", (x - 4.0, y + 2.0 * i, z + 1.0)))
+        for i in range(kind.outputs):
+            t.conns.append(Connector(t, "out", (x + 4.0, y + 2.0 * i, z + 1.0)))
+        if kind.socket:
+            t.socket = (x, y - 2.0, z + 2.0)
+        self.things.append(t)
+        return t
+
+    def _machines(self) -> list[Thing]:
+        return [t for t in self.things if t.kind is not BELT_KIND]
+
+    def _pos(self, a: dict[str, Any], px: str = "x", py: str = "y", pz: str = "z") -> tuple[float, float, float]:
+        return float(a[px]), float(a[py]), float(a.get(pz, self.player[2]))
+
+    # ---------- simulation ----------
+
+    def _root(self, i: int) -> int:
+        while self.circuits.get(i, i) != i:
+            i = self.circuits[i]
+        return i
+
+    def _powered(self, t: Thing) -> bool:
+        if not t.kind.power_mw:
+            return True
+        if t.id not in self.circuits:
+            return False
+        root = self._root(t.id)
+        members = [m for m in self._machines() if m.id in self.circuits and self._root(m.id) == root]
+        supply = sum(m.kind.generator_mw for m in members if m.id in self.generator_fueled)
+        demand = sum(m.kind.power_mw for m in members)
+        return supply >= demand > 0
+
+    def _simulate(self) -> None:
+        now = self.now()
+        dt = max(0.0, now - self._last_sim)
+        self._last_sim = now
+        rates: dict[int, dict[str, float]] = {}  # thing id -> output items/min
+        inflow: dict[int, dict[str, float]] = {}
+
+        def feed(conn: Connector) -> dict[str, float]:
+            belt = conn.belt
+            if not belt or not belt.src:
+                return {}
+            up = rates.get(belt.src.owner.id, {})
+            cap = BELT_RATE[belt.kind.cls]
+            total = sum(up.values()) or 1.0
+            return {k: min(v, cap * v / total) for k, v in up.items()}
+
+        # Machines form a DAG through belts; a few passes settle it.
+        for _ in range(len(self.things) + 1):
+            for t in self._machines():
+                out: dict[str, float] = {}
+                ins: dict[str, float] = {}
+                for c in t.conns:
+                    if c.direction == "in":
+                        for k, v in feed(c).items():
+                            ins[k] = ins.get(k, 0.0) + v
+                inflow[t.id] = ins
+                out_conn = next((c for c in t.conns if c.direction == "out"), None)
+                blocked = out_conn is not None and out_conn.belt is None and not t.kind.storage
+                if t.kind.cls == "Build_MinerMk1_C" and t.node and self._powered(t) and not blocked:
+                    out = {t.node["resource"]: PURITY_RATE[t.node["purity"]]}
+                elif t.recipe and self._powered(t) and not blocked:
+                    _, rin, rout = RECIPES[t.recipe]
+                    frac = min([ins.get(k, 0.0) / v for k, v in rin.items()] + [1.0])
+                    out = {k: v * frac for k, v in rout.items()} if frac > 0 else {}
+                elif t.kind.storage:
+                    out = {}  # storage keeps what it gets in this pretend game
+                rates[t.id] = out
+        for t in self._machines():
+            if t.kind.storage:
+                for k, v in inflow.get(t.id, {}).items():
+                    t.stored[k] = t.stored.get(k, 0.0) + v * dt / 60.0
+        self.rates = rates
+        self._inflow = inflow
+
+    # ---------- tools ----------
+
+    def t_get_game_info(self, a):
+        return {"mapName": "PretendWorld", "worldTimeSeconds": round(self.now(), 1)}
+
+    def t_get_player_state(self, a):
+        x, y, z = self.player
+        return {"positionMeters": {"x": x, "y": y, "z": z}, "yawDegrees": 0.0, "health": 100.0,
+                "velocityCmPerSec": {"x": 0.0, "y": 0.0, "z": 0.0}}
+
+    def t_get_player_inventory(self, a):
+        items = [{"item": k, "count": v} for k, v in sorted(self.inventory.items()) if v > 0]
+        return {"usedSlots": len(items), "items": items}
+
+    def t_teleport_player(self, a):
+        self.player = self._pos(a)
+        return {"teleported": True, "at": dict(zip("xyz", self.player))}
+
+    def t_give_item(self, a):
+        item, count = str(a["item"]), max(1, min(10000, int(a.get("count", 1))))
+        self.inventory[item] = self.inventory.get(item, 0) + count
+        return {"item": item, "added": count, "requested": count, "target": "player", "bStorage": False}
+
+    def t_get_ground_z(self, a):
+        return {"groundZ_m": 10.0}
+
+    def t_get_resource_nodes(self, a):
+        lim = int(a.get("limit", 60))
+        nodes = [{k: n[k] for k in ("resource", "purity", "x", "y", "z")} for n in self.nodes[:lim]]
+        return {"totalNodes": len(self.nodes), "nodes": nodes}
+
+    def t_list_recipes(self, a):
+        flt = str(a.get("item", "")).lower()
+        items = []
+        for name, (cls, rin, rout) in RECIPES.items():
+            items.append({"recipe": f"Recipe_{name.replace(' ', '')}_C",
+                          "products": [{"item": k, "count": v} for k, v in rout.items()],
+                          "ingredients": [{"item": k, "count": v} for k, v in rin.items()],
+                          "producedIn": cls, "ratesArePerMinute": True})
+        for k in KINDS + [BELT_KIND]:
+            items.append({"recipe": f"Recipe_{k.cls[6:-2]}_C", "products": [{"item": k.product, "count": 1}],
+                          "buildable": True, "hologram": k.cls.replace("Build_", "Holo_"),
+                          "ingredients": [{"item": i, "count": c} for i, c in k.cost.items()]})
+        items = [i for i in items if not flt or any(flt in p["item"].lower() for p in i["products"])]
+        lim = int(a.get("limit", 40))
+        return {"totalRecipes": len(items), "items": items[:lim]}
+
+    def _summary_item(self, t: Thing) -> dict[str, Any]:
+        x, y, z = t.pos
+        return {"class": t.kind.cls, "x": x, "y": y, "z": z}
+
+    def t_list_buildables(self, a):
+        lim = int(a.get("max", 100))
+        items = [{**self._summary_item(t), "hidden": False} for t in self.things[:lim]]
+        return {"totalBuildables": len(self.things), "items": items}
+
+    def t_get_buildables_summary(self, a):
+        counts: dict[str, int] = {}
+        for t in self.things:
+            counts[t.kind.cls] = counts.get(t.kind.cls, 0) + 1
+        by = [{"class": k, "count": v} for k, v in sorted(counts.items(), key=lambda kv: -kv[1])]
+        return {"totalBuildables": len(self.things), "byClass": by}
+
+    def t_find_buildables(self, a):
+        name = str(a.get("name", "")).lower()
+        near = (a.get("near_x"), a.get("near_y"), a.get("near_z"))
+        radius = float(a.get("radius_m", 100))
+        out = []
+        for t in self.things:
+            if name and name not in t.kind.cls.lower():
+                continue
+            if near[0] is not None and near[1] is not None:
+                c = (float(near[0]), float(near[1]), float(near[2] if near[2] is not None else t.pos[2]))
+                if _dist(c, t.pos) > radius:
+                    continue
+            out.append(self._summary_item(t))
+        return {"totalMatches": len(out), "items": out[: int(a.get("limit", 50))]}
+
+    def _check_place(self, kind: Kind, pos) -> tuple[list[str], dict[str, Any] | None]:
+        reasons: list[str] = []
+        node = None
+        for t in self._machines():
+            if _dist(t.pos, pos) < CLEARANCE_M:
+                reasons.append(f"Encroaching another object ({t.kind.cls})")
+                break
+        if kind.cls == "Build_MinerMk1_C":
+            free = [n for n in self.nodes if not n["occupied"] and _dist((n["x"], n["y"], n["z"]), pos) <= MINER_NODE_RADIUS_M]
+            if not free:
+                reasons.append("Must be placed on a free resource node")
+            else:
+                node = free[0]
+        missing = [f"{i} ({self.inventory.get(i, 0)}/{c})" for i, c in kind.cost.items() if self.inventory.get(i, 0) < c]
+        if missing:
+            reasons.append("Not enough materials: " + ", ".join(missing))
+        return reasons, node
+
+    def t_build(self, a):
+        kind = _match_kind(str(a["query"]))
+        if not kind or kind is BELT_KIND:
+            return {"error": "no buildable recipe matched", "nearMatches": [k.product for k in KINDS]}
+        pos = self._pos(a)
+        if kind.cls == "Build_MinerMk1_C":
+            # The real hologram snaps a miner onto the node under it.
+            near = [n for n in self.nodes if _dist((n["x"], n["y"], n["z"]), pos) <= MINER_NODE_RADIUS_M]
+            if near:
+                pos = (near[0]["x"], near[0]["y"], near[0]["z"])
+        reasons, node = self._check_place(kind, pos)
+        at = {"x": round(pos[0], 2), "y": round(pos[1], 2), "z": round(pos[2], 2)}
+        if a.get("dry_run"):
+            return {"dryRun": True, "valid": not reasons, "reasons": "; ".join(reasons), "at": at}
+        if reasons:
+            return {"error": "placement rejected by game rules", "holoClass": kind.cls.replace("Build_", "Holo_"),
+                    "reasons": "; ".join(reasons)}
+        for i, c in kind.cost.items():
+            self.inventory[i] -= c
+        t = self._place(kind, pos, float(a.get("yaw", 0)))
+        if node:
+            node["occupied"] = True
+            t.node = node
+        return {"built": kind.cls, "at": at, "yaw": t.yaw, "children": 0, "extraCostDeducted": 0}
+
+    def t_build_many(self, a):
+        results = []
+        built = failed = 0
+        for item in a["items"]:
+            _, text = self.call("build", item)
+            r = json.loads(text)
+            results.append(r)
+            if "built" in r or r.get("valid") is True:
+                built += 1
+            else:
+                failed += 1
+        return {"requested": len(a["items"]), "processed": len(results), "built": built, "failed": failed,
+                "results": results}
+
+    def _nearest_conn(self, pos, radius, direction) -> Connector | None:
+        best, bd = None, radius
+        for t in self._machines():
+            for c in t.conns:
+                if c.direction == direction and c.belt is None:
+                    d = _dist(c.pos, pos)
+                    if d <= bd:
+                        best, bd = c, d
+        return best
+
+    def _conn_info(self, c: Connector | None, pos) -> dict[str, Any] | None:
+        if not c:
+            return None
+        return {"class": c.owner.kind.cls, "distance_m": round(_dist(c.pos, pos), 1), "connected": c.belt is not None}
+
+    def t_build_belt(self, a):
+        frm = self._pos(a, "from_x", "from_y", "from_z")
+        to = self._pos(a, "to_x", "to_y", "to_z")
+        radius = float(a.get("radius_m", 6))
+        out_c = self._nearest_conn(frm, radius, "out")
+        in_c = self._nearest_conn(to, radius, "in")
+        if not out_c or not in_c:
+            return {"error": "connector not found", "fromOutput": self._conn_info(out_c, frm),
+                    "toInput": self._conn_info(in_c, to)}
+        length = _dist(out_c.pos, in_c.pos)
+        cost = max(1, math.ceil(length / 4.0))
+        if self.inventory.get("Iron Plate", 0) < cost:
+            return {"error": "belt placement did not complete", "reasons": f"Not enough materials: Iron Plate ({self.inventory.get('Iron Plate', 0)}/{cost})"}
+        mid = tuple((p + q) / 2 for p, q in zip(out_c.pos, in_c.pos))
+        at = {"x": round(mid[0], 1), "y": round(mid[1], 1), "z": round(mid[2], 1)}
+        if a.get("dry_run"):
+            return {"dryRun": True, "valid": True, "reasons": "", "at": at}
+        a_info, b_info = self._conn_info(out_c, frm), self._conn_info(in_c, to)
+        self.inventory["Iron Plate"] -= cost
+        belt = self._place(BELT_KIND, mid)
+        belt.src, belt.dst = out_c, in_c
+        out_c.belt = in_c.belt = belt
+        return {"built": BELT_KIND.cls, "at": at, "yaw": 0, "children": 0, "extraCostDeducted": 0,
+                "product": BELT_KIND.product, "from": a_info, "to": b_info,
+                "mode": str(a.get("mode", "straight"))}
+
+    def _nearest_socket(self, pos, radius) -> Thing | None:
+        best, bd = None, radius
+        for t in self._machines():
+            if t.socket and _dist(t.socket, pos) <= bd:
+                best, bd = t, _dist(t.socket, pos)
+        return best
+
+    def t_wire(self, a):
+        p1 = self._pos(a, "x1", "y1", "z1")
+        p2 = self._pos(a, "x2", "y2", "z2")
+        t1 = self._nearest_socket(p1, float(a.get("r1", 6)))
+        t2 = self._nearest_socket(p2, float(a.get("r2", 6)))
+        info = lambda t, p: None if t is None else {"class": t.kind.cls, "distance_m": round(_dist(t.socket, p), 1)}
+        if not t1 or not t2 or t1 is t2:
+            return {"error": "power connector not found", "a": info(t1, p1), "b": info(t2, p2)}
+        if _dist(t1.socket, t2.socket) > WIRE_MAX_M:
+            return {"error": "wire connect failed", "connect": False, "sameCircuit": False,
+                    "a": info(t1, p1), "b": info(t2, p2), "reason": f"longer than {WIRE_MAX_M:.0f} m"}
+        for t in (t1, t2):
+            self.circuits.setdefault(t.id, t.id)
+        r1, r2 = self._root(t1.id), self._root(t2.id)
+        if r1 == r2:
+            return {"alreadyConnected": True, "a": info(t1, p1), "b": info(t2, p2)}
+        if self.inventory.get("Wire", 0) < 1:
+            return {"error": "wire connect failed", "reasons": "Not enough materials: Wire"}
+        self.inventory["Wire"] -= 1
+        self.circuits[r2] = r1
+        mid = tuple((p + q) / 2 for p, q in zip(t1.socket, t2.socket))
+        return {"built": "Build_PowerLine", "at": {"x": round(mid[0], 1), "y": round(mid[1], 1), "z": round(mid[2], 1)},
+                "sameCircuit": True, "a": info(t1, p1), "b": info(t2, p2)}
+
+    def t_wire_chain(self, a):
+        p1 = self._pos(a, "x1", "y1", "z1")
+        p2 = self._pos(a, "x2", "y2", "z2")
+        t1 = self._nearest_socket(p1, float(a.get("r1", 6)))
+        t2 = self._nearest_socket(p2, float(a.get("r2", 6)))
+        if not t1 or not t2 or t1 is t2:
+            return {"error": "power connector not found", "a": None if t1 is None else {"class": t1.kind.cls},
+                    "b": None if t2 is None else {"class": t2.kind.cls}}
+        spacing = max(5.0, min(float(a.get("spacing_m", 25)), WIRE_MAX_M))
+        length = _dist(t1.socket, t2.socket)
+        steps = max(1, math.ceil(length / spacing))
+        prev, poles, wires = t1, 0, 0
+        pole_kind = KINDS[4]
+        for i in range(1, steps + 1):
+            if i < steps:
+                f = i / steps
+                pos = tuple(p + (q - p) * f for p, q in zip(t1.socket, t2.socket))
+                cur = self._place(pole_kind, (pos[0], pos[1] + 2.0, pos[2] - 2.0))  # socket lands on the line
+                poles += 1
+            else:
+                cur = t2
+            for t in (prev, cur):
+                self.circuits.setdefault(t.id, t.id)
+            ra, rb = self._root(prev.id), self._root(cur.id)
+            if ra != rb:
+                self.circuits[rb] = ra
+                wires += 1
+            prev = cur
+        return {"poles": poles, "wires": wires, "sameCircuit": self._root(t1.id) == self._root(t2.id),
+                "poleClass": pole_kind.cls, "a": {"class": t1.kind.cls}, "b": {"class": t2.kind.cls}}
+
+    def t_set_recipe(self, a):
+        pos = self._pos(a)
+        radius = float(a.get("radius_m", 10))
+        cands = [t for t in self._machines() if _dist(t.pos, pos) <= radius]
+        if not cands:
+            return {"error": f"no factory within {radius:.0f} m"}
+        t = min(cands, key=lambda m: _dist(m.pos, pos))
+        options = [n for n, (cls, _, _) in RECIPES.items() if cls == t.kind.cls]
+        if not options:
+            return {"error": "nearest is not a manufacturer", "class": t.kind.cls}
+        want = str(a["product"]).lower()
+        chosen = next((n for n in options if want in n.lower()), None)
+        if not chosen:
+            return {"error": "product not in machine recipes", "available": options}
+        t.recipe = chosen
+        return {"recipeSet": True, "machine": t.kind.cls, "product": chosen}
+
+    def t_get_machine_status(self, a):
+        center = self._pos(a, "near_x", "near_y", "near_z")
+        radius = float(a.get("radius_m", 50))
+        flt = str(a.get("class", "")).lower()
+        found = [t for t in self._machines() if _dist(t.pos, center) <= radius and (not flt or flt in t.kind.cls.lower())]
+        found.sort(key=lambda t: _dist(t.pos, center))
+        machines = []
+        for t in found[: int(a.get("limit", 15))]:
+            x, y, z = t.pos
+            j: dict[str, Any] = {"class": t.kind.cls, "x": x, "y": y, "z": z}
+            if t.recipe:
+                j["recipeProducts"] = [{"item": k, "perCycle": v} for k, v in RECIPES[t.recipe][2].items()]
+            elif t.kind.cls == "Build_MinerMk1_C" and t.node:
+                j["recipeProducts"] = [{"item": t.node["resource"], "perCycle": 1}]
+            else:
+                j["recipeProducts"] = "none"
+            conns = []
+            for c in t.conns:
+                cj = {"dir": c.direction, "cx": c.pos[0], "cy": c.pos[1], "cz": c.pos[2], "connected": c.belt is not None}
+                if c.direction == "out" and self.rates.get(t.id):
+                    cj["carries"] = next(iter(self.rates[t.id]))
+                if c.direction == "in" and self._inflow.get(t.id):
+                    cj["carries"] = next(iter(self._inflow[t.id]))
+                conns.append(cj)
+            j["connections"] = conns
+            j["powerSockets"] = [{"px": t.socket[0], "py": t.socket[1], "pz": t.socket[2]}] if t.socket else []
+            if t.kind.storage:
+                j["pretendStoredItems"] = {k: int(v) for k, v in t.stored.items()}
+            machines.append(j)
+        return {"totalMachines": len(found), "machines": machines}
+
+    def t_power_check(self, a):
+        center = (float(a["near_x"]), float(a["near_y"]))
+        radius = float(a.get("radius_m", 50))
+        near = [t for t in self._machines() if math.dist(center, t.pos[:2]) <= radius]
+        gens, comps = [], []
+        for t in near:
+            sock = [{"px": t.socket[0], "py": t.socket[1], "pz": t.socket[2]}] if t.socket else []
+            if t.kind.generator_mw:
+                fuel = t.id in self.generator_fueled
+                gens.append({"class": t.kind.cls, "x": t.pos[0], "y": t.pos[1], "canStart": fuel,
+                             "capacity": t.kind.generator_mw, "hasFuel": fuel, "fuelAmount": 50.0 if fuel else 0.0,
+                             "sockets": sock})
+            elif t.kind.power_mw:
+                working = bool(self.rates.get(t.id))
+                comps.append({"owner": t.kind.cls, "x": t.pos[0], "y": t.pos[1],
+                              "actual": t.kind.power_mw if working else 0.0, "target": t.kind.power_mw,
+                              "net": self._powered(t), "sockets": sock})
+        return {"generators": gens, "powerConsumers": comps}
+
+    def t_dismantle(self, a):
+        pos = self._pos(a)
+        radius = float(a.get("radius_m", 5))
+        name = str(a.get("name", "")).lower()
+        cands = [t for t in self.things if _dist(t.pos, pos) <= radius and (not name or name in t.kind.cls.lower())]
+        if not cands:
+            return {"error": f"nothing to dismantle within {radius:.0f} m"}
+        t = min(cands, key=lambda m: _dist(m.pos, pos))
+        if a.get("apply") is False:
+            return {"target": t.kind.cls, "distance_m": round(_dist(t.pos, pos), 1), "apply": False}
+        for c in t.conns:
+            if c.belt:
+                self._remove_belt(c.belt)
+        if t.kind is BELT_KIND:
+            self._remove_belt(t)
+        if t.node:
+            t.node["occupied"] = False
+        if t in self.things:
+            self.things.remove(t)
+        for i, c in t.kind.cost.items():
+            self.inventory[i] = self.inventory.get(i, 0) + c
+        return {"dismantled": t.kind.cls, "gone": True}
+
+    def _remove_belt(self, belt: Thing) -> None:
+        for c in (belt.src, belt.dst):
+            if c:
+                c.belt = None
+        if belt in self.things:
+            self.things.remove(belt)

@@ -1,0 +1,805 @@
+[
+ {
+  "name": "get_game_info",
+  "description": "Current map name and world time.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {}
+  }
+ },
+ {
+  "name": "get_player_state",
+  "description": "Player position (meters), yaw, health, velocity.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {}
+  }
+ },
+ {
+  "name": "list_buildables",
+  "description": "List built machines/structures with class and location. Args: max (int, default 100).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "max": {
+     "type": "integer"
+    }
+   }
+  }
+ },
+ {
+  "name": "get_buildables_summary",
+  "description": "Histogram of all built objects grouped by class name, sorted by count.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {}
+  }
+ },
+ {
+  "name": "find_buildables",
+  "description": "Find buildables by class-name substring and/or radius around a point (meters). Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "near_x": {
+     "type": "number"
+    },
+    "near_y": {
+     "type": "number"
+    },
+    "near_z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    },
+    "limit": {
+     "type": "integer"
+    }
+   }
+  }
+ },
+ {
+  "name": "get_player_inventory",
+  "description": "Player inventory: item display names and counts, total slots.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {}
+  }
+ },
+ {
+  "name": "set_recipe",
+  "description": "Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    },
+    "product": {
+     "type": "string"
+    },
+    "radius_m": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x",
+    "y",
+    "z",
+    "product"
+   ]
+  }
+ },
+ {
+  "name": "get_ground_z",
+  "description": "Terrain/building surface Z (meters) at x,y via down-ward trace. Args: x,y (meters).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x",
+    "y"
+   ]
+  }
+ },
+ {
+  "name": "resource_node",
+  "description": "Inspect nearest resource node: occupied flag, fix_miner assigns the node to a nearby spawned miner (vanilla SetResourceNode path). Args: x, y (meters), radius_m (default 40), clear_occupied (bool), fix_miner (bool), step (int, diagnostics).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    },
+    "clear_occupied": {
+     "type": "boolean"
+    },
+    "fix_miner": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "x",
+    "y"
+   ]
+  }
+ },
+ {
+  "name": "get_resource_nodes",
+  "description": "Resource nodes: resource name, purity (Impure/Normal/Pure), location in meters. Args: limit (default 60).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "limit": {
+     "type": "integer"
+    }
+   }
+  }
+ },
+ {
+  "name": "list_recipes",
+  "description": "Game crafting/build recipes (products + ingredients with display names; buildable recipes marked with hologram class). Args: item (substring filter on product names, e.g. 'conveyor'), limit (default 40).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "item": {
+     "type": "string"
+    },
+    "limit": {
+     "type": "integer"
+    }
+   }
+  }
+ },
+ {
+  "name": "teleport_player",
+  "description": "Teleport the player to x,y,z in meters.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x",
+    "y",
+    "z"
+   ]
+  }
+ },
+ {
+  "name": "lightweight_convert",
+  "description": "Convert lightweight instanced buildables (foundations!) into real actors within radius of a point.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x",
+    "y",
+    "z"
+   ]
+  }
+ },
+ {
+  "name": "lightweight_list",
+  "description": "List lightweight instanced buildables (foundations/walls) near x,y within radius_m: class, index, position.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x",
+    "y"
+   ]
+  }
+ },
+ {
+  "name": "lightweight_remove",
+  "description": "Remove lightweight instanced buildables near x,y within radius_m (cleanup).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x",
+    "y"
+   ]
+  }
+ },
+ {
+  "name": "spawn_buildable",
+  "description": "Spawn a buildable class directly (for special classes with no build recipe, e.g. Build_Hub_C). Args: query (exact class name preferred), x,y,z (meters), yaw (deg).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "query": {
+     "type": "string"
+    },
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    },
+    "yaw": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "query"
+   ]
+  }
+ },
+ {
+  "name": "move_buildable",
+  "description": "Move the nearest buildable whose class contains 'name' (from near_x/y/z within radius_m) to x,y,z. Useful for relocating stasis-parked buildables. Args: name, near_x,near_y,near_z, radius_m, x,y,z.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "near_x": {
+     "type": "number"
+    },
+    "near_y": {
+     "type": "number"
+    },
+    "near_z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    },
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "name",
+    "x",
+    "y",
+    "z"
+   ]
+  }
+ },
+ {
+  "name": "set_phase",
+  "description": "Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "index": {
+     "type": "integer"
+    }
+   },
+   "required": [
+    "index"
+   ]
+  }
+ },
+ {
+  "name": "give_item",
+  "description": "Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "item": {
+     "type": "string"
+    },
+    "count": {
+     "type": "integer"
+    },
+    "storage_x": {
+     "type": "number"
+    },
+    "storage_y": {
+     "type": "number"
+    },
+    "storage_z": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "item"
+   ]
+  }
+ },
+ {
+  "name": "build",
+  "description": "Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "query": {
+     "type": "string"
+    },
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    },
+    "yaw": {
+     "type": "number"
+    },
+    "grid": {
+     "type": "number"
+    },
+    "flat_z": {
+     "type": "number"
+    },
+    "dry_run": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "query",
+    "x",
+    "y",
+    "z"
+   ]
+  }
+ },
+ {
+  "name": "build_belt",
+  "description": "Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "from_x": {
+     "type": "number"
+    },
+    "from_y": {
+     "type": "number"
+    },
+    "from_z": {
+     "type": "number"
+    },
+    "to_x": {
+     "type": "number"
+    },
+    "to_y": {
+     "type": "number"
+    },
+    "to_z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    },
+    "query": {
+     "type": "string"
+    },
+    "mode": {
+     "type": "string",
+     "enum": [
+      "straight",
+      "curve"
+     ]
+    },
+    "via": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "x": {
+        "type": "number"
+       },
+       "y": {
+        "type": "number"
+       },
+       "z": {
+        "type": "number"
+       }
+      }
+     }
+    },
+    "max_steps": {
+     "type": "integer"
+    },
+    "dry_run": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "from_x",
+    "from_y",
+    "from_z",
+    "to_x",
+    "to_y",
+    "to_z"
+   ]
+  }
+ },
+ {
+  "name": "build_many",
+  "description": "Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "items": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "query": {
+        "type": "string"
+       },
+       "x": {
+        "type": "number"
+       },
+       "y": {
+        "type": "number"
+       },
+       "z": {
+        "type": "number"
+       },
+       "yaw": {
+        "type": "number"
+       },
+       "grid": {
+        "type": "number"
+       },
+       "flat_z": {
+        "type": "number"
+       },
+       "dry_run": {
+        "type": "boolean"
+       }
+      },
+      "required": [
+       "query",
+       "x",
+       "y",
+       "z"
+      ]
+     }
+    }
+   },
+   "required": [
+    "items"
+   ]
+  }
+ },
+ {
+  "name": "wire",
+  "description": "Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x1": {
+     "type": "number"
+    },
+    "y1": {
+     "type": "number"
+    },
+    "z1": {
+     "type": "number"
+    },
+    "x2": {
+     "type": "number"
+    },
+    "y2": {
+     "type": "number"
+    },
+    "z2": {
+     "type": "number"
+    },
+    "r1": {
+     "type": "number"
+    },
+    "r2": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x1",
+    "y1",
+    "z1",
+    "x2",
+    "y2",
+    "z2"
+   ]
+  }
+ },
+ {
+  "name": "wire_chain",
+  "description": "Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x1": {
+     "type": "number"
+    },
+    "y1": {
+     "type": "number"
+    },
+    "z1": {
+     "type": "number"
+    },
+    "x2": {
+     "type": "number"
+    },
+    "y2": {
+     "type": "number"
+    },
+    "z2": {
+     "type": "number"
+    },
+    "r1": {
+     "type": "number"
+    },
+    "r2": {
+     "type": "number"
+    },
+    "spacing_m": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x1",
+    "y1",
+    "z1",
+    "x2",
+    "y2",
+    "z2"
+   ]
+  }
+ },
+ {
+  "name": "get_machine_status",
+  "description": "Factories near point: class, location, current recipe products, connections (in/out, connected, item on output). Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "near_x": {
+     "type": "number"
+    },
+    "near_y": {
+     "type": "number"
+    },
+    "near_z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    },
+    "class": {
+     "type": "string"
+    },
+    "limit": {
+     "type": "integer"
+    }
+   },
+   "required": [
+    "near_x",
+    "near_y",
+    "near_z"
+   ]
+  }
+ },
+ {
+  "name": "power_check",
+  "description": "Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle). Args: near_x,near_y,radius_m.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "near_x": {
+     "type": "number"
+    },
+    "near_y": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "near_x",
+    "near_y"
+   ]
+  }
+ },
+ {
+  "name": "dismantle",
+  "description": "Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    },
+    "name": {
+     "type": "string"
+    },
+    "apply": {
+     "type": "boolean"
+    },
+    "force": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "x",
+    "y",
+    "z"
+   ]
+  }
+ },
+ {
+  "name": "list_trains",
+  "description": "List all trains on the railroad network: train name, self-driving status, vehicles, current stop, and configured timetable stops with rules and wait durations. Args: limit (default 50).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "limit": {
+     "type": "integer"
+    }
+   }
+  }
+ },
+ {
+  "name": "set_train_timetable",
+  "description": "Configure timetable and self-driving status of a train. Target train by train_name or near locomotive coords. Stops: array of { station_name, near_x/y/z, rule ('once'|'full'), duration (seconds) }. Toggle self_driving (bool).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "train_name": {
+     "type": "string"
+    },
+    "near_x": {
+     "type": "number"
+    },
+    "near_y": {
+     "type": "number"
+    },
+    "near_z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    },
+    "self_driving": {
+     "type": "boolean"
+    },
+    "stops": {
+     "type": "array",
+     "items": {
+      "type": "object",
+      "properties": {
+       "station_name": {
+        "type": "string"
+       },
+       "near_x": {
+        "type": "number"
+       },
+       "near_y": {
+        "type": "number"
+       },
+       "near_z": {
+        "type": "number"
+       },
+       "rule": {
+        "type": "string",
+        "enum": [
+         "once",
+         "full"
+        ]
+       },
+       "duration": {
+        "type": "number"
+       }
+      }
+     }
+    }
+   }
+  }
+ },
+ {
+  "name": "set_train_self_driving",
+  "description": "Enable or disable self-driving for a specific train by name. Args: train_name (string), enabled (bool, default true).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "train_name": {
+     "type": "string"
+    },
+    "enabled": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "train_name"
+   ]
+  }
+ }
+]
