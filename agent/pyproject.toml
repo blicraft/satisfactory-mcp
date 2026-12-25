@@ -22,4 +22,4 @@ build-backend = "setuptools.build_meta"
 include = ["sfagent*"]
 
 [tool.setuptools.package-data]
-"sfagent.fakegame" = ["mod_tools.json"]
+"sfagent.fakegame" = ["mod_tools.json", "companion_tools.json"]
