@@ -1,5 +1,7 @@
 # Satisfactory MCP
 
+> **This is Steve's branch of [ksooad/satisfactory-mcp](https://github.com/ksooad/satisfactory-mcp)** (MIT, original copyright kept in [LICENSE](LICENSE)). On top of the original mod it adds `agent/`, a model-agnostic Python agent (in progress) and a knowledge store the bot learns from, including Satisfactory videos you pick. See [docs/YOUTUBE_LEARNING.md](docs/YOUTUBE_LEARNING.md) and [agent/README.md](agent/README.md).
+
 An in-game MCP server for Satisfactory (SML mod): control building and production from any MCP client (Claude, Hermes, your own script) over HTTP JSON-RPC. All construction goes **through the native hologram pipeline** — the game itself validates placement (clearance, foundations, cost) and builds exactly like a player would.
 
 > Single-player Creative/sandbox only. This is an automation tool, not a multiplayer cheat: the server binds to `127.0.0.1` exclusively.
@@ -63,6 +65,15 @@ Source/SatisfactoryMCP/
   Private/McpRpc.cpp          — JSON-RPC 2.0 layer (initialize, tools/list, tools/call)
   Private/McpTools.cpp        — all tools: hologram pipeline, lightweight subsystem, power
   Private/SatisfactoryMCPModule.cpp — starts the server at game startup
+```
+
+## Additions in this branch
+
+```
+agent/                     — Python side: sfagent package (knowledge store now, agent loop next)
+  sfagent/knowledge/       — schema, SQLite store, YouTube transcript and Gemini ingestion, LLM extraction, CLI
+  tests/                   — pytest suite for the knowledge store
+docs/YOUTUBE_LEARNING.md   — how video learning works and why it is grounding, not training
 ```
 
 ## License

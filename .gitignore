@@ -13,3 +13,9 @@ mcp_token.txt
 # Backups
 *.bak_preABCD
 *.old_raw_builds
+
+# sfagent
+knowledge.sqlite3
+__pycache__/
+.pytest_cache/
+*.egg-info/
