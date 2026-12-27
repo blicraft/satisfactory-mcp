@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import macros
+from . import macros, patterns as patterns_mod
 from .llm import ChatModel, Reply, ToolCall
 from .mcp_client import ToolResult, ToolRouter
 
@@ -37,7 +37,8 @@ You have your own body and inventory; the game applies your reach, costs and are
 
 # The small tool set for local or cheap models: whole-job actions plus a few looks.
 SIMPLE_TOOLS = {"get_player_state", "get_resource_nodes", "bot_state", "list_claims", "send_chat_message",
-                "build_production_line", "summarize_area", "finish", "wait", "search_knowledge"}
+                "build_production_line", "summarize_area", "finish", "wait", "search_knowledge",
+                "list_patterns", "build_pattern"}
 
 SIMPLE_PROMPT = """You play Satisfactory through tools. Goal: {goal}
 Use build_production_line for whole lines and summarize_area to check. Call finish with a one-line summary when done or stuck.
@@ -101,12 +102,14 @@ class Agent:
         bot: str | None = None,
         should_stop: Callable[[], bool] | None = None,
         toolset: str = "full",
+        patterns: "patterns_mod.PatternLibrary | None" = None,
         compact: bool = True,
         keep_recent_results: int = 8,
     ) -> None:
         if toolset not in ("full", "simple"):
             raise ValueError("toolset must be 'full' or 'simple'")
         self.toolset, self.compact, self.keep_recent_results = toolset, compact, keep_recent_results
+        self.patterns = patterns
         self.bot = bot
         self.should_stop = should_stop or (lambda: False)
         self.router, self.model, self.goal = router, model, goal
@@ -151,6 +154,8 @@ class Agent:
                 t = {**t, "inputSchema": schema}
             specs.append(t)
         specs += macros.MACRO_TOOLS + LOCAL_TOOLS
+        if self.patterns is not None:
+            specs += patterns_mod.PATTERN_TOOLS
         if self.knowledge is not None:
             specs.append(KNOWLEDGE_TOOL)
         if self.toolset == "simple":
@@ -167,6 +172,11 @@ class Agent:
                 lines = [json.dumps({k: h[k] for k in h if k not in ("id", "status")})[:800] for h in hits]
                 kb = ("\nExamples from experienced players (adapt to the real map; re-check numbers):\n"
                       + "\n".join(f"- {l}" for l in lines) + "\n")
+        if self.patterns is not None:
+            saved = self.patterns.list()
+            if saved:
+                kb += ("\nSaved patterns learned from the player (prefer build_pattern when one fits): "
+                       + "; ".join(f"{p['name']} (makes {', '.join(p['makes']) or 'nothing set'} on {p['on']})" for p in saved) + "\n")
         template = SIMPLE_PROMPT if self.toolset == "simple" else SYSTEM_PROMPT
         prompt = template.format(goal=self.goal, mode_rules=mode, knowledge=kb)
         return (BOT_PROMPT.format(bot=self.bot) + "\n" + prompt) if self.bot else prompt
@@ -211,6 +221,14 @@ class Agent:
             return ToolResult(json.dumps(self._wait(call.arguments.get("seconds", 0))), False)
         if call.name == "build_production_line":
             r = macros.build_production_line(self._game_json, self._wait, call.arguments, bot=self.bot)
+            return ToolResult(json.dumps(r), "error" in r)
+        if call.name == "list_patterns" and self.patterns is not None:
+            return ToolResult(json.dumps(self.patterns.list()), False)
+        if call.name == "build_pattern" and self.patterns is not None:
+            pat = self.patterns.get(str(call.arguments.get("name", "")))
+            if not pat:
+                return ToolResult(json.dumps({"error": "no such pattern", "saved": [p["name"] for p in self.patterns.list()]}), True)
+            r = patterns_mod.build_pattern(self._game_json, self._wait, pat, call.arguments, bot=self.bot)
             return ToolResult(json.dumps(r), "error" in r)
         if call.name == "summarize_area":
             return ToolResult(json.dumps(macros.summarize_area(self._game_json, call.arguments)), False)

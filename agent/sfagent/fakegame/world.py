@@ -30,6 +30,7 @@ IMPLEMENTED = {
     # companion API (proposed for the mod, see docs/COMPANIONS.md)
     "spawn_bot", "list_bots", "bot_state", "bot_move", "bot_set_task", "claim_area", "release_area",
     "list_claims", "get_chat_messages", "send_chat_message",
+    "start_recording", "stop_recording", "get_recording",
 }
 BOT_REACH_M = 30.0
 BOT_SPEED_MPS = 8.0
@@ -146,6 +147,8 @@ class FakeWorld:
         self.claims: list[Claim] = []
         self._next_claim = 1
         self.chat: list[dict[str, Any]] = []
+        self.events: list[dict[str, Any]] = []  # every build, belt, wire, recipe and dismantle, for recordings
+        self.recordings: dict[int, dict[str, Any]] = {}
         self.player = (0.0, 0.0, 10.0)
         self.inventory: dict[str, int] = {
             "Portable Miner": 4, "Iron Plate": 200, "Iron Rod": 100, "Wire": 200, "Concrete": 100,
@@ -236,6 +239,14 @@ class FakeWorld:
             if c.bot != bot.name and math.dist((c.x, c.y), pos[:2]) <= c.radius:
                 reasons.append(f"inside {c.bot}'s claimed area (claim {c.id}: {c.purpose or 'no purpose given'})")
         return reasons
+
+    def _event(self, a: dict[str, Any], kind: str, **data) -> None:
+        self.events.append({"seq": len(self.events) + 1, "t": round(self.now(), 1),
+                            "by": a.get("bot") or "player", "type": kind, **data})
+
+    @staticmethod
+    def _conn_index(c: Connector) -> int:
+        return [x for x in c.owner.conns if x.direction == c.direction].index(c)
 
     def say(self, sender: str, text: str) -> dict[str, Any]:
         msg = {"id": len(self.chat) + 1, "sender": sender, "text": text, "worldTimeSeconds": round(self.now(), 1)}
@@ -441,6 +452,8 @@ class FakeWorld:
         if node:
             node["occupied"] = True
             t.node = node
+        self._event(a, "build", id=t.id, cls=kind.cls, query=kind.product, x=t.pos[0], y=t.pos[1], z=t.pos[2],
+                    yaw=t.yaw, node=None if not node else {"resource": node["resource"], "purity": node["purity"]})
         return {"built": kind.cls, "at": at, "yaw": t.yaw, "children": 0, "extraCostDeducted": 0}
 
     def t_build_many(self, a):
@@ -501,6 +514,8 @@ class FakeWorld:
         belt = self._place(BELT_KIND, mid)
         belt.src, belt.dst = out_c, in_c
         out_c.belt = in_c.belt = belt
+        self._event(a, "belt", id=belt.id, frm=out_c.owner.id, out=self._conn_index(out_c), to=in_c.owner.id,
+                    inp=self._conn_index(in_c), tier=BELT_KIND.product)
         return {"built": BELT_KIND.cls, "at": at, "yaw": 0, "children": 0, "extraCostDeducted": 0,
                 "product": BELT_KIND.product, "from": a_info, "to": b_info,
                 "mode": str(a.get("mode", "straight"))}
@@ -533,6 +548,7 @@ class FakeWorld:
             return {"error": "wire connect failed", "reasons": "Not enough materials: Wire"}
         inv["Wire"] -= 1
         self.circuits[r2] = r1
+        self._event(a, "wire", a_id=t1.id, b_id=t2.id)
         mid = tuple((p + q) / 2 for p, q in zip(t1.socket, t2.socket))
         return {"built": "Build_PowerLine", "at": {"x": round(mid[0], 1), "y": round(mid[1], 1), "z": round(mid[2], 1)},
                 "sameCircuit": True, "a": info(t1, p1), "b": info(t2, p2)}
@@ -565,6 +581,7 @@ class FakeWorld:
                 self.circuits[rb] = ra
                 wires += 1
             prev = cur
+        self._event(a, "power_link", a_id=t1.id, b_id=t2.id, poles=poles)
         return {"poles": poles, "wires": wires, "sameCircuit": self._root(t1.id) == self._root(t2.id),
                 "poleClass": pole_kind.cls, "a": {"class": t1.kind.cls}, "b": {"class": t2.kind.cls}}
 
@@ -586,6 +603,7 @@ class FakeWorld:
         if not chosen:
             return {"error": "product not in machine recipes", "available": options}
         t.recipe = chosen
+        self._event(a, "recipe", id=t.id, product=chosen)
         return {"recipeSet": True, "machine": t.kind.cls, "product": chosen}
 
     def t_get_machine_status(self, a):
@@ -664,6 +682,7 @@ class FakeWorld:
         inv = self._inv(bot)
         for i, c in t.kind.cost.items():
             inv[i] = inv.get(i, 0) + c
+        self._event(a, "dismantle", id=t.id, cls=t.kind.cls)
         return {"dismantled": t.kind.cls, "gone": True}
 
     def _remove_belt(self, belt: Thing) -> None:
@@ -749,6 +768,30 @@ class FakeWorld:
 
     def t_list_claims(self, a):
         return {"claims": [c.__dict__ for c in self.claims]}
+
+    def t_start_recording(self, a):
+        rid = len(self.recordings) + 1
+        who = str(a.get("who") or "player")
+        self.recordings[rid] = {"id": rid, "name": str(a.get("name", ""))[:80], "who": who,
+                                "start": len(self.events), "end": None, "startedAt": round(self.now(), 1)}
+        return {"recording": rid, "watching": who}
+
+    def t_stop_recording(self, a):
+        r = self.recordings.get(int(a["recording"]))
+        if not r:
+            return {"error": f"no recording {a['recording']}"}
+        if r["end"] is None:
+            r["end"] = len(self.events)
+        return self.t_get_recording(a)
+
+    def t_get_recording(self, a):
+        r = self.recordings.get(int(a["recording"]))
+        if not r:
+            return {"error": f"no recording {a['recording']}"}
+        end = r["end"] if r["end"] is not None else len(self.events)
+        evs = [e for e in self.events[r["start"]:end] if r["who"] in ("any", e["by"])]
+        return {"recording": r["id"], "name": r["name"], "who": r["who"], "finished": r["end"] is not None,
+                "events": evs}
 
     def t_get_chat_messages(self, a):
         since = int(a.get("since_id", 0))

@@ -22,10 +22,14 @@ from typing import Any, Callable
 from .llm import ChatModel
 from .loop import Agent, AgentResult
 from .mcp_client import ToolRouter
+from .patterns import PatternLibrary, build_pattern, pattern_from_recording
 
 TEAM_WORDS = ("team", "bots", "everyone", "crew", "all")
 STATUS_WORDS = {"status", "status?", "what are you doing", "what are you doing?", "report"}
 STOP_WORDS = {"stop", "stop.", "cancel", "halt"}
+WATCH_RE = re.compile(r"^(watch me|watch this|learn this|record me)\b", re.I)
+SAVE_RE = re.compile(r"^(?:done[,.]?\s*)?(?:save (?:that|it|this) as|call (?:that|it|this)|done watching[,.]?\s*call it)\s+(.+?)[.!]?$", re.I)
+BUILD_PATTERN_RE = re.compile(r"^build (?:the |a |an |another )?(.+?)(?: again)?[.!]?$", re.I)
 
 
 @dataclass
@@ -70,7 +74,10 @@ class Crew:
         spawn_at: tuple[float, float, float] | None = None,
         agent_kwargs: dict[str, Any] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
+        patterns: PatternLibrary | None = None,
     ) -> None:
+        self.patterns = patterns
+        self.recording: tuple[int, str] | None = None  # (recording id, bot who is watching)
         self.router = router
         self.workers = {name: BotWorker(name, m) for name, m in models.items()}
         self.spawn_at = spawn_at
@@ -134,10 +141,54 @@ class Crew:
                     self.workers[b].stop.set()
                     self.say(b, "Stopping.")
                 continue
+            if self._watch_command(bot or targets[0], text):
+                continue
             order = Order(bot, text, m["sender"], m["id"])
             orders.append(order)
             self._assign(order)
         return orders
+
+    def _watch_command(self, bot: str, text: str) -> bool:
+        """'watch me' starts recording the player's builds; 'save that as NAME' turns them into a pattern."""
+        if self.patterns is None:
+            return False
+        if WATCH_RE.match(text.strip()):
+            if self.recording:
+                self.say(bot, "I'm already watching. Say \"save that as <name>\" when you're done.")
+                return True
+            r = self._call("start_recording", who="player", name="")
+            if "error" in r:
+                self.say(bot, f"I can't record here: {r['error']}")
+                return True
+            self.recording = (r["recording"], bot)
+            self.say(bot, "Watching. Build it the way you like it, then say \"save that as <name>\".")
+            return True
+        m = SAVE_RE.match(text.strip())
+        if m:
+            if not self.recording:
+                self.say(bot, "I wasn't watching. Say \"watch me\" first.")
+                return True
+            rid, _ = self.recording
+            self.recording = None
+            rec = self._call("stop_recording", recording=rid)
+            try:
+                pat = pattern_from_recording(rec, m.group(1).strip())
+            except ValueError as e:
+                self.say(bot, f"Nothing to save: {e}.")
+                return True
+            self.patterns.save(pat)
+            makes = ", ".join(pat["makes"]) or "nothing yet (no recipe set)"
+            self.say(bot, f"Saved \"{pat['name']}\": {len(pat['pieces'])} pieces, makes {makes}, "
+                          f"on {pat['anchorResource'] or 'any spot'}. Say \"build {pat['name']}\" any time.")
+            return True
+        return False
+
+    def _pattern_for(self, text: str) -> dict[str, Any] | None:
+        """'build iron starter' (exactly a saved name) skips the model entirely: zero tokens."""
+        if self.patterns is None:
+            return None
+        m = BUILD_PATTERN_RE.match(text.strip())
+        return self.patterns.get(m.group(1)) if m else None
 
     def _assign(self, order: Order) -> None:
         if order.bot is None:
@@ -155,10 +206,18 @@ class Crew:
         w.current, w.stop = order, threading.Event()
         self.say(w.name, f"On it: {order.text}")
         self._call("bot_set_task", bot=w.name, task=order.text[:100])
-        agent = Agent(self.router, w.model, order.text, bot=w.name, should_stop=w.stop.is_set,
+        agent = Agent(self.router, w.model, order.text, bot=w.name, should_stop=w.stop.is_set, patterns=self.patterns,
                       on_event=lambda e, n=w.name: self.on_event({**e, "bot": n}), **self.agent_kwargs)
         try:
-            result = agent.run()
+            pat = self._pattern_for(order.text)
+            if pat:  # a saved pattern by exact name: no model call, no tokens
+                r = build_pattern(agent._game_json, agent._wait, pat, {}, bot=w.name)
+                ok = bool(r.get("working"))
+                summary = (f"Built {pat['name']}, making {', '.join(r.get('making', []))}." if ok else
+                           f"Built {pat['name']} but it isn't working yet: {'; '.join(r.get('problems', [])[:3]) or r.get('error', '')}")
+                result = AgentResult(True, ok, summary, 0, 0, {"pattern": 1})
+            else:
+                result = agent.run()
         except Exception as e:  # a model or network failure shouldn't kill the crew
             result = AgentResult(False, False, f"I hit an error: {e}", 0, 0)
         w.results.append(result)

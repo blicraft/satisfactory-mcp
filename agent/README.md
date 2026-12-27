@@ -22,6 +22,11 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
   `build_production_line` (miner, splitter, up to 3 machines, merger,
   storage, belts, recipes, power, then a check) and `summarize_area` (counts,
   what's flowing, and a short list of problems).
+- `sfagent/patterns.py`: **watch me play**. Turns a recording of your builds
+  into a pattern (pieces, belts, power, recipes relative to the node) that a
+  bot can rebuild elsewhere in one call. In chat: "Rusty, watch me", "Rusty,
+  save that as iron starter", "Rusty, build iron starter" (that last one uses
+  no AI model at all). See [../docs/WATCH_ME.md](../docs/WATCH_ME.md).
 - `sfagent/bench.py`: **benchmark**. Five set jobs in the pretend game, scored
   by what actually reaches storage in a minute (not by what the model claims),
   with steps and tokens recorded for each run.
@@ -36,7 +41,7 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
   belts, power lines with a 100 m reach, a fueled coal generator near spawn,
   build costs, clearance checks and dry runs. 20 of the mod's 30 tools work;
   the rest return an error. It also implements the proposed companion tools
-  (bots with bodies, inventories, walking, area claims, and chat), which the
+  (bots with bodies, inventories, walking, area claims, chat, and recording what you build), which the
   C++ mod doesn't have yet. Rates are the standard early-game ones; build costs
   are approximate. It is a stand-in for testing, not a model of the game.
 - `sfagent/knowledge/`: what the bot learns from videos you pick. See
@@ -47,7 +52,7 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
 ```bash
 cd agent
 python -m pip install -e '.[dev]'
-python -m pytest                         # 39 tests, no game or API key needed
+python -m pytest                         # 45 tests, no game or API key needed
 
 sfagent pretend-game --port 8898 --token demo &
 export ANTHROPIC_API_KEY=...             # or OPENAI_API_KEY, or run Ollama locally

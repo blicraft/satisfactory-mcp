@@ -19,3 +19,5 @@ knowledge.sqlite3
 __pycache__/
 .pytest_cache/
 *.egg-info/
+patterns/
+bench_results.jsonl

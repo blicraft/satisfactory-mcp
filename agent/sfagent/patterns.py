@@ -1,0 +1,211 @@
+"""Watch-me-play patterns: turn a recording of your builds into a layout a bot can rebuild elsewhere.
+
+A recording (from the companion API's start_recording / stop_recording) lists
+what was built, where, and how it was belted, wired and set up. A pattern keeps
+the same pieces relative to an anchor (the first miner's node, or the first
+piece), so it can be rebuilt at another node with one call. Power that came
+from outside the recording (your generator) becomes "connect this piece to the
+nearest powered connector".
+
+v1 limits: same orientation as recorded (no rotation yet), the anchor
+resource must match (an iron pattern goes on iron), and pieces removed during
+the recording are dropped.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import re
+import time
+from pathlib import Path
+from typing import Any, Callable
+
+from .macros import SHORT, _powered_socket, summarize_area
+
+Call = Callable[..., dict[str, Any]]
+Wait = Callable[[float], None]
+BOT_REACH_M = 25.0  # stay a little inside the 30 m build reach
+
+PATTERN_TOOLS = [
+    {"name": "list_patterns",
+     "description": "Saved build patterns learned from watching the player: name, what it makes, pieces, note.",
+     "inputSchema": {"type": "object", "properties": {}}},
+    {"name": "build_pattern",
+     "description": ("Rebuild a saved pattern: same pieces, belts, recipes and power as recorded, placed on the nearest "
+                     "free node of the pattern's resource (or at node_x/node_y/node_z), then checked."),
+     "inputSchema": {"type": "object", "properties": {
+         "name": {"type": "string"}, "node_x": {"type": "number"}, "node_y": {"type": "number"},
+         "node_z": {"type": "number"}}, "required": ["name"]}},
+]
+PATTERN_NAMES = {t["name"] for t in PATTERN_TOOLS}
+
+
+def slug(name: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:60] or "pattern"
+
+
+def pattern_from_recording(rec: dict[str, Any], name: str, note: str = "") -> dict[str, Any]:
+    events = rec.get("events", [])
+    removed = {e["id"] for e in events if e["type"] == "dismantle"}
+    builds = [e for e in events if e["type"] == "build" and e["id"] not in removed]
+    if not builds:
+        raise ValueError("the recording has no buildings in it")
+    index = {e["id"]: i for i, e in enumerate(builds)}
+    anchor = next((e for e in builds if e.get("node")), builds[0])
+    ax, ay, az = anchor["x"], anchor["y"], anchor["z"]
+    pieces = [{"i": i, "query": e["query"], "cls": e["cls"], "dx": round(e["x"] - ax, 2), "dy": round(e["y"] - ay, 2),
+               "dz": round(e["z"] - az, 2), "yaw": e.get("yaw", 0)} for i, e in enumerate(builds)]
+    belts = [{"from": index[e["frm"]], "out": e["out"], "to": index[e["to"]], "in": e["inp"], "tier": e.get("tier")}
+             for e in events if e["type"] == "belt" and e["frm"] in index and e["to"] in index]
+    wires = [{"a": index[e["a_id"]], "b": index[e["b_id"]]} for e in events
+             if e["type"] == "wire" and e["a_id"] in index and e["b_id"] in index]
+    external = []
+    for e in events:
+        if e["type"] in ("wire", "power_link"):
+            inside = [x for x in (e["a_id"], e["b_id"]) if x in index]
+            if len(inside) == 1:  # one end is outside the recording: an existing power source
+                external.append(index[inside[0]])
+    recipes = {}
+    for e in events:
+        if e["type"] == "recipe" and e["id"] in index:
+            recipes[index[e["id"]]] = e["product"]  # the last recipe set wins
+    products = sorted(set(recipes.values()))
+    return {
+        "name": name, "slug": slug(name), "note": note[:200], "created": time.strftime("%Y-%m-%d"),
+        "learnedFrom": rec.get("who", "player"), "anchorResource": (anchor.get("node") or {}).get("resource"),
+        "makes": products, "pieces": pieces, "belts": belts, "wires": wires,
+        "powerFromOutside": sorted(set(external)), "recipes": [{"i": i, "product": p} for i, p in sorted(recipes.items())],
+    }
+
+
+class PatternLibrary:
+    def __init__(self, folder: str | Path = "patterns") -> None:
+        self.folder = Path(folder)
+        self.folder.mkdir(parents=True, exist_ok=True)
+
+    def save(self, pattern: dict[str, Any]) -> Path:
+        path = self.folder / f"{pattern['slug']}.json"
+        path.write_text(json.dumps(pattern, indent=1), encoding="utf-8")
+        return path
+
+    def get(self, name: str) -> dict[str, Any] | None:
+        path = self.folder / f"{slug(name)}.json"
+        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+
+    def list(self) -> list[dict[str, Any]]:
+        out = []
+        for p in sorted(self.folder.glob("*.json")):
+            d = json.loads(p.read_text(encoding="utf-8"))
+            out.append({"name": d["name"], "makes": d["makes"], "on": d.get("anchorResource"),
+                        "pieces": len(d["pieces"]), "note": d.get("note", "")})
+        return out
+
+
+def _free_node_for(call: Call, resource: str, near: tuple[float, float]) -> dict[str, Any] | None:
+    nodes = [n for n in call("get_resource_nodes", limit=200).get("nodes", []) if n.get("resource") == resource]
+    for n in sorted(nodes, key=lambda n: math.dist(near, (n["x"], n["y"]))):
+        if not call("find_buildables", name="Miner", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4).get("totalMatches"):
+            return n
+    return None
+
+
+def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[str, Any], bot: str | None = None) -> dict[str, Any]:
+    problems: list[str] = []
+    here = (call("bot_state") if bot else call("get_player_state")).get("positionMeters", {"x": 0, "y": 0, "z": 0})
+    if args.get("node_x") is not None and args.get("node_y") is not None:
+        ax, ay = float(args["node_x"]), float(args["node_y"])
+        az = float(args.get("node_z", here["z"]))
+        for n in call("get_resource_nodes", limit=200).get("nodes", []):
+            if math.dist((n["x"], n["y"]), (ax, ay)) < 4:
+                ax, ay, az = n["x"], n["y"], n["z"]
+    elif pattern.get("anchorResource"):
+        n = _free_node_for(call, pattern["anchorResource"], (here["x"], here["y"]))
+        if not n:
+            return {"error": f"no free {pattern['anchorResource']} node for pattern {pattern['name']}"}
+        ax, ay, az = n["x"], n["y"], n["z"]
+    else:
+        ax, ay, az = here["x"] + 15, here["y"], here["z"]
+    spots = [(ax + p["dx"], ay + p["dy"], az + p["dz"]) for p in pattern["pieces"]]
+    cx, cy = sum(s[0] for s in spots) / len(spots), sum(s[1] for s in spots) / len(spots)
+    radius = max(math.dist((cx, cy), s[:2]) for s in spots) + 8
+
+    pos = [here["x"], here["y"], here["z"]]
+    claim_id = None
+
+    def near(x: float, y: float, z: float) -> None:
+        """Bots walk until the spot is within reach."""
+        if bot and math.dist(pos[:2], (x, y)) > BOT_REACH_M:
+            mv = call("bot_move", x=x, y=y, z=z)
+            wait(float(mv.get("etaSeconds", 0)) + 1)
+            pos[:] = [x, y, z]
+
+    if bot:
+        c = call("claim_area", x=cx, y=cy, radius_m=min(radius, 80), purpose=f"pattern {pattern['name']}")
+        if "error" in c:
+            return {"error": f"site is taken: {c['error']}"}
+        claim_id = c["claimed"]["id"]
+
+    # Build pieces in recorded order, walking as needed.
+    for p, (x, y, z) in zip(pattern["pieces"], spots):
+        near(x, y, z)
+        r = call("build", query=p["query"], x=x, y=y, z=z, yaw=p.get("yaw", 0))
+        if "built" not in r:
+            problems.append(f"{SHORT.get(p['cls'], p['query'])}: {r.get('reasons') or r.get('error')}")
+    ms = call("get_machine_status", near_x=cx, near_y=cy, near_z=az, radius_m=radius + 10, limit=60).get("machines", [])
+
+    def find(i: int) -> dict[str, Any] | None:
+        p, (x, y, _) = pattern["pieces"][i], spots[i]
+        cands = [m for m in ms if m["class"] == p["cls"] and math.dist((m["x"], m["y"]), (x, y)) < 2]
+        return cands[0] if cands else None
+
+    found = {i: find(i) for i in range(len(pattern["pieces"]))}
+    if any(v is None for v in found.values()):
+        missing = [pattern["pieces"][i]["query"] for i, v in found.items() if v is None]
+        problems.append(f"not built: {', '.join(missing)}")
+
+    for b in pattern["belts"]:
+        a, z_ = found.get(b["from"]), found.get(b["to"])
+        if not a or not z_:
+            continue
+        o = [c for c in a["connections"] if c["dir"] == "out"][b["out"]]
+        i = [c for c in z_["connections"] if c["dir"] == "in"][b["in"]]
+        near(o["cx"], o["cy"], o["cz"])
+        r = call("build_belt", from_x=o["cx"], from_y=o["cy"], from_z=o["cz"], to_x=i["cx"], to_y=i["cy"], to_z=i["cz"], radius_m=2)
+        if "built" not in r:
+            problems.append(f"belt: {r.get('reasons') or r.get('error')}")
+    for rc in pattern["recipes"]:
+        m = found.get(rc["i"])
+        if m:
+            near(m["x"], m["y"], m["z"])
+            r = call("set_recipe", x=m["x"], y=m["y"], z=m["z"], product=rc["product"], radius_m=2)
+            if not r.get("recipeSet"):
+                problems.append(f"recipe: {r.get('error')}")
+    for i in pattern["powerFromOutside"]:
+        m = found.get(i)
+        s = (m.get("powerSockets") or [None])[0] if m else None
+        src = _powered_socket(call, spots[i][0], spots[i][1])
+        if not s or not src:
+            problems.append("no powered connector found to wire from")
+            continue
+        far = math.dist((src["px"], src["py"]), (s["px"], s["py"]))
+        r = call("wire_chain" if far > 90 else "wire", x1=src["px"], y1=src["py"], z1=src["pz"], x2=s["px"], y2=s["py"], z2=s["pz"])
+        if not (r.get("sameCircuit") or r.get("alreadyConnected")):
+            problems.append(f"power: {r.get('error') or r.get('reason')}")
+    for w in pattern["wires"]:
+        a, z_ = found.get(w["a"]), found.get(w["b"])
+        if a and z_ and a.get("powerSockets") and z_.get("powerSockets"):
+            p1, p2 = a["powerSockets"][0], z_["powerSockets"][0]
+            r = call("wire", x1=p1["px"], y1=p1["py"], z1=p1["pz"], x2=p2["px"], y2=p2["py"], z2=p2["pz"])
+            if not (r.get("sameCircuit") or r.get("alreadyConnected")):
+                problems.append(f"wire: {r.get('error') or r.get('reason')}")
+
+    wait(20)
+    check = summarize_area(call, {"x": cx, "y": cy, "z": az, "radius_m": radius + 5})
+    making = sorted({m["making"] for m in check["machines"] if m.get("making") and m["what"] in ("smelter", "constructor")})
+    ok = set(pattern["makes"]) <= set(making)
+    if bot and claim_id and ok:
+        call("release_area", claim_id=claim_id)
+        claim_id = None
+    return {"pattern": pattern["name"], "at": {"x": ax, "y": ay, "z": az}, "pieces": len(pattern["pieces"]),
+            "making": making, "working": ok, "claimStillHeld": claim_id, "problems": problems + check["problems"]}

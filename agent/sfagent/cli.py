@@ -25,6 +25,8 @@
       Compare every model and tool set you've benchmarked.
 
 Add --tools simple to run or crew to give small models the short tool list.
+Add --patterns DIR to run or crew to use patterns learned by watching you play
+(in game chat: "Rusty, watch me" ... "Rusty, save that as iron starter" ... "Rusty, build iron starter").
 """
 
 from __future__ import annotations
@@ -88,7 +90,10 @@ def _cmd_run(args) -> int:
 
         knowledge = KnowledgeStore(args.knowledge)
 
+    from .patterns import PatternLibrary
+
     agent = Agent(ToolRouter(servers), LiteLLMChat(model, api_base=args.api_base), args.goal,
+                  patterns=PatternLibrary(args.patterns) if args.patterns else None,
                   knowledge=knowledge, creative=not args.survival, allow=set(args.allow), toolset=args.tools,
                   max_steps=args.max_steps, log_path=args.log, on_event=_show)
     result = agent.run()
@@ -108,7 +113,9 @@ def _cmd_crew(args) -> int:
             print(f"no model for {name}: use --model or {name}=MODEL", file=sys.stderr)
             return 2
         models[name] = LiteLLMChat(m, api_base=args.api_base)
-    crew = Crew(ToolRouter(_servers(args)), models, on_event=_show,
+    from .patterns import PatternLibrary
+
+    crew = Crew(ToolRouter(_servers(args)), models, on_event=_show, patterns=PatternLibrary(args.patterns),
                 agent_kwargs={"creative": not args.survival, "allow": set(args.allow), "max_steps": args.max_steps,
                               "log_path": args.log, "toolset": args.tools})
     crew.ensure_bots()
@@ -178,6 +185,7 @@ def main(argv: list[str] | None = None) -> int:
     r.add_argument("--max-steps", type=int, default=40)
     r.add_argument("--log", default=None)
     r.add_argument("--tools", choices=["full", "simple"], default="full")
+    r.add_argument("--patterns", default=None, help="folder of saved patterns")
 
     c = sub.add_parser("crew")
     c.add_argument("--bot", action="append", required=True, help="NAME or NAME=MODEL, repeatable")
@@ -189,6 +197,7 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--max-steps", type=int, default=40)
     c.add_argument("--log", default=None)
     c.add_argument("--tools", choices=["full", "simple"], default="full")
+    c.add_argument("--patterns", default="patterns", help="folder where watched patterns are saved")
 
     b = sub.add_parser("bench")
     b.add_argument("--model", action="append", required=True)
