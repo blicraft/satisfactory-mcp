@@ -31,7 +31,20 @@ IMPLEMENTED = {
     "spawn_bot", "list_bots", "bot_state", "bot_move", "bot_set_task", "claim_area", "release_area",
     "list_claims", "get_chat_messages", "send_chat_message",
     "start_recording", "stop_recording", "get_recording",
+    "lightweight_list", "lightweight_remove",
 }
+FOUNDATION_CLS = "Build_Foundation_8x2_01_C"
+FOUNDATION_PRODUCT = "Foundation 8m x 2m"
+FOUNDATION_COST = {"Concrete": 5}  # approximate
+FOUNDATION_HEIGHT_M = 2.0
+
+
+def terrain_z(x: float, y: float) -> float:
+    """Pretend terrain: rolling ground near z=10, a hill to the north-east and a lake to the west."""
+    if (x + 350) ** 2 + (y - 50) ** 2 < 80 ** 2:
+        return -15.0  # lake bed
+    hill = 14.0 * math.exp(-((x - 200) ** 2 + (y - 250) ** 2) / (2 * 60 ** 2))
+    return round(10.0 + 3.0 * math.sin(x / 70.0) + 2.5 * math.cos(y / 55.0) + hill, 2)
 BOT_REACH_M = 30.0
 BOT_SPEED_MPS = 8.0
 MAX_CLAIM_M = 80.0
@@ -147,6 +160,7 @@ class FakeWorld:
         self.claims: list[Claim] = []
         self._next_claim = 1
         self.chat: list[dict[str, Any]] = []
+        self.foundations: list[dict[str, Any]] = []  # lightweight buildables, like the real game
         self.events: list[dict[str, Any]] = []  # every build, belt, wire, recipe and dismantle, for recordings
         self.recordings: dict[int, dict[str, Any]] = {}
         self.player = (0.0, 0.0, 10.0)
@@ -354,7 +368,52 @@ class FakeWorld:
         return {"item": item, "added": count, "requested": count, "target": bot.name if bot else "player", "bStorage": False}
 
     def t_get_ground_z(self, a):
-        return {"groundZ_m": 10.0}
+        x, y = float(a["x"]), float(a["y"])
+        tops = [f["z"] for f in self.foundations if abs(f["x"] - x) <= 4 and abs(f["y"] - y) <= 4]
+        return {"groundZ_m": max(tops + [terrain_z(x, y)])}
+
+    def _build_foundation(self, a):
+        grid = float(a.get("grid") or 0)
+        x, y = float(a["x"]), float(a["y"])
+        if grid:
+            x, y = math.floor(x / grid) * grid + grid / 2, math.floor(y / grid) * grid + grid / 2
+        z = float(a["flat_z"]) if a.get("flat_z") is not None else terrain_z(x, y)
+        bot = self._bot(a)
+        reasons = self._rules(bot, (x, y, z))
+        if any(abs(f["x"] - x) < 7.9 and abs(f["y"] - y) < 7.9 and abs(f["z"] - z) < FOUNDATION_HEIGHT_M for f in self.foundations):
+            reasons.append("Encroaching another foundation")
+        inv = self._inv(bot)
+        missing = [f"{i} ({inv.get(i, 0)}/{c})" for i, c in FOUNDATION_COST.items() if inv.get(i, 0) < c]
+        if missing:
+            reasons.append("Not enough materials: " + ", ".join(missing))
+        at = {"x": x, "y": y, "z": z}
+        if a.get("dry_run"):
+            return {"dryRun": True, "valid": not reasons, "reasons": "; ".join(reasons), "at": at}
+        if reasons:
+            return {"error": "placement rejected by game rules", "holoClass": "Holo_Foundation", "reasons": "; ".join(reasons)}
+        for i, c in FOUNDATION_COST.items():
+            inv[i] -= c
+        f = {"cls": FOUNDATION_CLS, "idx": len(self.foundations), "x": x, "y": y, "z": z, "yaw": float(a.get("yaw", 0))}
+        self.foundations.append(f)
+        self._event(a, "build", id=-1 - f["idx"], cls=FOUNDATION_CLS, query=FOUNDATION_PRODUCT, x=x, y=y, z=z, yaw=f["yaw"], node=None)
+        return {"built": FOUNDATION_CLS, "at": at, "yaw": f["yaw"], "children": 0, "extraCostDeducted": 0}
+
+    def t_lightweight_list(self, a):
+        x, y = float(a["x"]), float(a["y"])
+        r = float(a.get("radius_m", 50))
+        items = [{"cls": f["cls"], "idx": f["idx"], "x": f["x"], "y": f["y"], "z": f["z"], "yaw": f["yaw"]}
+                 for f in self.foundations if math.dist((f["x"], f["y"]), (x, y)) <= r]
+        return {"total": len(items), "items": items}
+
+    def t_lightweight_remove(self, a):
+        x, y = float(a["x"]), float(a["y"])
+        r = float(a.get("radius_m", 5))
+        gone = [f for f in self.foundations if math.dist((f["x"], f["y"]), (x, y)) <= r]
+        for f in gone:
+            self.foundations.remove(f)
+            for i, c in FOUNDATION_COST.items():
+                self.inventory[i] = self.inventory.get(i, 0) + c
+        return {"removed": len(gone)}
 
     def t_get_resource_nodes(self, a):
         lim = int(a.get("limit", 60))
@@ -428,6 +487,8 @@ class FakeWorld:
         return reasons, node
 
     def t_build(self, a):
+        if "foundation" in str(a["query"]).lower():
+            return self._build_foundation(a)
         kind = _match_kind(str(a["query"]))
         if not kind or kind is BELT_KIND:
             return {"error": "no buildable recipe matched", "nearMatches": [k.product for k in KINDS]}

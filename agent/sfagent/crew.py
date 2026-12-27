@@ -23,12 +23,15 @@ from .llm import ChatModel
 from .loop import Agent, AgentResult
 from .mcp_client import ToolRouter
 from .patterns import PatternLibrary, build_pattern, pattern_from_recording
+from .slabs import slab_mode
 
 TEAM_WORDS = ("team", "bots", "everyone", "crew", "all")
 STATUS_WORDS = {"status", "status?", "what are you doing", "what are you doing?", "report"}
 STOP_WORDS = {"stop", "stop.", "cancel", "halt"}
 WATCH_RE = re.compile(r"^(watch me|watch this|learn this|record me)\b", re.I)
 SAVE_RE = re.compile(r"^(?:done[,.]?\s*)?(?:save (?:that|it|this) as|call (?:that|it|this)|done watching[,.]?\s*call it)\s+(.+?)[.!]?$", re.I)
+SLAB_RE = re.compile(r"^(?:slab mode|foundation mode|(?:lay|build) (?:some |a few )?(?:foundation )?slabs)"
+                     r"(?:[,:]?\s*(\d+))?(?:\s*slabs)?[.!]?$", re.I)
 BUILD_PATTERN_RE = re.compile(r"^build (?:the |a |an |another )?(.+?)(?: again)?[.!]?$", re.I)
 
 
@@ -210,7 +213,15 @@ class Crew:
                       on_event=lambda e, n=w.name: self.on_event({**e, "bot": n}), **self.agent_kwargs)
         try:
             pat = self._pattern_for(order.text)
-            if pat:  # a saved pattern by exact name: no model call, no tokens
+            slab = SLAB_RE.match(order.text.strip())
+            if slab:  # slab mode: deterministic, no model call
+                p = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
+                r = slab_mode(agent._game_json, agent._wait, (p["x"], p["y"]), count=int(slab.group(1) or 3),
+                              bot=w.name, should_stop=w.stop.is_set, report=lambda t, n=w.name: self.say(n, t))
+                summary = (f"Slab mode done: {r['slabs']} slabs, {r['foundations']} foundations, {r['areaM2']} m² of build space."
+                           if r["slabs"] else "Slab mode stopped before laying anything.")
+                result = AgentResult(True, r["slabs"] > 0, summary, 0, 0, {"slab_mode": 1})
+            elif pat:  # a saved pattern by exact name: no model call, no tokens
                 r = build_pattern(agent._game_json, agent._wait, pat, {}, bot=w.name)
                 ok = bool(r.get("working"))
                 summary = (f"Built {pat['name']}, making {', '.join(r.get('making', []))}." if ok else

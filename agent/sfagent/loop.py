@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import macros, patterns as patterns_mod
+from . import macros, patterns as patterns_mod, slabs
 from .llm import ChatModel, Reply, ToolCall
 from .mcp_client import ToolResult, ToolRouter
 
@@ -38,7 +38,7 @@ You have your own body and inventory; the game applies your reach, costs and are
 # The small tool set for local or cheap models: whole-job actions plus a few looks.
 SIMPLE_TOOLS = {"get_player_state", "get_resource_nodes", "bot_state", "list_claims", "send_chat_message",
                 "build_production_line", "summarize_area", "finish", "wait", "search_knowledge",
-                "list_patterns", "build_pattern"}
+                "list_patterns", "build_pattern", "find_flat_area", "build_foundation_slab"}
 
 SIMPLE_PROMPT = """You play Satisfactory through tools. Goal: {goal}
 Use build_production_line for whole lines and summarize_area to check. Call finish with a one-line summary when done or stuck.
@@ -153,7 +153,7 @@ class Agent:
                     schema["required"] = [r for r in schema["required"] if r != field_]
                 t = {**t, "inputSchema": schema}
             specs.append(t)
-        specs += macros.MACRO_TOOLS + LOCAL_TOOLS
+        specs += macros.MACRO_TOOLS + slabs.SLAB_TOOLS + LOCAL_TOOLS
         if self.patterns is not None:
             specs += patterns_mod.PATTERN_TOOLS
         if self.knowledge is not None:
@@ -229,6 +229,12 @@ class Agent:
             if not pat:
                 return ToolResult(json.dumps({"error": "no such pattern", "saved": [p["name"] for p in self.patterns.list()]}), True)
             r = patterns_mod.build_pattern(self._game_json, self._wait, pat, call.arguments, bot=self.bot)
+            return ToolResult(json.dumps(r), "error" in r)
+        if call.name == "find_flat_area":
+            r = slabs.find_flat_area(self._game_json, call.arguments, bot=self.bot)
+            return ToolResult(json.dumps(r), "error" in r)
+        if call.name == "build_foundation_slab":
+            r = slabs.build_foundation_slab(self._game_json, self._wait, call.arguments, bot=self.bot)
             return ToolResult(json.dumps(r), "error" in r)
         if call.name == "summarize_area":
             return ToolResult(json.dumps(macros.summarize_area(self._game_json, call.arguments)), False)

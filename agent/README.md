@@ -27,6 +27,9 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
   bot can rebuild elsewhere in one call. In chat: "Rusty, watch me", "Rusty,
   save that as iron starter", "Rusty, build iron starter" (that last one uses
   no AI model at all). See [../docs/WATCH_ME.md](../docs/WATCH_ME.md).
+- `sfagent/slabs.py`: **foundation slab mode**. Finds open, even ground and
+  lays large slabs that step with the terrain ("Rusty, slab mode"). No AI
+  model needed. See [../docs/SLABS.md](../docs/SLABS.md).
 - `sfagent/bench.py`: **benchmark**. Five set jobs in the pretend game, scored
   by what actually reaches storage in a minute (not by what the model claims),
   with steps and tokens recorded for each run.
@@ -37,7 +40,7 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
 - `sfagent/fakegame/`: **the pretend game**. It serves the mod's exact tool
   list (`mod_tools.json`, copied from `McpTools.cpp` by
   `scripts/extract_tool_schemas.py`) over the same HTTP endpoint shape, with a
-  small simulation: resource nodes, miners, smelters, constructors, storage,
+  small simulation: rolling terrain with a hill and a lake, foundations on an 8 m grid, resource nodes, miners, smelters, constructors, storage,
   belts, power lines with a 100 m reach, a fueled coal generator near spawn,
   build costs, clearance checks and dry runs. 20 of the mod's 30 tools work;
   the rest return an error. It also implements the proposed companion tools
@@ -52,7 +55,7 @@ server inside Satisfactory; `sfagent` plans and acts through it with any LLM
 ```bash
 cd agent
 python -m pip install -e '.[dev]'
-python -m pytest                         # 45 tests, no game or API key needed
+python -m pytest                         # 53 tests, no game or API key needed
 
 sfagent pretend-game --port 8898 --token demo &
 export ANTHROPIC_API_KEY=...             # or OPENAI_API_KEY, or run Ollama locally

@@ -76,13 +76,15 @@ agent/                     — Python side: the sfagent package
   sfagent/macros.py        — whole-job actions (build a full production line, summarize an area)
   sfagent/bench.py         — benchmark: scores models on set jobs, with tokens used
   sfagent/patterns.py      — watch me play: record your builds, save them as patterns, rebuild anywhere
+  sfagent/slabs.py         — foundation slab mode: big slabs that step with the terrain
   sfagent/mcp_client.py    — MCP client and multi-server router
   sfagent/fakegame/        — pretend game that serves this mod's tools for testing without Satisfactory
   sfagent/knowledge/       — schema, SQLite store, YouTube transcript and Gemini ingestion, LLM extraction, CLI
-  tests/                   — 45 pytest tests
+  tests/                   — 53 pytest tests
 docs/YOUTUBE_LEARNING.md   — how video learning works and why it is grounding, not training
 docs/COMPANIONS.md         — bot teammates: design, proposed companion tools, and the C++ work still to do
 docs/WATCH_ME.md           — how the bot learns your building style by watching you play
+docs/SLABS.md              — foundation slab mode
 ```
 
 ## License

@@ -149,7 +149,8 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
     # Build pieces in recorded order, walking as needed.
     for p, (x, y, z) in zip(pattern["pieces"], spots):
         near(x, y, z)
-        r = call("build", query=p["query"], x=x, y=y, z=z, yaw=p.get("yaw", 0))
+        extra = {"flat_z": z} if p["cls"].startswith("Build_Foundation") else {}
+        r = call("build", query=p["query"], x=x, y=y, z=z, yaw=p.get("yaw", 0), **extra)
         if "built" not in r:
             problems.append(f"{SHORT.get(p['cls'], p['query'])}: {r.get('reasons') or r.get('error')}")
     ms = call("get_machine_status", near_x=cx, near_y=cy, near_z=az, radius_m=radius + 10, limit=60).get("machines", [])
@@ -159,7 +160,7 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
         cands = [m for m in ms if m["class"] == p["cls"] and math.dist((m["x"], m["y"]), (x, y)) < 2]
         return cands[0] if cands else None
 
-    found = {i: find(i) for i in range(len(pattern["pieces"]))}
+    found = {i: find(i) for i, p in enumerate(pattern["pieces"]) if not p["cls"].startswith("Build_Foundation")}
     if any(v is None for v in found.values()):
         missing = [pattern["pieces"][i]["query"] for i, v in found.items() if v is None]
         problems.append(f"not built: {', '.join(missing)}")
