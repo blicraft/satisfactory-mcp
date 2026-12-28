@@ -1,0 +1,244 @@
+"""The bot as an experienced teammate: it listens, suggests a plan, and helps carry out what you agree to.
+
+  you:    Rusty, what should I do next?
+  Rusty:  For your To Do list (1 Miner Mk.1, 1 Smelter) you're short 20 Iron Plate, 11 Concrete.
+          1) Hand-craft 20 Iron Plate (10 crafts, about 1 min). 2) Hand-mine 33 Limestone (about 33 s).
+          3) Hand-craft 11 Concrete (about 44 s). Say "Rusty, do it", "do 1 and 3" or "no".
+  you:    Rusty, do it
+
+The plan comes from the save itself (inventory, To Do list, nodes and portable miners near the player)
+with fixed rules for the early game, so advice costs no tokens. Everything stays within 100 m of the
+player and at the player's own pace (the mod's hands and portable_miner tools).
+"""
+
+from __future__ import annotations
+
+import math
+import re
+from dataclasses import dataclass, field
+from typing import Any, Callable
+
+from .macros import _build_cost
+
+Call = Callable[..., dict[str, Any]]
+
+NEAR_M = 100.0
+HAND_MINE_S = 1.0
+# What the player can make by hand early on: ingredients per craft, items made, about how long (s).
+# The game has the final say (the hands tool uses its real recipes); these are for planning.
+HAND = {
+    "Iron Plate": ({"Iron Ingot": 3}, 2, 6.0),
+    "Iron Rod": ({"Iron Ingot": 1}, 1, 4.0),
+    "Screw": ({"Iron Rod": 1}, 4, 4.0),
+    "Wire": ({"Copper Ingot": 1}, 2, 4.0),
+    "Cable": ({"Wire": 2}, 1, 4.0),
+    "Concrete": ({"Limestone": 3}, 1, 4.0),
+    "Portable Miner": ({"Iron Plate": 2, "Iron Rod": 4}, 1, 8.0),  # at the Equipment Workshop
+}
+ORES = {"Iron Ore", "Copper Ore", "Limestone", "Coal", "Caterium Ore", "Raw Quartz", "Sulfur"}
+SMELTED = {"Iron Ingot": "Iron Ore", "Copper Ingot": "Copper Ore", "Caterium Ingot": "Caterium Ore"}
+
+YES = {"do it", "yes", "yes please", "go", "go ahead", "ok", "okay", "sounds good", "do that", "please do",
+       "yep", "sure", "let's do it", "lets do it"}
+NO = {"no", "no thanks", "skip", "never mind", "nevermind", "cancel that", "not now"}
+ADVISE_RE = re.compile(r"^(?:what (?:should|do|can) (?:i|we) do( next)?|what next|what now|advise|advice|any advice|"
+                       r"help|help me|help out|what do you think|ideas?)\??[.!]?$", re.I)
+FOR_RE = re.compile(r"^(?:help (?:me )?(?:with|build|make|get)|what do i need for|plan|how do i (?:build|make|get))\s+"
+                    r"(?:a |an |the |some )?(?:(\d+)\s+)?(.+?)\??[.!]?$", re.I)
+PICK_RE = re.compile(r"^(?:just |only )?(?:do |steps? )?((?:\d+)(?:\s*(?:,|and|&)\s*\d+)*)(?: only| please)?[.!]?$", re.I)
+
+
+@dataclass
+class Step:
+    text: str
+    tool: str
+    args: dict[str, Any]
+    seconds: float = 0.0
+
+
+@dataclass
+class Plan:
+    goal: str
+    steps: list[Step] = field(default_factory=list)
+    notes: list[str] = field(default_factory=list)
+    short: dict[str, int] = field(default_factory=dict)
+
+    def message(self, bot: str) -> str:
+        head = f"For {self.goal}"
+        if self.short:
+            head += " you're short " + ", ".join(f"{n} {i}" for i, n in self.short.items())
+        head += "."
+        if not self.short and not self.steps:
+            return f"{self.goal[0].upper()}{self.goal[1:]}: " + "; ".join(self.notes) + "." if self.notes                 else head + " You have everything already."
+        body = " ".join(f"{k}) {s.text}." for k, s in enumerate(self.steps, 1))
+        tail = (" Still needed: " + "; ".join(self.notes) + ".") if self.notes else ""
+        ask = f' Say "{bot}, do it", "{bot}, do 1" or "{bot}, no".' if self.steps else ""
+        return f"{head} {body}{tail}{ask}".replace("  ", " ").strip()
+
+
+def _about(seconds: float) -> str:
+    return f"about {round(seconds)} s" if seconds < 90 else f"about {round(seconds / 60)} min"
+
+
+def look(call: Call) -> dict[str, Any]:
+    """What the player has to work with near them."""
+    prog = call("get_progress")
+    me = call("get_player_state").get("positionMeters", {"x": 0, "y": 0, "z": 0})
+    nodes = [n for n in call("get_resource_nodes", limit=1000).get("nodes", [])
+             if n.get("resource") in ORES and math.dist((n["x"], n["y"]), (me["x"], me["y"])) <= NEAR_M]
+    pms = call("portable_miner", mode="list").get("portableMiners", [])
+    taken = {(round(p["x"]), round(p["y"])) for p in pms}
+    return {"inventory": dict(prog.get("inventory") or {}), "me": me, "nodes": nodes, "portables": pms,
+            "freeNodes": [n for n in nodes if (round(n["x"]), round(n["y"])) not in taken],
+            "todo": call("todo", mode="list"), "fairPlay": prog.get("fairPlay")}
+
+
+def advise(call: Call, want: dict[str, int] | None = None, goal: str | None = None) -> Plan:
+    """A plan for `want` (item: count), or for whatever the To Do list still needs."""
+    s = look(call)
+    inv = s["inventory"]
+    if want is None:
+        todo = s["todo"]
+        listed = ", ".join(f"{e['amount']} {e['name']}" for e in todo.get("list", []))
+        want = {c["item"]: int(c["count"]) for c in todo.get("totalCost", [])}
+        goal = goal or (f"your To Do list ({listed})" if listed else "your To Do list")
+        if not want:
+            p = Plan(goal)
+            p.notes.append('your To Do list is empty: tell me what you want to build ("help me build a Miner Mk.1")')
+            return p
+    plan = Plan(goal or ", ".join(f"{n} {i}" for i, n in want.items()))
+    plan.short = {i: n - inv.get(i, 0) for i, n in want.items() if inv.get(i, 0) < n}
+    if not plan.short:
+        return plan
+    avail = dict(inv)
+    ore_near = {n["resource"] for n in s["nodes"]}
+    # 1. Ore already waiting in portable miners comes first.
+    held: dict[str, int] = {}
+    for pm in s["portables"]:
+        held[pm["resource"]] = held.get(pm["resource"], 0) + int(pm.get("holds", 0))
+    if any(held.values()):
+        got = ", ".join(f"{n} {r}" for r, n in held.items() if n)
+        plan.steps.append(Step(f"Collect {got} from your portable miners", "portable_miner", {"mode": "collect"}))
+        for r, n in held.items():
+            avail[r] = avail.get(r, 0) + n
+    crafts: list[Step] = []
+    mines: dict[str, int] = {}
+    smelt: dict[str, int] = {}
+    nonode: dict[str, int] = {}
+    cant: dict[str, int] = {}
+
+    def make(item: str, qty: int) -> int:
+        """Plan to have qty of item; returns how many the plan can really provide."""
+        take = min(avail.get(item, 0), qty)
+        avail[item] = avail.get(item, 0) - take
+        rem = qty - take
+        if rem <= 0:
+            return qty
+        if item in HAND:
+            ins, made, secs = HAND[item]
+            n = math.ceil(rem / made)
+            ok = min((make(i, n * k) // k for i, k in ins.items()), default=n)
+            if ok > 0:
+                where = " at the Equipment Workshop" if item == "Portable Miner" else ""
+                crafts.append(Step(f"Hand-craft {ok * made} {item}{where} ({ok} crafts, {_about(ok * secs)})",
+                                   "hands", {"action": "craft", "item": item, "count": ok}, ok * secs))
+                avail[item] = avail.get(item, 0) + ok * made - min(rem, ok * made)
+            return take + min(rem, ok * made)
+        if item in ORES:
+            if item in ore_near:
+                mines[item] = mines.get(item, 0) + rem
+                return qty
+            nonode[item] = nonode.get(item, 0) + rem
+            return take
+        if item in SMELTED:
+            smelt[item] = smelt.get(item, 0) + rem
+            return take
+        cant[item] = cant.get(item, 0) + rem
+        return take
+
+    for item, n in want.items():
+        make(item, n)
+    if smelt:
+        plan.notes.append(", ".join(f"{n} {i}" for i, n in smelt.items()) + " from a Smelter (can't be made by hand)")
+    if nonode:
+        plan.notes.append(", ".join(f"{n} {i}" for i, n in nonode.items()) + ": no node within 100 m of you")
+    if cant:
+        plan.notes.append(", ".join(f"{n} {i}" for i, n in cant.items()) + ": I can't make that by hand")
+    for ore, n in mines.items():  # mining has to happen before the crafts that use it
+        n = min(n, 200)
+        plan.steps.append(Step(f"Hand-mine {n} {ore} ({_about(n * HAND_MINE_S)})", "hands",
+                               {"action": "mine", "resource": ore, "count": n}, n * HAND_MINE_S))
+    plan.steps += crafts
+    # 2. A spare portable miner keeps ore coming while you do other things.
+    if inv.get("Portable Miner", 0) > 0 and s["freeNodes"]:
+        need_ore = next((o for o in mines), None) or next((SMELTED[i] for i in plan.short if i in SMELTED), None)
+        node = next((n for n in s["freeNodes"] if n["resource"] == need_ore), None)
+    else:
+        node = None
+    if node:
+        plan.steps.append(Step(f"Place your Portable Miner on the {node['resource']} node {_dist_text(s['me'], node)}",
+                               "portable_miner", {"mode": "place", "resource": node["resource"],
+                                                  "near_x": node["x"], "near_y": node["y"]}))
+    return plan
+
+
+def _dist_text(me: dict[str, float], n: dict[str, Any]) -> str:
+    return f"{round(math.dist((me['x'], me['y']), (n['x'], n['y'])))} m away"
+
+
+def want_from_text(call: Call, text: str) -> tuple[dict[str, int], str] | None:
+    """'help me build a Miner Mk.1' -> its build cost; 'help me make 20 iron plate' -> {Iron Plate: 20}."""
+    m = FOR_RE.match(text.strip())
+    if not m:
+        return None
+    count, name = int(m.group(1) or 1), m.group(2).strip()
+    cost = _build_cost(call, name, {})
+    if cost:
+        return {i: n * count for i, n in cost.items()}, f"{count} {name}"
+    item = name.title()
+    if item.endswith("s") and item[:-1] in HAND:
+        item = item[:-1]
+    return {item: count}, f"{count} {item}"
+
+
+def pick(text: str, plan: Plan) -> list[Step] | None:
+    """The steps a reply agrees to: all ('do it'), some ('do 1 and 3'), none ('no' -> [])."""
+    t = text.strip().lower().rstrip(".!")
+    if t in YES:
+        return list(plan.steps)
+    if t in NO:
+        return []
+    m = PICK_RE.match(t)
+    if m:
+        nums = [int(x) for x in re.findall(r"\d+", m.group(1))]
+        return [plan.steps[k - 1] for k in nums if 1 <= k <= len(plan.steps)]
+    return None
+
+
+def carry_out(call: Call, wait: Callable[[float], None], steps: list[Step], report: Callable[[str], None],
+              should_stop: Callable[[], bool] = lambda: False) -> dict[str, Any]:
+    """Do the agreed steps in order, waiting for each hand job; stop at the first that fails."""
+    done = []
+    for k, st in enumerate(steps, 1):
+        if should_stop():
+            return {"done": done, "stopped": "asked to stop"}
+        r = call(st.tool, **st.args)
+        if "error" in r:
+            report(f"Step {k} ({st.text}) didn't work: {r['error']}")
+            return {"done": done, "failed": st.text, "error": r["error"]}
+        if st.tool == "hands":
+            h = r.get("hands", {})
+            while h.get("running") and not should_stop():
+                wait(min(30.0, max(1.0, float(h.get("secondsLeft", 5)))))
+                h = call("hands").get("hands", {})
+            if should_stop():
+                call("hands", action="stop")
+            if h.get("stopped"):
+                report(f"Step {k} stopped early: {h['stopped']} ({h.get('gained', 0)} {h.get('what', '')} so far)")
+                return {"done": done, "failed": st.text, "error": h["stopped"]}
+            report(f"Done: {h.get('gained', 0)} {h.get('what', '')}.")
+        elif st.tool == "portable_miner":
+            report("Placed the portable miner." if r.get("placed") else
+                   "Collected: " + (", ".join(f"{n} {i}" for i, n in (r.get("collected") or {}).items()) or "nothing yet") + ".")
+        done.append(st.text)
+    return {"done": done}

@@ -706,6 +706,40 @@
   }
  },
  {
+  "name": "get_chat_messages",
+  "description": "In-game chat after since_id, oldest first: id, sender, text, type (player, custom for bots, system, ada), worldTimeSeconds. Poll every few seconds. Args: since_id (default 0), limit (default 50).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "since_id": {
+     "type": "integer"
+    },
+    "limit": {
+     "type": "integer"
+    }
+   }
+  }
+ },
+ {
+  "name": "send_chat_message",
+  "description": "Post a chat message that every player sees. Args: sender (a bot name), text.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "sender": {
+     "type": "string"
+    },
+    "text": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "sender",
+    "text"
+   ]
+  }
+ },
+ {
   "name": "hands",
   "description": "Early game: the player's hands, working near the player (within 100 m) at the player's own pace, one job at a time. action: mine (hand-mine the nearest free solid node of resource, count actions, about 1 s each, ore goes to the player's inventory; near_x/near_y pick a node), craft (make item at a Crafting Bench or Equipment Workshop built within 100 m, count crafts, each takes the recipe's manual craft time and uses the player's ingredients), status, stop. Returns the job: done, total, gained, secondsLeft, stopped (why it ended early).",
   "inputSchema": {

@@ -19,6 +19,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from . import advisor
 from .llm import ChatModel
 from .loop import Agent, AgentResult
 from .mcp_client import ToolRouter
@@ -41,6 +42,7 @@ class Order:
     text: str
     sender: str
     message_id: int
+    steps: list | None = None  # an agreed advisor plan: carried out without a model
 
 
 @dataclass
@@ -87,6 +89,7 @@ class Crew:
         self.agent_kwargs = agent_kwargs or {}
         self.on_event = on_event or (lambda e: None)
         self.last_chat_id = 0
+        self.pending: dict[str, advisor.Plan] = {}  # bot -> the plan it suggested, waiting for a yes
         self._threads: list[threading.Thread] = []
         self._shutdown = threading.Event()
 
@@ -146,6 +149,8 @@ class Crew:
                 continue
             if self._watch_command(bot or targets[0], text):
                 continue
+            if self._advice(bot or targets[0], text, m):
+                continue
             order = Order(bot, text, m["sender"], m["id"])
             orders.append(order)
             self._assign(order)
@@ -186,6 +191,33 @@ class Crew:
             return True
         return False
 
+    def _advice(self, bot: str, text: str, m: dict[str, Any]) -> bool:
+        """Listen, suggest, then help: 'what should I do next?' / 'help me build X' get a plan in chat;
+        'do it', 'do 1 and 3' or 'no' answer the plan the bot suggested last."""
+        plan = self.pending.get(bot)
+        if plan is not None:
+            steps = advisor.pick(text, plan)
+            if steps is not None:
+                del self.pending[bot]
+                if not steps:
+                    self.say(bot, "OK, I'll leave that to you.")
+                else:
+                    self._assign(Order(bot, f"the plan for {plan.goal}", m["sender"], m["id"], steps=steps))
+                return True
+        t = text.strip()
+        want = advisor.want_from_text(self._call, t) if not advisor.ADVISE_RE.match(t) else None
+        if not advisor.ADVISE_RE.match(t) and want is None:
+            return False
+        plan = advisor.advise(self._call, *(want or (None, None)))
+        if plan.steps:
+            self.pending[bot] = plan
+        msg = plan.message(bot)
+        while msg:  # chat lines are short; split long plans
+            cut = msg if len(msg) <= 450 else msg[:msg.rfind(" ", 0, 450)]
+            self.say(bot, cut)
+            msg = msg[len(cut):].strip()
+        return True
+
     def _pattern_for(self, text: str) -> dict[str, Any] | None:
         """'build iron starter' (exactly a saved name) skips the model entirely: zero tokens."""
         if self.patterns is None:
@@ -214,7 +246,13 @@ class Crew:
         try:
             pat = self._pattern_for(order.text)
             slab = SLAB_RE.match(order.text.strip())
-            if slab:  # slab mode: deterministic, no model call
+            if order.steps:  # an agreed advisor plan: no model call, no tokens
+                r = advisor.carry_out(agent._game_json, agent._wait, order.steps,
+                                      report=lambda t, n=w.name: self.say(n, t), should_stop=w.stop.is_set)
+                ok = len(r["done"]) == len(order.steps)
+                summary = "All done." if ok else f"Did {len(r['done'])} of {len(order.steps)} steps."
+                result = AgentResult(True, ok, summary, 0, 0, {"advisor": 1})
+            elif slab:  # slab mode: deterministic, no model call
                 p = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
                 r = slab_mode(agent._game_json, agent._wait, (p["x"], p["y"]), count=int(slab.group(1) or 3),
                               bot=w.name, should_stop=w.stop.is_set, report=lambda t, n=w.name: self.say(n, t))

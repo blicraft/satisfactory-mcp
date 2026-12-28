@@ -3087,6 +3087,97 @@ namespace
 		return Best;
 	}
 
+	// ---- In-game chat, read and write (the crew takes orders from chat). The game's messages have no
+	// ids, so the mod numbers them as it first sees them (by server time stamp); poll every few seconds.
+	struct FSeenChat { int32 Id; float Ts; FString Sender, Text, Type; double WorldTime; };
+	TArray<FSeenChat> GChatLog;
+	int32 GChatNextId = 1;
+
+	void PollChat(UWorld* World)
+	{
+		AFGChatManager* CM = FirstActor<AFGChatManager>(World);
+		if (!CM) return;
+		TArray<FChatMessageStruct> Msgs;
+		CM->GetReceivedChatMessages(Msgs);
+		const float LastTs = GChatLog.Num() ? GChatLog.Last().Ts : -1.f;
+		for (const FChatMessageStruct& M : Msgs)
+		{
+			if (M.ServerTimeStamp < LastTs) continue;
+			const FString Sender = M.MessageSender.ToString(), Text = M.MessageText.ToString();
+			bool bSeen = false;
+			for (int32 i = GChatLog.Num() - 1; i >= 0 && GChatLog[i].Ts >= M.ServerTimeStamp; --i)
+				if (GChatLog[i].Ts == M.ServerTimeStamp && GChatLog[i].Text == Text && GChatLog[i].Sender == Sender) { bSeen = true; break; }
+			if (bSeen) continue;
+			FString Type = TEXT("system");
+			if (M.MessageType == EFGChatMessageType::CMT_PlayerMessage) Type = TEXT("player");
+			else if (M.MessageType == EFGChatMessageType::CMT_AdaMessage) Type = TEXT("ada");
+			else if (M.MessageType == EFGChatMessageType::CMT_CustomMessage) Type = TEXT("custom");
+			GChatLog.Add({GChatNextId++, M.ServerTimeStamp, Sender, Text, Type, World->GetTimeSeconds()});
+		}
+		if (GChatLog.Num() > 500) GChatLog.RemoveAt(0, GChatLog.Num() - 500);
+	}
+
+	FMcpToolResult ToolGetChatMessages(const TSharedPtr<FJsonObject>& Args)
+	{
+		double SinceD = 0, LimitD = 50;
+		Args->TryGetNumberField(TEXT("since_id"), SinceD);
+		Args->TryGetNumberField(TEXT("limit"), LimitD);
+		const int32 Since = (int32)SinceD, Limit = FMath::Clamp((int32)LimitD, 1, 500);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&]()
+		{
+			PollChat(World);
+			TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+			TArray<TSharedPtr<FJsonValue>> L;
+			for (const FSeenChat& C : GChatLog)
+			{
+				if (C.Id <= Since) continue;
+				if (L.Num() >= Limit) break;
+				TSharedRef<FJsonObject> E = MakeShared<FJsonObject>();
+				E->SetNumberField(TEXT("id"), C.Id);
+				E->SetStringField(TEXT("sender"), C.Sender);
+				E->SetStringField(TEXT("text"), C.Text);
+				E->SetStringField(TEXT("type"), C.Type);
+				E->SetNumberField(TEXT("worldTimeSeconds"), FMath::RoundToInt(C.WorldTime));
+				L.Add(MakeShared<FJsonValueObject>(E));
+			}
+			J->SetArrayField(TEXT("messages"), L);
+			J->SetNumberField(TEXT("lastId"), GChatLog.Num() ? GChatLog.Last().Id : 0);
+			Result = FinishJson(J);
+		});
+		return {Result.IsEmpty(), Result.IsEmpty() ? TEXT("{\"error\":\"game thread timeout\"}") : Result};
+	}
+
+	FMcpToolResult ToolSendChatMessage(const TSharedPtr<FJsonObject>& Args)
+	{
+		FString Sender = TEXT("Bot"), Text;
+		Args->TryGetStringField(TEXT("sender"), Sender);
+		Args->TryGetStringField(TEXT("text"), Text);
+		Text = Text.Replace(TEXT("\n"), TEXT(" ")).TrimStartAndEnd().Left(500);
+		Sender = Sender.Left(40);
+		if (Text.IsEmpty()) return {true, TEXT("{\"error\":\"empty message\"}")};
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		bool bSent = false;
+		RunOnGameThread([&]()
+		{
+			if (AFGChatManager* CM = FirstActor<AFGChatManager>(World))
+			{
+				PollChat(World);  // number older messages first, so this one gets the next id
+				FChatMessageStruct Msg;
+				Msg.MessageText = FText::FromString(Text);
+				Msg.MessageType = EFGChatMessageType::CMT_CustomMessage;
+				Msg.MessageSender = FText::FromString(Sender);
+				Msg.MessageSenderColor = FLinearColor(1.f, 0.55f, 0.1f);
+				CM->BroadcastChatMessage(Msg, nullptr);
+				bSent = true;
+			}
+		});
+		return bSent ? FMcpToolResult{false, TEXT("{\"sent\":true}")} : FMcpToolResult{true, TEXT("{\"error\":\"no chat manager\"}")};
+	}
+
 	FMcpToolResult ToolHands(const TSharedPtr<FJsonObject>& Args)
 	{
 		FString Action = TEXT("status"), What, Resource;
@@ -4304,6 +4395,8 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
 	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
 	{"name":"todo","description":"The game's To Do list (the player's shopping list): put buildings on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["add","ensure","remove","list"]},"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"amount":{"type":"integer"}},"required":["query"]}}}}},
+	{"name":"get_chat_messages","description":"In-game chat after since_id, oldest first: id, sender, text, type (player, custom for bots, system, ada), worldTimeSeconds. Poll every few seconds. Args: since_id (default 0), limit (default 50).","inputSchema":{"type":"object","properties":{"since_id":{"type":"integer"},"limit":{"type":"integer"}}}},
+	{"name":"send_chat_message","description":"Post a chat message that every player sees. Args: sender (a bot name), text.","inputSchema":{"type":"object","properties":{"sender":{"type":"string"},"text":{"type":"string"}},"required":["sender","text"]}},
 	{"name":"hands","description":"Early game: the player's hands, working near the player (within 100 m) at the player's own pace, one job at a time. action: mine (hand-mine the nearest free solid node of resource, count actions, about 1 s each, ore goes to the player's inventory; near_x/near_y pick a node), craft (make item at a Crafting Bench or Equipment Workshop built within 100 m, count crafts, each takes the recipe's manual craft time and uses the player's ingredients), status, stop. Returns the job: done, total, gained, secondsLeft, stopped (why it ended early).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["mine","craft","status","stop"]},"item":{"type":"string"},"resource":{"type":"string"},"count":{"type":"integer"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
 	{"name":"portable_miner","description":"Portable Miners near the player (within 100 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), list (default). Returns portableMiners: resource, x, y, holds, producing.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["place","collect","list"]},"resource":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
 	{"name":"load_game","description":"Open a save by its file name (without .sav), from the main menu or in game, like the game's Load. The world reloads right after; poll get_game_info until mapName is not the menu. Args: name.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
@@ -4348,6 +4441,14 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("notify_player"))
 	{
 		return ToolNotifyPlayer(Args);
+	}
+	if (ToolName == TEXT("get_chat_messages"))
+	{
+		return ToolGetChatMessages(Args);
+	}
+	if (ToolName == TEXT("send_chat_message"))
+	{
+		return ToolSendChatMessage(Args);
 	}
 	if (ToolName == TEXT("hands"))
 	{

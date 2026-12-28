@@ -103,6 +103,11 @@ starter project.
   repackages like Alpakit (RunUAT PackagePlugin, same args), starts the game and loads the newest
   "MCP test" save (Steam start, then mod tool load_game; a direct exe start loses the args), runs read-only checks and the no-model iron line
   job, and pushes only with -Push. Steve allowed save+close, the MCP test save and the job without asking.
+- Early game (Steve's idea, within 100 m of the player): mod tools hands (timed hand mining via the game's
+  ExtractResourceAndGiveToPlayer, hand crafting at a bench at manual craft time) and portable_miner.
+- Steve's framing (Dec 28): the bot is an experienced player who listens, advises how to build, then helps
+  carry it out. advisor.py + crew: plan in chat, "do it / do 1 / no". The real mod now reads and sends chat
+  (get_chat_messages numbers messages as it first sees them; send_chat_message).
 
 ## Next stages, in order
 

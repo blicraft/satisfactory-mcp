@@ -131,7 +131,8 @@ def _load_tools() -> list[dict[str, Any]]:
             schema = json.loads(json.dumps(t["inputSchema"]))
             schema.setdefault("properties", {})["bot"] = comp["bot_param"]
             t["inputSchema"] = schema
-    return tools + comp["tools"]
+    have = {t["name"] for t in tools}  # proposals the real mod now has (chat) come from mod_tools.json
+    return tools + [t for t in comp["tools"] if t["name"] not in have]
 
 
 @dataclass

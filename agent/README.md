@@ -89,6 +89,11 @@ inventory (wires and power poles too), and runs only what your power can carry. 
   buildings can't go on the list, so the pop-up names what unlocks them.
 - If Conveyor Splitter or Merger is still locked, a whole-line job builds the simple line instead
   (miner, one machine, storage) and says so, rather than stopping.
+- **A teammate who advises first** (`sfagent/advisor.py`). In chat, "Rusty, what should I do next?" or
+  "Rusty, help me build a Miner Mk.1" gets a numbered plan from your save (To Do list, inventory, nodes
+  and Portable Miners within 100 m), with what can't be done by hand and why. "Rusty, do it", "do 1 and 3"
+  or "no" answers it. Plans and the agreed steps use no model and no tokens. Early-game steps use the
+  mod's `hands` (timed hand mining and crafting, one job at a time) and `portable_miner` tools.
 - Power follows the game's rules too. Each new line gets its own power pole, wired to the nearest
   powered connection that still has a free slot (a running generator, a working machine or a powered
   pole). A Power Pole Mk.1 takes 4 lines, so 3 machines plus the incoming line; bigger lines get a
