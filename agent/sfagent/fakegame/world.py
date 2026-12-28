@@ -181,6 +181,8 @@ class FakeWorld:
         self.generator_fueled = {gen.id}
         self.circuits: dict[int, int] = {}  # socket-owner id -> circuit root id
         self.rates: dict[int, dict[str, float]] = {}
+        # Advanced Game Settings "No Power": machines run without a power network.
+        self.no_power = False
 
     # ---------- plumbing ----------
 
@@ -275,7 +277,7 @@ class FakeWorld:
         return i
 
     def _powered(self, t: Thing) -> bool:
-        if not t.kind.power_mw:
+        if not t.kind.power_mw or self.no_power:
             return True
         if t.id not in self.circuits:
             return False
@@ -549,6 +551,11 @@ class FakeWorld:
         return {"class": c.owner.kind.cls, "distance_m": round(_dist(c.pos, pos), 1), "connected": c.belt is not None}
 
     def t_build_belt(self, a):
+        # Match the belt name the way the mod does (exact or substring of the display or class
+        # name), so a name the real game doesn't know fails here too.
+        q = str(a.get("query") or BELT_KIND.product).lower()
+        if q not in BELT_KIND.product.lower() and q not in BELT_KIND.cls.lower():
+            return {"error": "no belt recipe matched", "nearMatches": [""]}
         frm = self._pos(a, "from_x", "from_y", "from_z")
         to = self._pos(a, "to_x", "to_y", "to_z")
         radius = float(a.get("radius_m", 6))
@@ -677,6 +684,9 @@ class FakeWorld:
         for t in found[: int(a.get("limit", 15))]:
             x, y, z = t.pos
             j: dict[str, Any] = {"class": t.kind.cls, "x": x, "y": y, "z": z}
+            producing = bool(self.rates.get(t.id))
+            j.update(producing=producing, productivity=1.0 if producing else 0.0,
+                     hasPower=bool(t.kind.power_mw) and self._powered(t))
             if t.recipe:
                 j["recipeProducts"] = [{"item": k, "perCycle": v} for k, v in RECIPES[t.recipe][2].items()]
             elif t.kind.cls == "Build_MinerMk1_C" and t.node:
@@ -694,9 +704,9 @@ class FakeWorld:
             j["connections"] = conns
             j["powerSockets"] = [{"px": t.socket[0], "py": t.socket[1], "pz": t.socket[2]}] if t.socket else []
             if t.kind.storage:
-                j["pretendStoredItems"] = {k: int(v) for k, v in t.stored.items()}
+                j["storedItems"] = {k: int(v) for k, v in t.stored.items() if int(v) > 0}
             machines.append(j)
-        return {"totalMachines": len(found), "machines": machines}
+        return {"totalMachines": len(found), "noPower": self.no_power, "machines": machines}
 
     def t_power_check(self, a):
         center = (float(a["near_x"]), float(a["near_y"]))

@@ -34,6 +34,16 @@ def test_tools_match_mod_schemas():
     assert err and r["error"] == "unknown tool: no_such_tool"
 
 
+def test_belt_name_must_match_the_game():
+    # Found in the real game: "Conveyor Belt Mk1" matches nothing there; the name has a dot.
+    w = frozen_world()
+    err, r = call(w, "build_belt", from_x=0, from_y=0, from_z=0, to_x=1, to_y=0, to_z=0, query="Conveyor Belt Mk1")
+    assert r["error"] == "no belt recipe matched"
+    from sfagent.macros import BELT_QUERY
+    err, r = call(w, "build_belt", from_x=0, from_y=0, from_z=0, to_x=1, to_y=0, to_z=0, query=BELT_QUERY)
+    assert r.get("error") != "no belt recipe matched"
+
+
 def build_iron_line(w):
     """The sequence a competent player (or model) would run."""
     err, nodes = call(w, "get_resource_nodes")
@@ -83,7 +93,7 @@ def test_iron_line_produces_ingots():
     out = next(c for c in st["machines"][0]["connections"] if c["dir"] == "out")
     assert out["carries"] == "Iron Ingot"
     err, st = call(w, "get_machine_status", near_x=storage["x"], near_y=storage["y"], near_z=storage["z"], radius_m=1)
-    assert st["machines"][0]["pretendStoredItems"]["Iron Ingot"] == 60  # 30/min for 2 minutes
+    assert st["machines"][0]["storedItems"]["Iron Ingot"] == 60  # 30/min for 2 minutes
     err, pw = call(w, "power_check", near_x=iron["x"], near_y=iron["y"], radius_m=40)
     working = sorted(c["owner"] for c in pw["powerConsumers"] if c["actual"] > 0)
     assert working == ["Build_MinerMk1_C", "Build_SmelterMk1_C"]  # the second smelter has no power or recipe

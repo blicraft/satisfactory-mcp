@@ -38,6 +38,22 @@ def test_line_macro_two_smelters_make_60_per_min():
     assert r["problems"] == []
 
 
+def test_line_macro_under_no_power_skips_wiring_and_reports_storage():
+    # Found in the real game: with the No Power setting on, the macro still tried to wire and
+    # reported "no power", and it couldn't tell whether ingots reached storage.
+    w, router = setup()
+    w.no_power = True
+    call = game_call(router)
+    r = build_production_line(call, w.advance, {"product": "iron ingot"})
+    assert r["machinesProducing"] == r["machines"] == 2 and r["problems"] == [], r
+    assert not any(t.kind.cls == "Build_PowerPoleMk1_C" for t in w.things)  # nothing was wired
+    assert r["storage"]["holds"].get("Iron Ingot", 0) > 0
+    st = call("get_machine_status", near_x=r["storage"]["x"], near_y=r["storage"]["y"], near_z=r["storage"]["z"], radius_m=40)
+    assert st["noPower"] is True
+    smelters = [m for m in st["machines"] if m["class"] == "Build_SmelterMk1_C"]
+    assert smelters and all(m["producing"] and m["hasPower"] for m in smelters)
+
+
 def test_line_macro_respects_node_limits_and_unknowns():
     w, router = setup()
     call = game_call(router)

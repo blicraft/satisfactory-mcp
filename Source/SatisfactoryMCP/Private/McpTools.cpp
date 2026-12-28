@@ -49,6 +49,7 @@
 #include "Buildables/FGBuildablePowerPole.h"
 #include "FGPowerConnectionComponent.h"
 #include "FGPowerInfoComponent.h"
+#include "FGGameState.h"
 #include "UObject/UnrealType.h"
 #include "FGRailroadSubsystem.h"
 #include "FGRailroadTimeTable.h"
@@ -1803,7 +1804,8 @@ namespace
 		}
 		double Radius = 6.0;
 		Args->TryGetNumberField(TEXT("radius_m"), Radius);
-		FString BeltQuery = TEXT("Conveyor Belt Mk1");
+		// The game's display name has a dot ("Conveyor Belt Mk.1"); "Mk1" matches nothing.
+		FString BeltQuery = TEXT("Conveyor Belt Mk.1");
 		Args->TryGetStringField(TEXT("query"), BeltQuery);
 		// mode: "straight" (orthogonal, only 90-degree corners) or "curve" (free spline),
 		// mirroring the in-game build-mode toggle. via: intermediate anchor points [m].
@@ -2355,6 +2357,26 @@ namespace
 				J->SetNumberField(TEXT("x"), Loc.X / 100.0);
 				J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
 				J->SetNumberField(TEXT("z"), Loc.Z / 100.0);
+				// Whether it is actually working, so an agent can check its own builds.
+				J->SetBoolField(TEXT("producing"), M->IsProducing());
+				J->SetNumberField(TEXT("productivity"), FMath::RoundToDouble(M->GetProductivity() * 100.0) / 100.0);
+				J->SetBoolField(TEXT("hasPower"), M->HasPower());
+				if (AFGBuildableStorage* Store = Cast<AFGBuildableStorage>(M))
+				{
+					TSharedRef<FJsonObject> Held = MakeShared<FJsonObject>();
+					if (UFGInventoryComponent* Inv = Store->GetStorageInventory())
+					{
+						TArray<FInventoryStack> Stacks;
+						Inv->GetInventoryStacks(Stacks);
+						TMap<FString, int32> Sum;
+						for (const FInventoryStack& S : Stacks)
+						{
+							if (S.HasItems()) Sum.FindOrAdd(ItemName(S.Item.GetItemClass())) += S.NumItems;
+						}
+						for (const TPair<FString, int32>& P : Sum) Held->SetNumberField(P.Key, P.Value);
+					}
+					J->SetObjectField(TEXT("storedItems"), Held);
+				}
 
 				if (AFGBuildableManufacturer* Manu = Cast<AFGBuildableManufacturer>(M))
 				{
@@ -2420,6 +2442,9 @@ namespace
 			}
 			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 			Root->SetNumberField(TEXT("totalMachines"), Total);
+			// Advanced Game Settings "No Power": machines run without a power network.
+			const AFGGameState* GS = World->GetGameState<AFGGameState>();
+			Root->SetBoolField(TEXT("noPower"), GS ? GS->GetCheatNoPower() : false);
 			Root->SetArrayField(TEXT("machines"), Machines);
 			Result = FinishJson(Root);
 		});
@@ -3154,7 +3179,7 @@ FString FMcpTools::GetToolsListJson()
 	static const TCHAR* ToolsJsonB = LR"json(
 	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"wire_chain","description":"Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"},"spacing_m":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
-	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output). Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
+	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
 	{"name":"power_check","description":"Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle). Args: near_x,near_y,radius_m.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
 	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
 ])json";

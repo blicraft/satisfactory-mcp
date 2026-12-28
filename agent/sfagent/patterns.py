@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .macros import SHORT, _powered_socket, summarize_area
+from .macros import BELT_QUERY, SHORT, _powered_socket, summarize_area
 
 Call = Callable[..., dict[str, Any]]
 Wait = Callable[[float], None]
@@ -153,7 +153,9 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
         r = call("build", query=p["query"], x=x, y=y, z=z, yaw=p.get("yaw", 0), **extra)
         if "built" not in r:
             problems.append(f"{SHORT.get(p['cls'], p['query'])}: {r.get('reasons') or r.get('error')}")
-    ms = call("get_machine_status", near_x=cx, near_y=cy, near_z=az, radius_m=radius + 10, limit=60).get("machines", [])
+    st = call("get_machine_status", near_x=cx, near_y=cy, near_z=az, radius_m=radius + 10, limit=60)
+    ms = st.get("machines", [])
+    no_power = bool(st.get("noPower"))  # No Power game setting: no wiring needed
 
     def find(i: int) -> dict[str, Any] | None:
         p, (x, y, _) = pattern["pieces"][i], spots[i]
@@ -172,7 +174,8 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
         o = [c for c in a["connections"] if c["dir"] == "out"][b["out"]]
         i = [c for c in z_["connections"] if c["dir"] == "in"][b["in"]]
         near(o["cx"], o["cy"], o["cz"])
-        r = call("build_belt", from_x=o["cx"], from_y=o["cy"], from_z=o["cz"], to_x=i["cx"], to_y=i["cy"], to_z=i["cz"], radius_m=2)
+        r = call("build_belt", from_x=o["cx"], from_y=o["cy"], from_z=o["cz"], to_x=i["cx"], to_y=i["cy"], to_z=i["cz"], radius_m=2,
+                 query=BELT_QUERY)
         if "built" not in r:
             problems.append(f"belt: {r.get('reasons') or r.get('error')}")
     for rc in pattern["recipes"]:
@@ -182,7 +185,7 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
             r = call("set_recipe", x=m["x"], y=m["y"], z=m["z"], product=rc["product"], radius_m=2)
             if not r.get("recipeSet"):
                 problems.append(f"recipe: {r.get('error')}")
-    for i in pattern["powerFromOutside"]:
+    for i in [] if no_power else pattern["powerFromOutside"]:
         m = found.get(i)
         s = (m.get("powerSockets") or [None])[0] if m else None
         src = _powered_socket(call, spots[i][0], spots[i][1])
@@ -193,7 +196,7 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
         r = call("wire_chain" if far > 90 else "wire", x1=src["px"], y1=src["py"], z1=src["pz"], x2=s["px"], y2=s["py"], z2=s["pz"])
         if not (r.get("sameCircuit") or r.get("alreadyConnected")):
             problems.append(f"power: {r.get('error') or r.get('reason')}")
-    for w in pattern["wires"]:
+    for w in [] if no_power else pattern["wires"]:
         a, z_ = found.get(w["a"]), found.get(w["b"])
         if a and z_ and a.get("powerSockets") and z_.get("powerSockets"):
             p1, p2 = a["powerSockets"][0], z_["powerSockets"][0]

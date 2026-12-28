@@ -58,6 +58,31 @@ Missing for the real mod: Visual Studio 2022 with "Game development with C++"
 2022), Coffee Stain's Unreal Engine 5.6.1-CSS, Wwise 2025.1.6.9117, and the SML
 starter project.
 
+## Progress (Dec 28, 2026)
+
+- Stage A done with `anthropic/claude-sonnet-5-5` only (local model and side-by-side bench
+  postponed by Steve). `--tools simple`: 8/8 bench passes at ~11k tokens/run; full: 9/10 at
+  ~107k (Wire failed once at the 30-step cap). Crew test worked. Fix committed: `drop_params=True`
+  in `agent/sfagent/llm.py` (Sonnet 5.5 rejects temperature 0.2).
+- Stage B: VS 2022 17.14 (SML.vsconfig + .NET 4.8.1 SDK, MSVC 14.38) installed; UE 5.6.1-CSS
+  installed at `C:\Program Files\Unreal Engine - CSS`; Wwise 2025.1.6.9117 at
+  `C:\Audiokinetic\Wwise2025.1.6.9117` (Game Core not downloadable for Steve's account: skipped).
+- SML starter project at `C:\Modding\Satisfactory\SatisfactoryModLoader` (dev, SML 3.12.1), Wwise
+  integrated, sound banks generated. `Mods\SatisfactoryMCP` is a junction to this repo.
+- `FactoryEditor Win64 Development` builds, SatisfactoryMCP included, no warnings. Build with
+  `-MaxParallelActions=8`: the default parallelism ran the 31 GB PC out of memory. The user NuGet
+  config had no sources; nuget.org was added (UBT plugins need it).
+- Alpakit: package only the Windows target (Linux server needs a toolchain we don't have). SML and
+  SatisfactoryMCP are installed in the Steam game's `FactoryGame\Mods`.
+- Stage C: `/health` OK, token from `Mods\SatisfactoryMCP\mcp_token.txt`. Steve's Creative save uses
+  Advanced Game Settings No Build Cost and No Power. First bot-built line with ingots in storage.
+- Learned in the real game (the pretend game hid these):
+  - the belt is "Conveyor Belt Mk.1" (with a dot); "Mk1" matches nothing;
+  - `get_resource_nodes` returns 600+ unsorted nodes and the list gets cut off;
+  - a 2-machine line's splitter often fails on uneven ground ("Must be built on a lift");
+  - `get_machine_status` now reports producing, productivity, hasPower, storedItems and noPower
+    (needs the mod rebuilt with Alpakit; the game must be closed so the DLL can be replaced).
+
 ## Next stages, in order
 
 ### Stage A: models and benchmark (Steve chose "both, then benchmark")

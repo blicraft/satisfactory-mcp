@@ -39,6 +39,8 @@ MACRO_TOOLS = [
 MACRO_NAMES = {t["name"] for t in MACRO_TOOLS}
 
 MAX_PER_SPLITTER = 3
+# The real game's display name; mod builds before the fix default to "Conveyor Belt Mk1", which matches nothing.
+BELT_QUERY = "Conveyor Belt Mk.1"
 SHORT = {"Build_MinerMk1_C": "miner", "Build_SmelterMk1_C": "smelter", "Build_ConstructorMk1_C": "constructor",
          "Build_StorageContainerMk1_C": "storage", "Build_ConveyorAttachmentSplitter_C": "splitter",
          "Build_ConveyorAttachmentMerger_C": "merger", "Build_PowerPoleMk1_C": "pole",
@@ -59,7 +61,7 @@ def _belt(call: Call, a: dict[str, Any], b: dict[str, Any], a_out: int = 0, b_in
     if not o or not i:
         return _err("missing connector", frm=a.get("class"), to=b.get("class"))
     return call("build_belt", from_x=o["cx"], from_y=o["cy"], from_z=o["cz"], to_x=i["cx"], to_y=i["cy"], to_z=i["cz"],
-                radius_m=2)
+                radius_m=2, query=BELT_QUERY)
 
 
 def _match(machines: list[dict[str, Any]], cls: str, x: float, y: float) -> dict[str, Any] | None:
@@ -160,7 +162,9 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         problems += [str(r.get("reasons") or r.get("error")) for r in built.get("results", []) if "built" not in r]
 
     # 5. Find what we built and connect it.
-    ms = call("get_machine_status", near_x=cx, near_y=cy, near_z=z0, radius_m=35, limit=30).get("machines", [])
+    st = call("get_machine_status", near_x=cx, near_y=cy, near_z=z0, radius_m=35, limit=30)
+    ms = st.get("machines", [])
+    no_power = bool(st.get("noPower"))
     miner = _match(ms, "Build_MinerMk1_C", x0, y0)
     machines = [_match(ms, machine_cls, x0 + 20, y0 + dy) for dy in offsets]
     storage = _match(ms, "Build_StorageContainerMk1_C", x0 + 40, y0)
@@ -186,9 +190,12 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
             problems.append(f"recipe: {r.get('error')}")
 
     # 6. Power: from the nearest powered connector to the miner, then miner to each machine.
-    src = _powered_socket(call, x0, y0)
+    #    Not needed when the game's No Power setting is on.
+    src = None if no_power else _powered_socket(call, x0, y0)
     msock = (miner.get("powerSockets") or [None])[0]
-    if not src or not msock:
+    if no_power:
+        pass
+    elif not src or not msock:
         problems.append("no powered connector found to wire from")
     else:
         far = math.dist((src["px"], src["py"]), (msock["px"], msock["py"]))
@@ -208,13 +215,15 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     check = summarize_area(call, {"x": cx, "y": cy, "z": z0, "radius_m": 30})
     kind = SHORT[machine_cls]
     flowing = sum(1 for m in check.get("machines", []) if m.get("what") == kind and m.get("making") == product)
+    box = min((m for m in check.get("machines", []) if m.get("what") == "storage"),
+              key=lambda m: math.dist(m["at"], (storage["x"], storage["y"])), default={})
     if bot and claim_id and flowing == n:
         call("release_area", claim_id=claim_id)
         claim_id = None
     return {
         "product": product, "node": {k: node.get(k) for k in ("resource", "purity", "x", "y", "z")},
         "machines": n, "expectedPerMin": n * rout[product], "machinesProducing": flowing,
-        "storage": {"x": storage["x"], "y": storage["y"], "z": storage["z"]},
+        "storage": {"x": storage["x"], "y": storage["y"], "z": storage["z"], "holds": box.get("holds", {})},
         "claimStillHeld": claim_id, "problems": problems + check.get("problems", []),
     }
 
@@ -223,8 +232,12 @@ def summarize_area(call: Call, args: dict[str, Any]) -> dict[str, Any]:
     x, y = float(args["x"]), float(args["y"])
     z = float(args.get("z", 0))
     radius = float(args.get("radius_m", 50))
-    ms = call("get_machine_status", near_x=x, near_y=y, near_z=z, radius_m=radius, limit=40).get("machines", [])
-    pc = call("power_check", near_x=x, near_y=y, radius_m=radius)
+    st = call("get_machine_status", near_x=x, near_y=y, near_z=z, radius_m=radius, limit=40)
+    ms = st.get("machines", [])
+    no_power = bool(st.get("noPower"))
+    # Mod builds that report hasPower per machine need no separate power query.
+    need_pc = not no_power and any("hasPower" not in m for m in ms)
+    pc = call("power_check", near_x=x, near_y=y, radius_m=radius) if need_pc else {}
     power = {(round(c["x"]), round(c["y"])): c for c in pc.get("powerConsumers", [])}
     counts: dict[str, int] = {}
     out, problems = [], []
@@ -236,9 +249,12 @@ def summarize_area(call: Call, args: dict[str, Any]) -> dict[str, Any]:
         o = [c for c in m.get("connections", []) if c["dir"] == "out"]
         i = [c for c in m.get("connections", []) if c["dir"] == "in"]
         making = next((c["carries"] for c in o if c.get("carries")), None)
+        if "producing" in m and name != "storage":
+            # The game's own flag beats guessing from what sits on the output.
+            making = (product or making) if m["producing"] else None
         entry = {"what": name, "at": [round(m["x"]), round(m["y"])], "making": making}
-        if m.get("pretendStoredItems"):
-            entry["holds"] = m["pretendStoredItems"]
+        if m.get("storedItems"):
+            entry["holds"] = m["storedItems"]
         out.append(entry)
         where = f"{name} at {round(m['x'])},{round(m['y'])}"
         if name in ("smelter", "constructor") and not product:
@@ -248,7 +264,13 @@ def summarize_area(call: Call, args: dict[str, Any]) -> dict[str, Any]:
                 problems.append(f"{where}: output not belted")
             if name != "miner" and i and not any(c["connected"] for c in i):
                 problems.append(f"{where}: input not belted")
+            if no_power:
+                continue
+            if "hasPower" in m:
+                if not m["hasPower"]:
+                    problems.append(f"{where}: no power")
+                continue
             p = power.get((round(m["x"]), round(m["y"])))
             if p is not None and p.get("actual", 0) <= 0:
                 problems.append(f"{where}: {'idle' if p.get('net') else 'no power'}")
-    return {"counts": counts, "machines": out, "problems": problems}
+    return {"counts": counts, "machines": out, "problems": problems, "noPower": no_power}
