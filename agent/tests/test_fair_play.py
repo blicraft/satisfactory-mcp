@@ -3,7 +3,7 @@ the player in game (one pop-up) what is needed when it can't. Mirrors the mod's 
 import json
 
 from sfagent.fakegame.world import FakeWorld
-from sfagent.macros import build_production_line
+from sfagent.macros import build_production_line, local_poles
 from sfagent.mcp_client import InProcessTransport, McpServer, ToolRouter
 
 
@@ -48,9 +48,10 @@ def test_short_on_materials_lists_the_whole_line():
     w.inventory["Iron Rod"] = 3
     r = build_production_line(call, w.advance, {"product": "iron ingot"})
     short = {m["item"]: m for m in r["needs"]["missing"]}
-    # Two smelters (5 rods each) plus storage (10) plus merger (2): 22 rods for the whole line.
-    assert short["Iron Rod"] == {"item": "Iron Rod", "need": 22, "have": 3}
-    assert "19 more Iron Rod (have 3, need 22)" in w.notices[0]["message"] and machines(w) == []
+    # Two smelters (5 rods each), storage (10), merger (2), the line's own power pole (1) and the
+    # 3 poles carrying power from the generator (1 each): 26 rods for the whole line.
+    assert short["Iron Rod"] == {"item": "Iron Rod", "need": 26, "have": 3}
+    assert "23 more Iron Rod (have 3, need 26)" in w.notices[0]["message"] and machines(w) == []
 
 
 def test_no_running_generator_means_power_is_needed_unless_no_power_is_on():
@@ -70,3 +71,57 @@ def test_power_lines_and_poles_are_paid_for():
     cable = w.inventory["Cable"]
     r = build_production_line(call, w.advance, {"product": "iron ingot"})
     assert r["problems"] == [] and w.inventory["Cable"] < cable  # wires cost Cable in fair play
+
+
+def poles(w):
+    return [t for t in w.things if t.kind.cls == "Build_PowerPoleMk1_C"]
+
+
+def test_each_line_gets_a_power_pole_and_power_runs_by_pole_not_machine_to_machine():
+    w, call = setup()
+    r = build_production_line(call, w.advance, {"product": "iron ingot"})
+    assert r["problems"] == [] and r["machinesProducing"] == 2
+    gen = next(t for t in w.things if t.kind.cls == "Build_GeneratorCoal_C")
+    local = min(poles(w), key=lambda p: abs(p.pos[0] - r["storage"]["x"] + 20) + abs(p.pos[1] - r["storage"]["y"]))
+    assert w.links[local.id] == 4  # grid line in, miner and two smelters out: a full Mk.1 pole
+    assert w.links[gen.id] == 1 and len(poles(w)) > 1  # poles carry the 100 m+ run from the generator
+
+
+def test_second_line_finds_a_powered_pole_when_the_generator_has_no_free_slot():
+    w, call = setup()
+    build_production_line(call, w.advance, {"product": "iron ingot"})
+    r = build_production_line(call, w.advance, {"product": "iron ingot"})
+    assert r["problems"] == [] and r["machinesProducing"] == 2, r
+
+
+def test_three_machines_need_a_second_pole():
+    groups = local_poles([(0, 0), (20, 0), (20, 10), (20, -10)], [(20, -19), (20, 19)])
+    assert sorted(len(g) for g in groups) == [2, 2] and sum(map(len, groups)) == 4
+    assert local_poles([(0, 0), (20, 0)], [(20, -9)]) == [[0, 1]]
+
+
+def test_wire_rules_long_lines_and_full_connectors():
+    w, call = setup()
+    gen = next(t for t in w.things if t.kind.cls == "Build_GeneratorCoal_C")
+    far = call("build", query="Power Pole Mk.1", x=gen.pos[0] + 150, y=gen.pos[1], z=gen.pos[2])
+    assert "built" in far, far
+    pole = poles(w)[-1]
+    g, p = gen.socket, pole.socket
+    r = call("wire", x1=g[0], y1=g[1], z1=g[2], x2=p[0], y2=p[1], z2=p[2])
+    assert r["error"] == "too long" and r["maxM"] == 100
+    near = call("build", query="Power Pole Mk.1", x=gen.pos[0] + 12, y=gen.pos[1] + 8, z=gen.pos[2])
+    assert "built" in near, near
+    q = poles(w)[-1].socket
+    assert call("wire", x1=g[0], y1=g[1], z1=g[2], x2=q[0], y2=q[1], z2=q[2], r1=1, r2=1).get("sameCircuit")
+    p2 = call("build", query="Power Pole Mk.1", x=gen.pos[0] - 12, y=gen.pos[1] + 8, z=gen.pos[2])
+    assert "built" in p2, p2
+    q2 = poles(w)[-1].socket
+    r = call("wire", x1=g[0], y1=g[1], z1=g[2], x2=q2[0], y2=q2[1], z2=q2[2], r1=1, r2=1)
+    assert r["error"] == "connector full" and r["aFree"] == 0  # the generator's one slot is taken
+
+
+def test_no_powered_connection_is_reported_as_a_need():
+    w, call = setup()
+    w.generator_fueled = set()
+    r = build_production_line(call, w.advance, {"product": "iron ingot"})
+    assert "free slot" in r["needs"]["grid"] and "power poles" in w.notices[0]["message"]

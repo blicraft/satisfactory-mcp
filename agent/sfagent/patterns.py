@@ -21,7 +21,8 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .macros import BELT_QUERY, MACHINE_MW, SHORT, _powered_socket, check_can_build, summarize_area, tell_player, why
+from .macros import (BELT_QUERY, GRID_NEED, LINE_QUERY, MACHINE_MW, POLE_QUERY, SHORT, _grid, check_can_build,
+                     connect_power, line_units, run_cost, summarize_area, tell_player, why)
 
 Call = Callable[..., dict[str, Any]]
 Wait = Callable[[float], None]
@@ -130,10 +131,30 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
     cx, cy = sum(s[0] for s in spots) / len(spots), sum(s[1] for s in spots) / len(spots)
     radius = max(math.dist((cx, cy), s[:2]) for s in spots) + 8
 
-    # Fair play: unlocks, materials and power for the whole pattern before placing anything.
+    # Fair play: unlocks, materials and power for the whole pattern before placing anything, including the
+    # poles and Cable to bring power from the nearest powered connection with a free slot.
+    prog = call("get_progress")
+    no_power_setting = bool((prog.get("gameSettings") or {}).get("noPower")) if "error" not in prog else False
     queries = [p["query"] for p in pattern["pieces"]]
     mw = sum(MACHINE_MW.get(p["cls"], 0.0) for p in pattern["pieces"])
-    needs = check_can_build(call, queries, mw, (ax, ay, az), also_unlocked=(BELT_QUERY,) if pattern["belts"] else ())
+    cable, run_poles, no_grid = 0, 0, False
+    if not no_power_setting:
+        for w in pattern["wires"]:
+            cable += line_units(math.dist(spots[w["a"]][:2], spots[w["b"]][:2]))
+        for i in pattern["powerFromOutside"]:
+            src, max_m = _grid(call, spots[i][0], spots[i][1])
+            if not src:
+                no_grid = True
+                continue
+            k, units = run_cost(math.dist((src["px"], src["py"]), spots[i][:2]), max_m)
+            run_poles, cable = run_poles + k, cable + units
+    wired = not no_power_setting and (pattern["wires"] or pattern["powerFromOutside"])
+    needs = check_can_build(call, queries + [POLE_QUERY] * run_poles, mw, (ax, ay, az),
+                            also_unlocked=((BELT_QUERY,) if pattern["belts"] else ()) + ((LINE_QUERY,) if wired else ())
+                            + ((POLE_QUERY,) if run_poles else ()),
+                            extra_items={"Cable": cable} if cable else None, prog=prog)
+    if no_grid and prog.get("fairPlay"):
+        needs["grid"] = GRID_NEED
     if needs:
         msg = tell_player(call, f"pattern {pattern['name']}", needs, bot)
         return {"error": "blocked: the player has been told what is needed", "needs": needs, "told": msg}
@@ -196,21 +217,20 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
     for i in [] if no_power else pattern["powerFromOutside"]:
         m = found.get(i)
         s = (m.get("powerSockets") or [None])[0] if m else None
-        src = _powered_socket(call, spots[i][0], spots[i][1])
+        src, max_m = _grid(call, spots[i][0], spots[i][1])
         if not s or not src:
-            problems.append("no powered connector found to wire from")
+            problems.append("no powered connection with a free slot found to wire from")
             continue
-        far = math.dist((src["px"], src["py"]), (s["px"], s["py"]))
-        r = call("wire_chain" if far > 90 else "wire", x1=src["px"], y1=src["py"], z1=src["pz"], x2=s["px"], y2=s["py"], z2=s["pz"])
+        r = connect_power(call, src, s, max_m)
         if not (r.get("sameCircuit") or r.get("alreadyConnected")):
-            problems.append(f"power: {r.get('error') or r.get('reason')}")
+            problems.append(f"power: {why(r)}")
     for w in [] if no_power else pattern["wires"]:
         a, z_ = found.get(w["a"]), found.get(w["b"])
         if a and z_ and a.get("powerSockets") and z_.get("powerSockets"):
             p1, p2 = a["powerSockets"][0], z_["powerSockets"][0]
             r = call("wire", x1=p1["px"], y1=p1["py"], z1=p1["pz"], x2=p2["px"], y2=p2["py"], z2=p2["pz"])
             if not (r.get("sameCircuit") or r.get("alreadyConnected")):
-                problems.append(f"wire: {r.get('error') or r.get('reason')}")
+                problems.append(f"wire: {why(r)}")
 
     wait(20)
     check = summarize_area(call, {"x": cx, "y": cy, "z": az, "radius_m": radius + 5})

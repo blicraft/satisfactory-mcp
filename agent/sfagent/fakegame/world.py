@@ -57,6 +57,10 @@ BOT_SPEED_MPS = 8.0
 MAX_CLAIM_M = 80.0
 
 WIRE_MAX_M = 100.0
+# Wire slots per power connector in fair play: a Power Pole Mk.1 takes 4; machines and generators are
+# pretended to take 1 here (the real game reports its own numbers in power_check).
+SLOTS = {"Build_PowerPoleMk1_C": 4}
+DEFAULT_SLOTS = 1
 CLEARANCE_M = 4.0
 MINER_NODE_RADIUS_M = 3.0
 
@@ -192,6 +196,7 @@ class FakeWorld:
         gen = self._place(KINDS[5], (20.0, -20.0, 10.0))
         self.generator_fueled = {gen.id}
         self.circuits: dict[int, int] = {}  # socket-owner id -> circuit root id
+        self.links: dict[int, int] = {}  # socket-owner id -> wires attached
         self.rates: dict[int, dict[str, float]] = {}
         # Advanced Game Settings "No Power": machines run without a power network.
         self.no_power = False
@@ -631,6 +636,19 @@ class FakeWorld:
                 best, bd = t, _dist(t.socket, pos)
         return best
 
+    def _free(self, t: Thing) -> int:
+        return SLOTS.get(t.kind.cls, DEFAULT_SLOTS) - self.links.get(t.id, 0)
+
+    def _link(self, t: Thing, n: int = 1) -> None:
+        self.links[t.id] = self.links.get(t.id, 0) + n
+
+    def _full(self, t1: Thing, t2: Thing) -> dict[str, Any] | None:
+        if self.fair_play and (self._free(t1) <= 0 or self._free(t2) <= 0):
+            return {"error": "connector full", "a": {"class": t1.kind.cls}, "aFree": self._free(t1),
+                    "b": {"class": t2.kind.cls}, "bFree": self._free(t2),
+                    "hint": "wire from a power pole with a free slot, or place one"}
+        return None
+
     def t_wire(self, a):
         p1 = self._pos(a, "x1", "y1", "z1")
         p2 = self._pos(a, "x2", "y2", "z2")
@@ -640,6 +658,9 @@ class FakeWorld:
         if not t1 or not t2 or t1 is t2:
             return {"error": "power connector not found", "a": info(t1, p1), "b": info(t2, p2)}
         if _dist(t1.socket, t2.socket) > WIRE_MAX_M:
+            if self.fair_play:
+                return {"error": "too long", "lengthM": round(_dist(t1.socket, t2.socket), 1), "maxM": WIRE_MAX_M,
+                        "hint": "use wire_chain, which places power poles"}
             return {"error": "wire connect failed", "connect": False, "sameCircuit": False,
                     "a": info(t1, p1), "b": info(t2, p2), "reason": f"longer than {WIRE_MAX_M:.0f} m"}
         for t in (t1, t2):
@@ -647,6 +668,8 @@ class FakeWorld:
         r1, r2 = self._root(t1.id), self._root(t2.id)
         if r1 == r2:
             return {"alreadyConnected": True, "a": info(t1, p1), "b": info(t2, p2)}
+        if full := self._full(t1, t2):
+            return full
         inv = self._inv(self._bot(a))
         if self.fair_play:
             units = max(1, math.ceil(_dist(t1.socket, t2.socket) / LINE_UNIT_M))
@@ -660,6 +683,8 @@ class FakeWorld:
                 return {"error": "wire connect failed", "reasons": "Not enough materials: Wire"}
             inv["Wire"] -= 1
         self.circuits[r2] = r1
+        self._link(t1)
+        self._link(t2)
         self._event(a, "wire", a_id=t1.id, b_id=t2.id)
         mid = tuple((p + q) / 2 for p, q in zip(t1.socket, t2.socket))
         return {"built": "Build_PowerLine", "at": {"x": round(mid[0], 1), "y": round(mid[1], 1), "z": round(mid[2], 1)},
@@ -673,7 +698,9 @@ class FakeWorld:
         if not t1 or not t2 or t1 is t2:
             return {"error": "power connector not found", "a": None if t1 is None else {"class": t1.kind.cls},
                     "b": None if t2 is None else {"class": t2.kind.cls}}
-        spacing = max(5.0, min(float(a.get("spacing_m", 25)), WIRE_MAX_M))
+        spacing = max(5.0, min(float(a.get("spacing_m", 25)), WIRE_MAX_M * (0.9 if self.fair_play else 1.0)))
+        if full := self._full(t1, t2):
+            return full
         length = _dist(t1.socket, t2.socket)
         steps = max(1, math.ceil(length / spacing))
         prev, poles, wires = t1, 0, 0
@@ -703,6 +730,8 @@ class FakeWorld:
             ra, rb = self._root(prev.id), self._root(cur.id)
             if ra != rb:
                 self.circuits[rb] = ra
+                self._link(prev)
+                self._link(cur)
                 wires += 1
             prev = cur
         self._event(a, "power_link", a_id=t1.id, b_id=t2.id, poles=poles)
@@ -792,10 +821,15 @@ class FakeWorld:
         center = (float(a["near_x"]), float(a["near_y"]))
         radius = float(a.get("radius_m", 50))
         near = [t for t in self._machines() if math.dist(center, t.pos[:2]) <= radius]
-        gens, comps = [], []
+        gens, comps, poles = [], [], []
         for t in near:
-            sock = [{"px": t.socket[0], "py": t.socket[1], "pz": t.socket[2]}] if t.socket else []
-            if t.kind.generator_mw:
+            sock = [{"px": t.socket[0], "py": t.socket[1], "pz": t.socket[2], "free": self._free(t)}] if t.socket else []
+            if t.kind.cls == "Build_PowerPoleMk1_C":
+                root = self._root(t.id) if t.id in self.circuits else None
+                live = root is not None and any(self._root(g) == root for g in self.generator_fueled if g in self.circuits)
+                poles.append((math.dist(center, t.pos[:2]), {"class": t.kind.cls, "x": t.pos[0], "y": t.pos[1],
+                                                               "z": t.pos[2], "powered": live, "sockets": sock}))
+            elif t.kind.generator_mw:
                 fuel = t.id in self.generator_fueled
                 gens.append({"class": t.kind.cls, "x": t.pos[0], "y": t.pos[1], "canStart": fuel,
                              "capacity": t.kind.generator_mw, "hasFuel": fuel, "fuelAmount": 50.0 if fuel else 0.0,
@@ -805,7 +839,8 @@ class FakeWorld:
                 comps.append({"owner": t.kind.cls, "x": t.pos[0], "y": t.pos[1],
                               "actual": t.kind.power_mw if working else 0.0, "target": t.kind.power_mw,
                               "net": self._powered(t), "sockets": sock})
-        return {"generators": gens, "powerConsumers": comps}
+        return {"generators": gens, "powerConsumers": comps,
+                "powerPoles": [p for _, p in sorted(poles, key=lambda q: q[0])[:20]], "wireMaxM": WIRE_MAX_M}
 
     def t_dismantle(self, a):
         pos = self._pos(a)

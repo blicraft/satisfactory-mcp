@@ -76,10 +76,12 @@ def _build_cost(call: Call, name: str, cache: dict[str, dict[str, int] | None]) 
 
 
 def check_can_build(call: Call, pieces: list[str], power_mw: float, at: tuple[float, float, float],
-                    also_unlocked: tuple[str, ...] = ()) -> dict[str, Any]:
-    """Fair play pre-flight: are all pieces unlocked, is the inventory enough for all of them together,
-    and is there spare power? Returns what is needed (empty when nothing is). No-op when fair play is off."""
-    prog = call("get_progress")
+                    also_unlocked: tuple[str, ...] = (), extra_items: dict[str, int] | None = None,
+                    prog: dict[str, Any] | None = None) -> dict[str, Any]:
+    """Fair play pre-flight: are all pieces unlocked, is the inventory enough for all of them together
+    (plus extra_items, such as Cable for power lines), and is there spare power? Returns what is needed
+    (empty when nothing is). No-op when fair play is off."""
+    prog = prog if prog is not None else call("get_progress")
     if "error" in prog or not prog.get("fairPlay"):
         return {}
     needs: dict[str, Any] = {}
@@ -100,6 +102,8 @@ def check_can_build(call: Call, pieces: list[str], power_mw: float, at: tuple[fl
     for name in pieces:
         for item, n in (_build_cost(call, name, cache) or {}).items():
             total[item] = total.get(item, 0) + n
+    for item, n in (extra_items or {}).items():
+        total[item] = total.get(item, 0) + n
     missing = [{"item": i, "need": n, "have": int(inv.get(i, 0))} for i, n in total.items() if inv.get(i, 0) < n]
     if missing:
         needs["missing"] = missing
@@ -118,6 +122,8 @@ def needs_message(job: str, needs: dict[str, Any]) -> str:
         lines.append(f"- Unlock {lk['what']}" + (f" ({lk['unlockedBy']})" if lk.get("unlockedBy") else ""))
     for m in needs.get("missing", []):
         lines.append(f"- {m['need'] - m['have']} more {m['item']} (have {m['have']}, need {m['need']})")
+    if g := needs.get("grid"):
+        lines.append(f"- {g}")
     if p := needs.get("power"):
         lines.append(f"- {p['needMW'] - p['spareMW']:.0f} MW more power (spare {p['spareMW']:.0f} MW, this needs "
                      f"{p['needMW']:.0f} MW): fuel a generator or build one")
@@ -149,10 +155,16 @@ def _match(machines: list[dict[str, Any]], cls: str, x: float, y: float) -> dict
     return min(cands, key=lambda m: math.dist((m["x"], m["y"]), (x, y)), default=None) if cands else None
 
 
-def _free_node(call: Call, resource: str, near: tuple[float, float]) -> dict[str, Any] | None:
+def _free_node(call: Call, resource: str, near: tuple[float, float],
+               grid: tuple[float, float] | None = None) -> dict[str, Any] | None:
+    """Best purity first; then the shortest walk, plus the shortest power run when a grid point is known."""
     nodes = [n for n in call("get_resource_nodes", limit=200).get("nodes", []) if n.get("resource") == resource]
+
+    def far(n: dict[str, Any]) -> float:
+        return math.dist(near, (n["x"], n["y"])) + (math.dist(grid, (n["x"], n["y"])) if grid else 0.0)
+
     best = None
-    for n in sorted(nodes, key=lambda n: (-PURITY_RATE.get(n.get("purity"), 0), math.dist(near, (n["x"], n["y"])))):
+    for n in sorted(nodes, key=lambda n: (-PURITY_RATE.get(n.get("purity"), 0), far(n))):
         taken = call("find_buildables", name="Miner", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4).get("totalMatches", 0)
         if not taken:
             best = n
@@ -160,7 +172,17 @@ def _free_node(call: Call, resource: str, near: tuple[float, float]) -> dict[str
     return best
 
 
-def _powered_socket(call: Call, x: float, y: float) -> dict[str, float] | None:
+POLE_QUERY = "Power Pole Mk.1"
+LINE_QUERY = "Power Line"
+POLE_SLOTS = 4  # wires a Power Pole Mk.1 takes
+LINE_UNIT_M = 25.0  # the mod charges Cable per started 25 m of power line (an approximation)
+GRID_NEED = ("no powered connection with a free slot within 1 km: run power poles from your generators "
+             "toward the site, or build and fuel a generator nearby")
+
+
+def _grid(call: Call, x: float, y: float) -> tuple[dict[str, float] | None, float]:
+    """The nearest connector on a working grid that still has a free wire slot (a running generator,
+    a machine drawing power, or a powered pole), and the longest power line the game allows."""
     pc = call("power_check", near_x=x, near_y=y, radius_m=1000)
     cands = []
     for g in pc.get("generators", []):
@@ -169,7 +191,91 @@ def _powered_socket(call: Call, x: float, y: float) -> dict[str, float] | None:
     for c in pc.get("powerConsumers", []):
         if c.get("actual", 0) > 0:
             cands += c.get("sockets", [])
-    return min(cands, key=lambda s: math.dist((s["px"], s["py"]), (x, y)), default=None)
+    for pole in pc.get("powerPoles", []):
+        if pole.get("powered"):
+            cands += pole.get("sockets", [])
+    cands = [s for s in cands if s.get("free", -1) != 0]  # -1: an older mod that doesn't say
+    best = min(cands, key=lambda s: math.dist((s["px"], s["py"]), (x, y)), default=None)
+    return best, float(pc.get("wireMaxM") or 100.0)
+
+
+def line_units(d: float) -> int:
+    return max(1, math.ceil(d / LINE_UNIT_M))
+
+
+def run_cost(d: float, max_m: float) -> tuple[int, int]:
+    """Poles and Cable for a power run of d metres: no span longer than 90% of the game's limit."""
+    step = max(6.0, 0.9 * max_m)
+    return max(0, math.ceil(d / step) - 1), line_units(d)
+
+
+def connect_power(call: Call, src: dict[str, float], dst: dict[str, float], max_m: float) -> dict[str, Any]:
+    """Wire src to dst, with poles in between when it is too far for one line."""
+    d = math.dist((src["px"], src["py"], src["pz"]), (dst["px"], dst["py"], dst["pz"]))
+    ends = dict(x1=src["px"], y1=src["py"], z1=src["pz"], x2=dst["px"], y2=dst["py"], z2=dst["pz"], r1=3, r2=3)
+    if d > 0.9 * max_m:
+        return call("wire_chain", spacing_m=round(0.9 * max_m, 1), **ends)
+    return call("wire", **ends)
+
+
+def _wired(r: dict[str, Any]) -> bool:
+    return bool(r.get("sameCircuit") or r.get("alreadyConnected"))
+
+
+def _sock(xy: tuple[float, float], z: float) -> dict[str, float]:
+    return {"px": xy[0], "py": xy[1], "pz": z}
+
+
+def local_poles(machines_xy: list[tuple[float, float]], spots: list[tuple[float, float]]) -> list[list[int]]:
+    """Which machines hang off which local pole. The first pole also takes the grid line (and the link
+    to the second pole), so with POLE_SLOTS=4 one pole feeds 3 machines and two poles feed 5."""
+    if len(spots) == 1 or len(machines_xy) <= POLE_SLOTS - 1:
+        return [list(range(len(machines_xy)))] + [[] for _ in spots[1:]]
+    caps = [POLE_SLOTS - 2, POLE_SLOTS - 1]
+    groups: list[list[int]] = [[], []]
+    for i in sorted(range(len(machines_xy)), key=lambda i: math.dist(machines_xy[i], spots[0])):
+        k = 0 if len(groups[0]) < caps[0] and math.dist(machines_xy[i], spots[0]) <= math.dist(machines_xy[i], spots[1]) \
+            else 1 if len(groups[1]) < caps[1] else 0
+        groups[k].append(i)
+    return groups
+
+
+def _wire_line(call: Call, targets: list[dict[str, Any]], pole_spots: list[tuple[float, float]], z0: float,
+               max_m: float) -> list[str]:
+    """Grid -> first local pole (poles in between if far), pole -> pole, and each machine to its pole."""
+    pc = call("power_check", near_x=pole_spots[0][0], near_y=pole_spots[0][1], radius_m=60)
+    poles = []
+    for spot in pole_spots:
+        p = min(pc.get("powerPoles", []), key=lambda q: math.dist((q["x"], q["y"]), spot), default=None)
+        if p and p.get("sockets") and math.dist((p["x"], p["y"]), spot) < 4:
+            poles.append(p["sockets"][0])
+        elif "powerPoles" not in pc:  # an older mod: aim at the top of the pole
+            poles.append(_sock(spot, z0 + 5))
+        else:
+            return [f"power: the pole planned at ({spot[0]:.0f}, {spot[1]:.0f}) was not built"]
+    problems = []
+    grid, _ = _grid(call, *pole_spots[0])
+    if not grid:
+        problems.append("power: " + GRID_NEED)
+    else:
+        r = connect_power(call, grid, poles[0], max_m)
+        if not _wired(r):
+            problems.append(f"power to the line's pole: {why(r)}")
+    if len(poles) > 1:
+        r = connect_power(call, poles[0], poles[1], max_m)
+        if not _wired(r):
+            problems.append(f"power pole to pole: {why(r)}")
+    groups = local_poles([(t["x"], t["y"]) for t in targets], pole_spots)
+    for k, g in enumerate(groups):
+        for i in g:
+            s = (targets[i].get("powerSockets") or [None])[0]
+            if not s:
+                problems.append(f"power: no connector on the {SHORT.get(targets[i]['class'], targets[i]['class'])}")
+                continue
+            r = connect_power(call, poles[k], s, max_m)
+            if not _wired(r):
+                problems.append(f"power to the {SHORT.get(targets[i]['class'], 'machine')}: {why(r)}")
+    return problems
 
 
 def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str | None = None) -> dict[str, Any]:
@@ -182,12 +288,16 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         return _err(f"{product} is made from {resource}, not straight from a node. Build a {resource} line first, "
                     f"then use the build tools for the {MACHINE_NAMES.get(machine_cls, machine_cls)}s.")
     problems: list[str] = []
+    prog = call("get_progress")
+    no_power = bool((prog.get("gameSettings") or {}).get("noPower")) if "error" not in prog else False
 
-    # 1. Where: the given node, or the best free node near the bot (or player).
+    # 1. Where: the given node, or the best free node near the bot (or player), preferring nodes
+    #    close to a powered connection.
     if bot:
         here = call("bot_state").get("positionMeters", {"x": 0, "y": 0, "z": 0})
     else:
         here = call("get_player_state").get("positionMeters", {"x": 0, "y": 0, "z": 0})
+    grid_hint = None if no_power else _grid(call, here["x"], here["y"])[0]
     if args.get("node_x") is not None and args.get("node_y") is not None:
         node = {"resource": resource, "x": float(args["node_x"]), "y": float(args["node_y"]),
                 "z": float(args.get("node_z", here["z"])), "purity": None}
@@ -195,7 +305,8 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
             if math.dist((n["x"], n["y"]), (node["x"], node["y"])) < 4:
                 node = n
     else:
-        node = _free_node(call, resource, (here["x"], here["y"]))
+        node = _free_node(call, resource, (here["x"], here["y"]),
+                          grid=(grid_hint["px"], grid_hint["py"]) if grid_hint else None)
         if not node:
             return _err(f"no free {resource} node found")
 
@@ -218,6 +329,25 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     plan.append(("Storage Container", "Build_StorageContainerMk1_C", x0 + 40, y0))
     cx, cy = x0 + 20, y0
 
+    # Power: a local pole beside the machines (a second one when one pole runs out of slots), wired to
+    # the nearest powered connection with a free slot, with poles in between when it is far.
+    powered_xy = [(x0, y0)] + [(x0 + 20, y0 + dy) for dy in offsets]  # miner, then the machines
+    pole_spots: list[tuple[float, float]] = []
+    grid, max_m, run_poles, cable = None, 100.0, 0, 0
+    if not no_power:
+        pole_spots = [(x0 + 20, y0 + min(offsets) - 9)]
+        if len(powered_xy) > POLE_SLOTS - 1:
+            pole_spots.append((x0 + 20, y0 + max(offsets) + 9))
+        plan += [(POLE_QUERY, "Build_PowerPoleMk1_C", px, py) for px, py in pole_spots]
+        grid, max_m = _grid(call, *pole_spots[0])
+        groups = local_poles(powered_xy, pole_spots)
+        cable = sum(line_units(math.dist(powered_xy[i], pole_spots[k])) for k, g in enumerate(groups) for i in g)
+        if len(pole_spots) > 1:
+            cable += line_units(math.dist(pole_spots[0], pole_spots[1]))
+        if grid:
+            run_poles, units = run_cost(math.dist((grid["px"], grid["py"]), pole_spots[0]), max_m)
+            cable += units
+
     # 3. A bot claims the site and walks there.
     claim_id = None
     if bot:
@@ -229,8 +359,12 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         wait(float(mv.get("etaSeconds", 0)) + 1)
 
     # 4. Fair play: unlocks, materials and power for the whole line before placing anything.
-    needs = check_can_build(call, [q for q, _, _, _ in plan], MACHINE_MW.get("Build_MinerMk1_C", 0) +
-                            n * MACHINE_MW.get(machine_cls, 0), (x0, y0, z0), also_unlocked=(BELT_QUERY,))
+    needs = check_can_build(call, [q for q, _, _, _ in plan] + [POLE_QUERY] * run_poles,
+                            MACHINE_MW.get("Build_MinerMk1_C", 0) + n * MACHINE_MW.get(machine_cls, 0), (x0, y0, z0),
+                            also_unlocked=(BELT_QUERY,) + (() if no_power else (POLE_QUERY, LINE_QUERY)),
+                            extra_items={"Cable": cable} if cable else None, prog=prog)
+    if not grid and not no_power and prog.get("fairPlay"):
+        needs["grid"] = GRID_NEED
     if needs:
         if claim_id:
             call("release_area", claim_id=claim_id)
@@ -254,7 +388,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # 6. Find what we built and connect it.
     st = call("get_machine_status", near_x=cx, near_y=cy, near_z=z0, radius_m=35, limit=30)
     ms = st.get("machines", [])
-    no_power = bool(st.get("noPower"))
+    no_power = no_power or bool(st.get("noPower"))
     miner = _match(ms, "Build_MinerMk1_C", x0, y0)
     machines = [_match(ms, machine_cls, x0 + 20, y0 + dy) for dy in offsets]
     storage = _match(ms, "Build_StorageContainerMk1_C", x0 + 40, y0)
@@ -279,26 +413,9 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         if not r.get("recipeSet"):
             problems.append(f"recipe: {r.get('error')}")
 
-    # 7. Power: from the nearest powered connector to the miner, then miner to each machine.
-    #    Not needed when the game's No Power setting is on.
-    src = None if no_power else _powered_socket(call, x0, y0)
-    msock = (miner.get("powerSockets") or [None])[0]
-    if no_power:
-        pass
-    elif not src or not msock:
-        problems.append("no powered connector found to wire from")
-    else:
-        far = math.dist((src["px"], src["py"]), (msock["px"], msock["py"]))
-        tool = "wire_chain" if far > 90 else "wire"
-        r = call(tool, x1=src["px"], y1=src["py"], z1=src["pz"], x2=msock["px"], y2=msock["py"], z2=msock["pz"])
-        if not (r.get("sameCircuit") or r.get("alreadyConnected")):
-            problems.append(f"power to miner: {why(r)}")
-        for m in machines:
-            s = (m.get("powerSockets") or [None])[0]
-            if s:
-                r = call("wire", x1=msock["px"], y1=msock["py"], z1=msock["pz"], x2=s["px"], y2=s["py"], z2=s["pz"])
-                if not (r.get("sameCircuit") or r.get("alreadyConnected")):
-                    problems.append(f"power to machine: {why(r)}")
+    # 7. Power: grid -> local pole -> each machine (and pole -> second pole). Not needed with No Power.
+    if not no_power:
+        problems += _wire_line(call, [miner] + machines, pole_spots, z0, max_m)
 
     # A belt or power line can still run short (its cost grows with length): tell the player once.
     short = [p for p in problems if "not enough materials" in p or " is locked" in p]

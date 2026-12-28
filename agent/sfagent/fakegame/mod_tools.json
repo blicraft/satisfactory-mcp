@@ -543,7 +543,7 @@
  },
  {
   "name": "wire",
-  "description": "Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.",
+  "description": "Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Fair play: refuses a line longer than the game allows (wireMaxM in power_check) or to a connector with no free slot (a Power Pole Mk.1 takes 4 wires). Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -584,7 +584,7 @@
  },
  {
   "name": "wire_chain",
-  "description": "Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.",
+  "description": "Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Fair play: no span longer than the game allows. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -699,7 +699,7 @@
  },
  {
   "name": "power_check",
-  "description": "Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle). Args: near_x,near_y,radius_m.",
+  "description": "Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle), power poles nearby (powered = on a circuit with a running generator), each socket's free wire slots, and wireMaxM (longest power line allowed). Args: near_x,near_y,radius_m.",
   "inputSchema": {
    "type": "object",
    "properties": {

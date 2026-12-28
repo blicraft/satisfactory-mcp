@@ -47,6 +47,9 @@ run machines the power can carry (get_progress shows unlocks, inventory and powe
 "locked" or "not enough materials", don't look for a way around it: the player has been told what is needed
 (build_production_line sends the in-game notice itself; otherwise use notify_player once), then call finish with
 success=false and the list of what is needed.
+Every powered building needs a power line to a powered connection with a free slot (a Power Pole Mk.1 takes 4
+lines; power_check shows free slots and the longest line allowed, wireMaxM). Put a pole beside new machines and
+use wire_chain for runs longer than one line. Poles and Cable cost materials too.
 """
 
 SIMPLE_PROMPT = """You play Satisfactory through tools. Goal: {goal}

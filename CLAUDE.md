@@ -87,6 +87,11 @@ starter project.
   turns it off): see agent/README.md. The mod reads game managers through reflection only.
   Pop-up when blocked, chat for progress, bot uses the player's inventory only (fetching from
   storage is a possible next step). Power line cost is approximated as Cable per started 25 m.
+- Power planning (Dec 28): every line gets a local power pole (two for 3-machine lines), wired to the
+  nearest powered connector with a free slot; long runs get poles; poles and Cable are in the up-front
+  cost check. Mod: power_check reports free slots, powered poles and wireMaxM; wire/wire_chain refuse
+  over-long spans and full connectors in fair play. The pretend game gives machines 1 slot (a guess;
+  the real game reports its own numbers).
 
 ## Next stages, in order
 

@@ -2245,6 +2245,45 @@ namespace
 		return Best;
 	}
 
+	// ---------- Power rules (fair play): wire length and connector slots ----------
+
+	// Free wire slots on a connector (a Power Pole Mk.1 takes 4 wires). -1 when unknown.
+	int32 FreeSlots(UFGPowerConnectionComponent* C)
+	{
+		if (!C) return -1;
+		struct { int32 R = -1; } P;
+		if (UFunction* F = C->FindFunction(FName(TEXT("GetNumFreeConnections")))) { C->ProcessEvent(F, &P); return P.R; }
+		return -1;
+	}
+
+	UClass* WireClass()
+	{
+		TArray<FString> NearW;
+		UClass* WireCls = FindClassByPattern(AFGBuildableWire::StaticClass(), TEXT("PowerLine"), NearW);
+		if (!WireCls)
+			WireCls = StaticLoadClass(AFGBuildableWire::StaticClass(), nullptr,
+				TEXT("/Game/FactoryGame/Buildable/Factory/PowerLine/Build_PowerLine.Build_PowerLine_C"));
+		return WireCls;
+	}
+
+	// The longest power line the game allows (cm), read from the wire's defaults.
+	double MaxWireCm()
+	{
+		UClass* WireCls = WireClass();
+		UObject* CDO = WireCls ? WireCls->GetDefaultObject() : nullptr;
+		FFloatProperty* P = CastField<FFloatProperty>(FindProp(CDO, TEXT("mMaxLength")));
+		const double V = P ? (double)P->GetPropertyValue_InContainer(CDO) : 0.0;
+		return V > 0.0 ? V : 10000.0;
+	}
+
+	UObject* CircuitOfConn(UFGPowerConnectionComponent* C)
+	{
+		UObject* Circ = nullptr;
+		if (C)
+			if (UFunction* F = C->FindFunction(FName(TEXT("GetPowerCircuit")))) C->ProcessEvent(F, &Circ);
+		return Circ;
+	}
+
 	FMcpToolResult ToolWire(const TSharedPtr<FJsonObject>& Args)
 	{
 		double AX = 0, AY = 0, AZ = 0, BX = 0, BY = 0, BZ = 0, RA = 12.0, RB = 12.0;
@@ -2286,7 +2325,25 @@ namespace
 				return;
 			}
 			const TSubclassOf<UFGRecipe> LineRecipe = GFairPlay ? RecipeFor(TEXT("Power Line")) : nullptr;
-			const int32 LineUnits = WireUnits(FVector::Dist(CompA->GetComponentLocation(), CompB->GetComponentLocation()));
+			const double LenCm = FVector::Dist(CompA->GetComponentLocation(), CompB->GetComponentLocation());
+			const int32 LineUnits = WireUnits(LenCm);
+			if (GFairPlay)
+			{
+				const double MaxCm = MaxWireCm();
+				if (LenCm > MaxCm)
+				{
+					Result = FString::Printf(TEXT("{\"error\":\"too long\",\"lengthM\":%.1f,\"maxM\":%.0f,\"hint\":\"use wire_chain, which places power poles\"}"),
+						LenCm / 100.0, MaxCm / 100.0);
+					return;
+				}
+				const int32 FA = FreeSlots(CompA), FB = FreeSlots(CompB);
+				if (FA == 0 || FB == 0)
+				{
+					Result = FString::Printf(TEXT("{\"error\":\"connector full\",\"a\":%s,\"aFree\":%d,\"b\":%s,\"bFree\":%d,\"hint\":\"wire from a power pole with a free slot, or place one\"}"),
+						*AInfo, FA, *BInfo, FB);
+					return;
+				}
+			}
 			{
 				const FString Block = FairPlayBlock(World, LineRecipe, TEXT("Power Line"), LineUnits);
 				if (!Block.IsEmpty()) { Result = Block; return; }
@@ -2417,7 +2474,19 @@ namespace
 			const FVector P0 = CompA->GetComponentLocation();
 			const FVector P1 = CompB->GetComponentLocation();
 			const double Len = FVector::Dist(P0, P1);
-			const double StepU = FMath::Max(600.0, Spacing * 100.0);
+			double StepU = FMath::Max(600.0, Spacing * 100.0);
+			if (GFairPlay)
+			{
+				// No span may be longer than the game allows (10% spare for slopes).
+				StepU = FMath::Min(StepU, MaxWireCm() * 0.9);
+				const int32 FA = FreeSlots(CompA), FB = FreeSlots(CompB);
+				if (FA == 0 || FB == 0)
+				{
+					Result = FString::Printf(TEXT("{\"error\":\"connector full\",\"a\":%s,\"aFree\":%d,\"b\":%s,\"bFree\":%d,\"hint\":\"wire from a power pole with a free slot, or place one\"}"),
+						*AInfo, FA, *BInfo, FB);
+					return;
+				}
+			}
 			const int32 N = FMath::Max(0, FMath::CeilToInt(Len / StepU) - 1);
 			const TSubclassOf<UFGRecipe> PoleRecipe = GFairPlay ? RecipeFor(TEXT("Power Pole Mk.1")) : nullptr;
 			const TSubclassOf<UFGRecipe> LineRecipe = GFairPlay ? RecipeFor(TEXT("Power Line")) : nullptr;
@@ -2438,6 +2507,12 @@ namespace
 				const FVector MP = P0 + (P1 - P0) * T;
 				FString TmpInfo;
 				UFGPowerConnectionComponent* Cur = FindPowerConnectorNear(World, MP, 400.0, TmpInfo);
+				if (Cur && GFairPlay)
+				{
+					// Reusing a connector on the way needs two free slots (in and out).
+					const int32 Fr = FreeSlots(Cur);
+					if (Fr >= 0 && Fr < 2) Cur = nullptr;
+				}
 				if (!Cur)
 				{
 					FHitResult Hit;
@@ -2451,8 +2526,15 @@ namespace
 					if (!Pole) { Result = FString::Printf(TEXT("{\"error\":\"pole spawn failed at step %d\"}"), i); return; }
 					UGameplayStatics::FinishSpawningActor(Pole, PT);
 					Poles++;
-					const FVector Top = Pole->GetActorLocation() + FVector(0, 0, 500.0);
-					Cur = FindPowerConnectorNear(World, Top, 900.0, TmpInfo);
+					// The new pole's own connector (a nearby full one must not be picked instead).
+					TArray<UFGPowerConnectionComponent*> PoleConns;
+					Pole->GetComponents<UFGPowerConnectionComponent>(PoleConns);
+					Cur = PoleConns.Num() > 0 ? PoleConns[0] : nullptr;
+					if (!Cur)
+					{
+						const FVector Top = Pole->GetActorLocation() + FVector(0, 0, 500.0);
+						Cur = FindPowerConnectorNear(World, Top, 900.0, TmpInfo);
+					}
 					if (!Cur)
 					{
 						Pole->Destroy();
@@ -2502,10 +2584,48 @@ namespace
 					if (!PC) continue;
 					const FVector PL = PC->GetComponentLocation();
 					if (!S.IsEmpty()) S += TEXT(",");
-					S += FString::Printf(TEXT("{\"px\":%.2f,\"py\":%.2f,\"pz\":%.2f}"), PL.X / 100.0, PL.Y / 100.0, PL.Z / 100.0);
+					S += FString::Printf(TEXT("{\"px\":%.2f,\"py\":%.2f,\"pz\":%.2f,\"free\":%d}"), PL.X / 100.0, PL.Y / 100.0, PL.Z / 100.0, FreeSlots(PC));
 				}
 				return S;
 			};
+			// Circuits with a generator that can run: a pole on one of these has power.
+			TSet<UObject*> LiveCircuits;
+			for (TActorIterator<AFGBuildableGenerator> It(World); It; ++It)
+			{
+				AFGBuildableGenerator* G = *It;
+				if (!G || !IsValid(G)) continue;
+				bool bCanRun = false;
+				if (UFunction* F = G->FindFunction(FName(TEXT("CanStartPowerProduction")))) G->ProcessEvent(F, &bCanRun);
+				if (!bCanRun) continue;
+				TArray<UFGPowerConnectionComponent*> GCs;
+				G->GetComponents<UFGPowerConnectionComponent>(GCs);
+				for (UFGPowerConnectionComponent* GC : GCs)
+					if (UObject* Circ = CircuitOfConn(GC)) LiveCircuits.Add(Circ);
+			}
+			TArray<TPair<double, FString>> PoleRows;
+			for (TActorIterator<AFGBuildablePowerPole> It(World); It; ++It)
+			{
+				AFGBuildablePowerPole* Pole = *It;
+				if (!Pole || !IsValid(Pole)) continue;
+				const FVector L = Pole->GetActorLocation();
+				const double DX = L.X - NX * 100.0, DY = L.Y - NY * 100.0;
+				const double D2 = DX * DX + DY * DY;
+				if (D2 > R2 * R2) continue;
+				TArray<UFGPowerConnectionComponent*> PCs;
+				Pole->GetComponents<UFGPowerConnectionComponent>(PCs);
+				bool bLive = false;
+				for (UFGPowerConnectionComponent* PC : PCs)
+					if (UObject* Circ = CircuitOfConn(PC)) bLive |= LiveCircuits.Contains(Circ);
+				PoleRows.Add({D2, FString::Printf(TEXT("{\"class\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"powered\":%s,\"sockets\":[%s]}"),
+					*Pole->GetClass()->GetName(), L.X / 100.0, L.Y / 100.0, L.Z / 100.0, bLive ? TEXT("true") : TEXT("false"), *SocketStr(Pole))});
+			}
+			PoleRows.Sort([](const TPair<double, FString>& A, const TPair<double, FString>& B) { return A.Key < B.Key; });
+			FString Poles;
+			for (int32 i = 0; i < PoleRows.Num() && i < 20; ++i)
+			{
+				if (!Poles.IsEmpty()) Poles += TEXT(",");
+				Poles += PoleRows[i].Value;
+			}
 			for (TActorIterator<AFGBuildableGenerator> It(World); It; ++It)
 			{
 				if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
@@ -2557,7 +2677,8 @@ namespace
 					*Ow->GetClass()->GetName(), L.X / 100.0, L.Y / 100.0, Actual, Target, Circ ? TEXT("true") : TEXT("false"), *SocketStr(Ow));
 				if (++CompN >= 30) break;
 			}
-			Result = FString::Printf(TEXT("{\"generators\":[%s],\"powerConsumers\":[%s]}"), *Gens, *Comps);
+			Result = FString::Printf(TEXT("{\"generators\":[%s],\"powerConsumers\":[%s],\"powerPoles\":[%s],\"wireMaxM\":%.0f}"),
+				*Gens, *Comps, *Poles, MaxWireCm() / 100.0);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -3573,12 +3694,12 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
 	static const TCHAR* ToolsJsonB = LR"json(
-	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
-	{"name":"wire_chain","description":"Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"},"spacing_m":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
+	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Fair play: refuses a line longer than the game allows (wireMaxM in power_check) or to a connector with no free slot (a Power Pole Mk.1 takes 4 wires). Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
+	{"name":"wire_chain","description":"Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Fair play: no span longer than the game allows. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"},"spacing_m":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
 	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
 	{"name":"notify_player","description":"Tell the player something in game: a pop-up the player closes with OK, and/or a chat line. Use when a job is blocked and the player must act (unlock something, bring materials, add power). Args: message (required), title, sender (chat name), popup (default true), chat (default true).","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"title":{"type":"string"},"sender":{"type":"string"},"popup":{"type":"boolean"},"chat":{"type":"boolean"}},"required":["message"]}},
-	{"name":"power_check","description":"Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle). Args: near_x,near_y,radius_m.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
+	{"name":"power_check","description":"Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle), power poles nearby (powered = on a circuit with a running generator), each socket's free wire slots, and wireMaxM (longest power line allowed). Args: near_x,near_y,radius_m.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
 	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
 ])json";
 	static const TCHAR* ToolsJsonRailroad = LR"json(

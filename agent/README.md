@@ -82,6 +82,13 @@ inventory (wires and power poles too), and runs only what your power can carry. 
   missing, nothing is placed and you get **one in-game pop-up** (plus a chat line) listing it:
   what to unlock and which milestone unlocks it, how many of which items, how much more power.
 - `notify_player` lets any agent show such a pop-up or chat line.
+- Power follows the game's rules too. Each new line gets its own power pole, wired to the nearest
+  powered connection that still has a free slot (a running generator, a working machine or a powered
+  pole). A Power Pole Mk.1 takes 4 lines, so 3 machines plus the incoming line; bigger lines get a
+  second pole. Runs longer than one power line (`wireMaxM` in `power_check`, read from the game) get
+  poles in between. Those poles and the Cable count toward the materials checked up front, nodes
+  near power are preferred, and if no powered connection is in reach the pop-up says so. The mod
+  refuses over-long lines and lines to a full connector.
 - To turn fair play off (for example in a Creative test world), put `fair_play=false` in
   `<game>/FactoryGame/Mods/SatisfactoryMCP/mcp.ini`.
 - Try it without the game: `sfagent pretend-game --fair-play --lock "Conveyor Belt Mk.1"`.
