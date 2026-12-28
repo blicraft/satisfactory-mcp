@@ -706,6 +706,65 @@
   }
  },
  {
+  "name": "hands",
+  "description": "Early game: the player's hands, working near the player (within 100 m) at the player's own pace, one job at a time. action: mine (hand-mine the nearest free solid node of resource, count actions, about 1 s each, ore goes to the player's inventory; near_x/near_y pick a node), craft (make item at a Crafting Bench or Equipment Workshop built within 100 m, count crafts, each takes the recipe's manual craft time and uses the player's ingredients), status, stop. Returns the job: done, total, gained, secondsLeft, stopped (why it ended early).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "action": {
+     "type": "string",
+     "enum": [
+      "mine",
+      "craft",
+      "status",
+      "stop"
+     ]
+    },
+    "item": {
+     "type": "string"
+    },
+    "resource": {
+     "type": "string"
+    },
+    "count": {
+     "type": "integer"
+    },
+    "near_x": {
+     "type": "number"
+    },
+    "near_y": {
+     "type": "number"
+    }
+   }
+  }
+ },
+ {
+  "name": "portable_miner",
+  "description": "Portable Miners near the player (within 100 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), list (default). Returns portableMiners: resource, x, y, holds, producing.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "mode": {
+     "type": "string",
+     "enum": [
+      "place",
+      "collect",
+      "list"
+     ]
+    },
+    "resource": {
+     "type": "string"
+    },
+    "near_x": {
+     "type": "number"
+    },
+    "near_y": {
+     "type": "number"
+    }
+   }
+  }
+ },
+ {
   "name": "load_game",
   "description": "Open a save by its file name (without .sav), from the main menu or in game, like the game's Load. The world reloads right after; poll get_game_info until mapName is not the menu. Args: name.",
   "inputSchema": {

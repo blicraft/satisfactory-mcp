@@ -33,7 +33,7 @@ IMPLEMENTED = {
     "start_recording", "stop_recording", "get_recording",
     "lightweight_list", "lightweight_remove",
     # fair play (the mod's default): what the player can do, and in-game notices
-    "get_progress", "notify_player", "todo", "save_game", "load_game",
+    "get_progress", "notify_player", "todo", "save_game", "load_game", "hands", "portable_miner",
 }
 # Tools the mod turns off in fair play.
 CHEAT_TOOLS = {"give_item", "spawn_buildable", "teleport_player", "set_phase", "move_buildable", "construct_test"}
@@ -201,6 +201,10 @@ class FakeWorld:
         self.rates: dict[int, dict[str, float]] = {}
         # Advanced Game Settings "No Power": machines run without a power network.
         self.no_power = False
+        # Early game help: hand jobs (one at a time) and portable miners, all within 100 m of the player.
+        self.has_bench = True
+        self.hand: dict[str, Any] | None = None
+        self.portables: list[dict[str, Any]] = []
 
     # ---------- plumbing ----------
 
@@ -808,6 +812,126 @@ class FakeWorld:
                 "inventory": {k: v for k, v in self.inventory.items() if v > 0},
                 "power": {"generators": len(gens), "running": len(running),
                           "availableMW": float(sum(t.kind.generator_mw for t in running)), "usedMW": float(used)}}
+
+    # ---------- early game: hands and portable miners ----------
+    HAND_RECIPES = {  # item: (ingredients, made per craft, manual seconds), roughly the game's
+        "Iron Plate": ({"Iron Ingot": 3}, 2, 6.0), "Iron Rod": ({"Iron Ingot": 1}, 1, 4.0),
+        "Wire": ({"Copper Ingot": 1}, 2, 4.0), "Cable": ({"Wire": 2}, 1, 4.0),
+        "Concrete": ({"Limestone": 3}, 1, 4.0), "Screw": ({"Iron Rod": 1}, 4, 4.0),
+    }
+    HAND_MINE_S, NEAR_M, PORTABLE_PER_MIN = 1.0, 100.0, 20.0
+
+    def _near_player(self, x, y):
+        return math.dist((x, y), self.player[:2]) <= self.NEAR_M
+
+    def _settle_hands(self):
+        h = self.hand
+        if not h or not h["running"]:
+            return
+        due = min(h["total"], int((self.now() - h["start"]) // h["each"]))
+        while h["done"] < due:
+            if h["job"] == "mine":
+                if not self._near_player(h["x"], h["y"]):
+                    h.update(running=False, stopped="player moved more than 100 m away"); return
+                self.inventory[h["what"]] = self.inventory.get(h["what"], 0) + h["yield"]
+                h["gained"] += h["yield"]
+            else:
+                ins, made, _ = self.HAND_RECIPES[h["what"]]
+                if any(self.inventory.get(i, 0) < n for i, n in ins.items()):
+                    h.update(running=False, stopped="ran out of ingredients"); return
+                for i, n in ins.items():
+                    self.inventory[i] -= n
+                self.inventory[h["what"]] = self.inventory.get(h["what"], 0) + made
+                h["gained"] += made
+            h["done"] += 1
+        if h["done"] >= h["total"]:
+            h["running"] = False
+
+    def _hand_status(self):
+        h = self.hand
+        if not h:
+            return {"running": False}
+        out = {k: h[k] for k in ("running", "job", "what", "done", "total", "gained")}
+        if h["running"]:
+            out["secondsLeft"] = round((h["total"] - h["done"]) * h["each"])
+        if h.get("stopped"):
+            out["stopped"] = h["stopped"]
+        return out
+
+    def t_hands(self, a):
+        self._settle_hands()
+        action = str(a.get("action", "status")).lower()
+        if action == "status":
+            return {"hands": self._hand_status()}
+        if action == "stop":
+            if self.hand and self.hand["running"]:
+                self.hand.update(running=False, stopped="stopped on request")
+            return {"hands": self._hand_status()}
+        if action not in ("mine", "craft"):
+            return {"error": "action must be mine, craft, status or stop"}
+        if self.hand and self.hand["running"]:
+            return {"error": "busy: one hand job at a time (status shows it; stop ends it)", "hands": self._hand_status()}
+        count = max(1, min(200, int(a.get("count") or (20 if action == "mine" else 1))))
+        if action == "mine":
+            res = str(a.get("resource", "")).lower()
+            ref = (float(a["near_x"]), float(a["near_y"])) if "near_x" in a and "near_y" in a else self.player[:2]
+            cands = [n for n in self.nodes if not n["occupied"] and self._near_player(n["x"], n["y"])
+                     and res in n["resource"].lower()]
+            if not cands:
+                return {"error": f"no free {res or 'solid'} node within 100 m of the player"}
+            n = min(cands, key=lambda n: math.dist((n["x"], n["y"]), ref))
+            self.hand = {"job": "mine", "what": n["resource"], "x": n["x"], "y": n["y"], "running": True,
+                         "done": 0, "total": count, "gained": 0, "each": self.HAND_MINE_S, "start": self.now(),
+                         "yield": {"Impure": 1, "Normal": 2, "Pure": 3}.get(n["purity"], 1)}
+            return {"started": f"hand mining {n['resource']}", "nodeX": n["x"], "nodeY": n["y"], "hands": self._hand_status()}
+        item = str(a.get("item", "")).strip().title()
+        if item not in self.HAND_RECIPES:
+            return {"error": f"no hand-craft recipe makes '{item}'"}
+        if not self.has_bench:
+            return {"error": "needs a Crafting Bench built within 100 m of the player"}
+        ins, _, each = self.HAND_RECIPES[item]
+        miss = [{"item": i, "need": n, "have": self.inventory.get(i, 0)} for i, n in ins.items() if self.inventory.get(i, 0) < n]
+        if miss:
+            return {"error": "not enough materials for even one craft", "missing": miss}
+        self.hand = {"job": "craft", "what": item, "running": True, "done": 0, "total": count, "gained": 0,
+                     "each": each, "start": self.now()}
+        return {"started": f"hand crafting {count} x {item}", "hands": self._hand_status()}
+
+    def t_portable_miner(self, a):
+        mode = str(a.get("mode", "list")).lower()
+        now = self.now()
+        for pm in self.portables:  # each mines at a steady rate into its own storage
+            pm["holds"] = min(100, pm["holds"] + int((now - pm["since"]) * self.PORTABLE_PER_MIN / 60))
+            pm["since"] = now if pm["holds"] < 100 else pm["since"]
+        out: dict[str, Any] = {}
+        if mode == "place":
+            if self.inventory.get("Portable Miner", 0) < 1:
+                return {"error": "no Portable Miner in the player's inventory",
+                        "missing": [{"item": "Portable Miner", "need": 1, "have": 0}]}
+            res = str(a.get("resource", "")).lower()
+            ref = (float(a["near_x"]), float(a["near_y"])) if "near_x" in a and "near_y" in a else self.player[:2]
+            taken = {(p["x"], p["y"]) for p in self.portables}
+            cands = [n for n in self.nodes if not n["occupied"] and (n["x"], n["y"]) not in taken
+                     and self._near_player(n["x"], n["y"]) and res in n["resource"].lower()]
+            if not cands:
+                return {"error": f"no free {res or 'solid'} node within 100 m of the player without a portable miner"}
+            n = min(cands, key=lambda n: math.dist((n["x"], n["y"]), ref))
+            self.inventory["Portable Miner"] -= 1
+            self.portables.append({"resource": n["resource"], "x": n["x"], "y": n["y"], "holds": 0, "since": now})
+            out.update(placed=n["resource"], x=n["x"], y=n["y"])
+        elif mode == "collect":
+            got: dict[str, int] = {}
+            for pm in self.portables:
+                if self._near_player(pm["x"], pm["y"]) and pm["holds"]:
+                    got[pm["resource"]] = got.get(pm["resource"], 0) + pm["holds"]
+                    self.inventory[pm["resource"]] = self.inventory.get(pm["resource"], 0) + pm["holds"]
+                    pm["holds"], pm["since"] = 0, now
+            out["collected"] = got
+        elif mode != "list":
+            return {"error": "mode must be place, collect or list"}
+        out["portableMiners"] = [{k: pm[k] for k in ("resource", "x", "y", "holds")} | {"producing": pm["holds"] < 100}
+                                 for pm in self.portables if self._near_player(pm["x"], pm["y"])]
+        return out
 
     def t_load_game(self, a):
         name = "".join(c for c in str(a.get("name", ""))[:64] if c.isalnum() or c in " _-").strip()

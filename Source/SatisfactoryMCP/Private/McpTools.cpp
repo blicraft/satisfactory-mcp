@@ -68,6 +68,11 @@
 #include "FGSaveSession.h"
 #include "FGGameMode.h"
 #include "FGRailroadVehicle.h"
+#include "FGPortableMiner.h"
+#include "Equipment/FGPortableMinerDispenser.h"
+#include "Resources/FGEquipmentDescriptor.h"
+#include "FGPlayerState.h"
+#include "TimerManager.h"
 
 namespace
 {
@@ -2947,6 +2952,372 @@ namespace
 	}
 
 	// Tell the player something in game: a pop-up (needs an OK click) and/or a chat line.
+	// ---- Early game help: the bot works near the player (Steve: about 100 m) and at the player's pace.
+	constexpr double kNearPlayerCm = 10000.0;   // 100 m
+	constexpr float kHandMineSeconds = 1.0f;    // one mining action, about the player's own pace
+
+	// One job for the player's "hands" at a time, like a player: mining or crafting.
+	struct FHandJob
+	{
+		FString Kind, What;
+		int32 Done = 0, Total = 0, Gained = 0;
+		FString Stopped;  // why it ended early, if it did
+		double Started = 0, SecondsEach = 0;
+		FTimerHandle Timer;
+		bool bRunning = false;
+	};
+	FHandJob GHand;
+
+	AFGCharacterPlayer* PlayerChar(UWorld* World)
+	{
+		APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+		return PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+	}
+
+	void HandStatusJson(TSharedRef<FJsonObject> J, UWorld* World)
+	{
+		TSharedRef<FJsonObject> H = MakeShared<FJsonObject>();
+		H->SetBoolField(TEXT("running"), GHand.bRunning);
+		if (!GHand.Kind.IsEmpty())
+		{
+			H->SetStringField(TEXT("job"), GHand.Kind);
+			H->SetStringField(TEXT("what"), GHand.What);
+			H->SetNumberField(TEXT("done"), GHand.Done);
+			H->SetNumberField(TEXT("total"), GHand.Total);
+			H->SetNumberField(TEXT("gained"), GHand.Gained);
+			if (GHand.bRunning && World)
+				H->SetNumberField(TEXT("secondsLeft"), FMath::RoundToInt((GHand.Total - GHand.Done) * GHand.SecondsEach));
+			if (!GHand.Stopped.IsEmpty()) H->SetStringField(TEXT("stopped"), GHand.Stopped);
+		}
+		J->SetObjectField(TEXT("hands"), H);
+	}
+
+	void StopHands(UWorld* World, const FString& Why)
+	{
+		if (World) World->GetTimerManager().ClearTimer(GHand.Timer);
+		GHand.bRunning = false;
+		if (!Why.IsEmpty()) GHand.Stopped = Why;
+	}
+
+	FString ResName(AFGResourceNodeBase* N)
+	{
+		TSubclassOf<UFGResourceDescriptor> R = N ? N->GetResourceClass() : nullptr;
+		return R ? ItemName(R) : FString(TEXT("?"));
+	}
+
+	// Nearest resource node to the player within 100 m, optionally of one resource, optionally near a spot.
+	AFGResourceNode* NodeNearPlayer(UWorld* World, const FString& Resource, const FVector* Spot, bool bFreeOnly,
+		bool bSolidOnly, FString& Err)
+	{
+		AFGCharacterPlayer* Char = PlayerChar(World);
+		if (!Char) { Err = TEXT("no player"); return nullptr; }
+		const FVector P = Char->GetActorLocation();
+		const FVector Ref = Spot ? *Spot : P;
+		AFGResourceNode* Best = nullptr;
+		double BestD = 1e18;
+		for (TActorIterator<AFGResourceNode> It(World); It; ++It)
+		{
+			AFGResourceNode* N = *It;
+			if (!IsValid(N)) continue;
+			if (FVector::Dist2D(N->GetActorLocation(), P) > kNearPlayerCm) continue;
+			TSubclassOf<UFGResourceDescriptor> R = N->GetResourceClass();
+			if (!R) continue;
+			if (bSolidOnly && UFGItemDescriptor::GetForm(R) != EResourceForm::RF_SOLID) continue;
+			if (!Resource.IsEmpty() && !ItemName(R).Contains(Resource, ESearchCase::IgnoreCase)) continue;
+			if (bFreeOnly && N->IsOccupied()) continue;
+			const double D = FVector::DistSquared2D(N->GetActorLocation(), Ref);
+			if (D < BestD) { BestD = D; Best = N; }
+		}
+		if (!Best)
+			Err = FString::Printf(TEXT("no free %s node within 100 m of the player"), Resource.IsEmpty() ? TEXT("solid") : *Resource);
+		return Best;
+	}
+
+	bool IsHandCraftable(TSubclassOf<UFGRecipe> R, bool& bWorkshop)
+	{
+		bWorkshop = false;
+		bool bBench = false;
+		for (TSubclassOf<UObject> C : UFGRecipe::GetProducedIn(R))
+		{
+			const FString N = C ? C->GetName() : FString();
+			if (N.Contains(TEXT("WorkBench"))) bBench = true;
+			else if (N.Contains(TEXT("Workshop"))) bWorkshop = true;
+		}
+		return bBench || bWorkshop;
+	}
+
+	// A Crafting Bench (or Equipment Workshop) built within 100 m of the player.
+	AActor* BenchNearPlayer(UWorld* World, bool bWorkshop)
+	{
+		AFGCharacterPlayer* Char = PlayerChar(World);
+		if (!Char) return nullptr;
+		for (TActorIterator<AFGBuildable> It(World); It; ++It)
+		{
+			const FString N = It->GetClass()->GetName();
+			const bool bMatch = bWorkshop ? N.Contains(TEXT("Workshop")) : N.Contains(TEXT("WorkBench"));
+			if (bMatch && FVector::Dist(It->GetActorLocation(), Char->GetActorLocation()) <= kNearPlayerCm) return *It;
+		}
+		return nullptr;
+	}
+
+	// The item recipe a hand-craft query means: products match by display name, unlocked, made at a bench.
+	TSubclassOf<UFGRecipe> HandRecipeFor(UWorld* World, const FString& Query, bool& bWorkshop, FString& Err)
+	{
+		TSubclassOf<UFGRecipe> Best = nullptr;
+		FString Locked;
+		for (TObjectIterator<UClass> It; It; ++It)
+		{
+			UClass* C = *It;
+			if (!C->IsChildOf(UFGRecipe::StaticClass()) || C->HasAnyClassFlags(CLASS_Abstract)) continue;
+			TSubclassOf<UFGRecipe> R = C;
+			bool bW = false;
+			if (!IsHandCraftable(R, bW)) continue;
+			const TArray<FItemAmount> Prods = UFGRecipe::GetProducts(R);
+			if (Prods.IsEmpty() || !Prods[0].ItemClass) continue;
+			if (ItemName(Prods[0].ItemClass).Equals(Query, ESearchCase::IgnoreCase))
+			{
+				if (!IsRecipeUnlocked(World, R)) { Locked = UnlockedBy(World, C); continue; }
+				// Prefer the standard recipe over alternates.
+				if (!Best || !C->GetName().Contains(TEXT("Alternate"))) { Best = R; bWorkshop = bW; }
+			}
+		}
+		if (!Best)
+			Err = Locked.IsEmpty() ? FString::Printf(TEXT("no hand-craft recipe makes '%s'"), *Query)
+				: FString::Printf(TEXT("'%s' is locked (%s)"), *Query, *Locked);
+		return Best;
+	}
+
+	FMcpToolResult ToolHands(const TSharedPtr<FJsonObject>& Args)
+	{
+		FString Action = TEXT("status"), What, Resource;
+		Args->TryGetStringField(TEXT("action"), Action);
+		Args->TryGetStringField(TEXT("item"), What);
+		Args->TryGetStringField(TEXT("resource"), Resource);
+		Action = Action.ToLower();
+		int32 Count = 0;
+		double Num = 0;
+		if (Args->TryGetNumberField(TEXT("count"), Num)) Count = FMath::Clamp((int32)Num, 1, 200);
+		double NX = 0, NY = 0;
+		const bool bSpot = Args->TryGetNumberField(TEXT("near_x"), NX) && Args->TryGetNumberField(TEXT("near_y"), NY);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&]()
+		{
+			TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+			auto Fail = [&](const FString& E) { J->SetStringField(TEXT("error"), E); HandStatusJson(J, World); Result = FinishJson(J); };
+			if (Action == TEXT("status")) { HandStatusJson(J, World); Result = FinishJson(J); return; }
+			if (Action == TEXT("stop")) { StopHands(World, GHand.bRunning ? TEXT("stopped on request") : FString()); HandStatusJson(J, World); Result = FinishJson(J); return; }
+			if (Action != TEXT("mine") && Action != TEXT("craft")) { Fail(TEXT("action must be mine, craft, status or stop")); return; }
+			if (GHand.bRunning) { Fail(TEXT("busy: one hand job at a time (status shows it; stop ends it)")); return; }
+			AFGCharacterPlayer* Char = PlayerChar(World);
+			UFGInventoryComponent* Inv = Char ? Char->GetInventory() : nullptr;
+			if (!Inv) { Fail(TEXT("no player inventory")); return; }
+			TWeakObjectPtr<UWorld> WW(World);
+			TWeakObjectPtr<AFGCharacterPlayer> WC(Char);
+
+			if (Action == TEXT("mine"))
+			{
+				const FVector Spot(NX * 100.0, NY * 100.0, 0);
+				FString Err;
+				AFGResourceNode* N = NodeNearPlayer(World, Resource, bSpot ? &Spot : nullptr, true, true, Err);
+				if (!N) { Fail(Err); return; }
+				GHand = FHandJob();
+				GHand.Kind = TEXT("mine"); GHand.What = ResName(N);
+				GHand.Total = Count > 0 ? Count : 20; GHand.SecondsEach = kHandMineSeconds;
+				GHand.Started = World->GetTimeSeconds(); GHand.bRunning = true;
+				TWeakObjectPtr<AFGResourceNode> WN(N);
+				TSubclassOf<UFGResourceDescriptor> Res = N->GetResourceClass();
+				World->GetTimerManager().SetTimer(GHand.Timer, FTimerDelegate::CreateLambda([WW, WC, WN, Res]()
+				{
+					UWorld* W = WW.Get();
+					AFGCharacterPlayer* C = WC.Get();
+					AFGResourceNode* Node = WN.Get();
+					if (!W || !C || !Node || !C->GetInventory()) { StopHands(W, TEXT("player or node gone")); return; }
+					if (FVector::Dist2D(Node->GetActorLocation(), C->GetActorLocation()) > kNearPlayerCm) { StopHands(W, TEXT("player moved more than 100 m away")); return; }
+					const int32 Before = C->GetInventory()->GetNumItems(Res);
+					Node->ExtractResourceAndGiveToPlayer(C, 1);  // the game's own hand mining
+					const int32 Got = C->GetInventory()->GetNumItems(Res) - Before;
+					if (Got <= 0) { StopHands(W, TEXT("inventory full")); return; }
+					GHand.Gained += Got;
+					if (++GHand.Done >= GHand.Total) StopHands(W, FString());
+				}), kHandMineSeconds, true);
+				J->SetStringField(TEXT("started"), FString::Printf(TEXT("hand mining %s"), *GHand.What));
+				J->SetNumberField(TEXT("nodeX"), FMath::RoundToInt(N->GetActorLocation().X / 100.0));
+				J->SetNumberField(TEXT("nodeY"), FMath::RoundToInt(N->GetActorLocation().Y / 100.0));
+				HandStatusJson(J, World);
+				Result = FinishJson(J);
+				return;
+			}
+
+			// craft
+			if (What.IsEmpty()) { Fail(TEXT("item required, e.g. Iron Plate")); return; }
+			bool bWorkshop = false;
+			FString Err;
+			TSubclassOf<UFGRecipe> R = HandRecipeFor(World, What, bWorkshop, Err);
+			if (!R) { Fail(Err); return; }
+			if (!BenchNearPlayer(World, bWorkshop))
+			{
+				Fail(bWorkshop ? TEXT("needs an Equipment Workshop built within 100 m of the player")
+					: TEXT("needs a Crafting Bench built within 100 m of the player"));
+				return;
+			}
+			const int32 Crafts = Count > 0 ? Count : 1;
+			TArray<TSharedPtr<FJsonValue>> Miss = MissingItems(World, R, 1);
+			if (Miss.Num() > 0) { J->SetArrayField(TEXT("missing"), Miss); Fail(TEXT("not enough materials for even one craft")); return; }
+			const float Each = FMath::Max(0.5f, UFGRecipe::GetManualManufacturingDuration(R));
+			const TArray<FItemAmount> Prods = UFGRecipe::GetProducts(R);
+			GHand = FHandJob();
+			GHand.Kind = TEXT("craft"); GHand.What = ItemName(Prods[0].ItemClass);
+			GHand.Total = Crafts; GHand.SecondsEach = Each;
+			GHand.Started = World->GetTimeSeconds(); GHand.bRunning = true;
+			World->GetTimerManager().SetTimer(GHand.Timer, FTimerDelegate::CreateLambda([WW, WC, R]()
+			{
+				UWorld* W = WW.Get();
+				AFGCharacterPlayer* C = WC.Get();
+				UFGInventoryComponent* I = C ? C->GetInventory() : nullptr;
+				if (!W || !I) { StopHands(W, TEXT("player gone")); return; }
+				if (MissingItems(W, R, 1).Num() > 0) { StopHands(W, TEXT("ran out of ingredients")); return; }
+				TArray<FInventoryStack> Out;
+				for (const FItemAmount& P : UFGRecipe::GetProducts(R)) Out.Add(FInventoryStack(P.Amount, P.ItemClass));
+				if (!I->HasEnoughSpaceForStacks(Out)) { StopHands(W, TEXT("inventory full")); return; }
+				ChargePlayer(W, R, 1);
+				for (const FInventoryStack& S : Out) { I->AddStack(S, true); GHand.Gained += S.NumItems; }
+				if (++GHand.Done >= GHand.Total) StopHands(W, FString());
+			}), Each, true);
+			J->SetStringField(TEXT("started"), FString::Printf(TEXT("hand crafting %d x %s"), Crafts, *GHand.What));
+			HandStatusJson(J, World);
+			Result = FinishJson(J);
+		});
+		return {Result.Contains(TEXT("\"error\"")), Result};
+	}
+
+	FMcpToolResult ToolPortableMiner(const TSharedPtr<FJsonObject>& Args)
+	{
+		FString Mode = TEXT("list"), Resource;
+		Args->TryGetStringField(TEXT("mode"), Mode);
+		Args->TryGetStringField(TEXT("resource"), Resource);
+		Mode = Mode.ToLower();
+		double NX = 0, NY = 0;
+		const bool bSpot = Args->TryGetNumberField(TEXT("near_x"), NX) && Args->TryGetNumberField(TEXT("near_y"), NY);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&]()
+		{
+			TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+			AFGCharacterPlayer* Char = PlayerChar(World);
+			UFGInventoryComponent* Inv = Char ? Char->GetInventory() : nullptr;
+			if (!Inv) { Result = TEXT("{\"error\":\"no player inventory\"}"); return; }
+			const FVector P = Char->GetActorLocation();
+			TArray<AFGPortableMiner*> Near;
+			TSet<AFGResourceNode*> Taken;
+			for (TActorIterator<AFGPortableMiner> It(World); It; ++It)
+			{
+				if (It->mExtractResourceNode) Taken.Add(It->mExtractResourceNode);
+				if (FVector::Dist2D(It->GetActorLocation(), P) <= kNearPlayerCm) Near.Add(*It);
+			}
+
+			if (Mode == TEXT("place"))
+			{
+				TArray<FString> NearNames;
+				TSubclassOf<UFGItemDescriptor> PM = FindItemDescriptor(TEXT("Portable Miner"), NearNames);
+				if (!PM || Inv->GetNumItems(PM) < 1) { Result = TEXT("{\"error\":\"no Portable Miner in the player's inventory\",\"missing\":[{\"item\":\"Portable Miner\",\"need\":1,\"have\":0}]}"); return; }
+				TSubclassOf<AFGEquipment> Eq = UFGEquipmentDescriptor::GetEquipmentClass(PM);
+				UObject* EqCDO = Eq ? Eq->GetDefaultObject() : nullptr;
+				FClassProperty* CP = CastField<FClassProperty>(FindProp(EqCDO, TEXT("mPortableMinerClass")));
+				UClass* MinerCls = CP ? Cast<UClass>(CP->GetObjectPropertyValue_InContainer(EqCDO)) : nullptr;
+				if (!MinerCls) { Result = TEXT("{\"error\":\"portable miner class not found\"}"); return; }
+				// Nearest free solid node near the player that has no portable miner yet.
+				const FVector Spot(NX * 100.0, NY * 100.0, 0);
+				AFGResourceNode* Node = nullptr;
+				double BestD = 1e18;
+				for (TActorIterator<AFGResourceNode> It(World); It; ++It)
+				{
+					AFGResourceNode* N = *It;
+					if (!IsValid(N) || N->IsOccupied() || Taken.Contains(N)) continue;
+					if (FVector::Dist2D(N->GetActorLocation(), P) > kNearPlayerCm) continue;
+					TSubclassOf<UFGResourceDescriptor> R = N->GetResourceClass();
+					if (!R || UFGItemDescriptor::GetForm(R) != EResourceForm::RF_SOLID) continue;
+					if (!Resource.IsEmpty() && !ItemName(R).Contains(Resource, ESearchCase::IgnoreCase)) continue;
+					const double D = FVector::DistSquared2D(N->GetActorLocation(), bSpot ? Spot : P);
+					if (D < BestD) { BestD = D; Node = N; }
+				}
+				if (!Node)
+				{
+					Result = FString::Printf(TEXT("{\"error\":\"no free %s node within 100 m of the player without a portable miner\"}"),
+						Resource.IsEmpty() ? TEXT("solid") : *Resource);
+					return;
+				}
+				FActorSpawnParameters SP;
+				SP.SpawnCollisionHandlingOverride = ESpawnActorCollisionHandlingMethod::AlwaysSpawn;
+				SP.bDeferConstruction = true;
+				AFGPortableMiner* M = World->SpawnActor<AFGPortableMiner>(MinerCls, Node->GetActorLocation(), FRotator::ZeroRotator, SP);
+				if (!M) { Result = TEXT("{\"error\":\"could not place the portable miner\"}"); return; }
+				M->mExtractResourceNode = Node;
+				if (AFGPlayerState* PS = Char->GetPlayerState<AFGPlayerState>()) M->SetOwningPlayerState(PS);
+				M->FinishSpawning(FTransform(FRotator::ZeroRotator, Node->GetActorLocation()));
+				Inv->Remove(PM, 1);
+				J->SetStringField(TEXT("placed"), ResName(Node));
+				J->SetNumberField(TEXT("x"), FMath::RoundToInt(Node->GetActorLocation().X / 100.0));
+				J->SetNumberField(TEXT("y"), FMath::RoundToInt(Node->GetActorLocation().Y / 100.0));
+				Near.Add(M);
+			}
+			else if (Mode == TEXT("collect"))
+			{
+				TMap<FString, int32> Got;
+				bool bFull = false;
+				for (AFGPortableMiner* M : Near)
+				{
+					UFGInventoryComponent* O = M->GetOutputInventory();
+					if (!O) continue;
+					for (int32 i = 0; i < O->GetSizeLinear(); ++i)
+					{
+						FInventoryStack S;
+						if (!O->GetStackFromIndex(i, S) || !S.HasItems()) continue;
+						const int32 Added = Inv->AddStack(S, true);
+						if (Added > 0)
+						{
+							O->RemoveFromIndex(i, Added);
+							Got.FindOrAdd(ItemName(S.Item.GetItemClass())) += Added;
+						}
+						if (Added < S.NumItems) bFull = true;
+					}
+				}
+				TSharedRef<FJsonObject> G = MakeShared<FJsonObject>();
+				for (const TPair<FString, int32>& KV : Got) G->SetNumberField(KV.Key, KV.Value);
+				J->SetObjectField(TEXT("collected"), G);
+				if (bFull) J->SetStringField(TEXT("note"), TEXT("player inventory full, some left in the miners"));
+			}
+			else if (Mode != TEXT("list"))
+			{
+				Result = TEXT("{\"error\":\"mode must be place, collect or list\"}");
+				return;
+			}
+			TArray<TSharedPtr<FJsonValue>> L;
+			for (AFGPortableMiner* M : Near)
+			{
+				TSharedRef<FJsonObject> E = MakeShared<FJsonObject>();
+				E->SetStringField(TEXT("resource"), ResName(M->mExtractResourceNode));
+				E->SetNumberField(TEXT("x"), FMath::RoundToInt(M->GetActorLocation().X / 100.0));
+				E->SetNumberField(TEXT("y"), FMath::RoundToInt(M->GetActorLocation().Y / 100.0));
+				int32 Held = 0;
+				if (UFGInventoryComponent* O = M->GetOutputInventory())
+				{
+					TArray<FInventoryStack> St;
+					O->GetInventoryStacks(St);
+					for (const FInventoryStack& S : St) Held += S.NumItems;
+				}
+				E->SetNumberField(TEXT("holds"), Held);
+				E->SetBoolField(TEXT("producing"), M->IsProducing());
+				L.Add(MakeShared<FJsonValueObject>(E));
+			}
+			J->SetArrayField(TEXT("portableMiners"), L);
+			Result = FinishJson(J);
+		});
+		return {Result.Contains(TEXT("\"error\"")), Result};
+	}
+
 	FMcpToolResult ToolLoadGame(const TSharedPtr<FJsonObject>& Args)
 	{
 		// Opens a save by name (from the main menu or in game), as the game's Load does. The world
@@ -3933,6 +4304,8 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
 	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
 	{"name":"todo","description":"The game's To Do list (the player's shopping list): put buildings on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["add","ensure","remove","list"]},"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"amount":{"type":"integer"}},"required":["query"]}}}}},
+	{"name":"hands","description":"Early game: the player's hands, working near the player (within 100 m) at the player's own pace, one job at a time. action: mine (hand-mine the nearest free solid node of resource, count actions, about 1 s each, ore goes to the player's inventory; near_x/near_y pick a node), craft (make item at a Crafting Bench or Equipment Workshop built within 100 m, count crafts, each takes the recipe's manual craft time and uses the player's ingredients), status, stop. Returns the job: done, total, gained, secondsLeft, stopped (why it ended early).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["mine","craft","status","stop"]},"item":{"type":"string"},"resource":{"type":"string"},"count":{"type":"integer"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
+	{"name":"portable_miner","description":"Portable Miners near the player (within 100 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), list (default). Returns portableMiners: resource, x, y, holds, producing.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["place","collect","list"]},"resource":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
 	{"name":"load_game","description":"Open a save by its file name (without .sav), from the main menu or in game, like the game's Load. The world reloads right after; poll get_game_info until mapName is not the menu. Args: name.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
 	{"name":"save_game","description":"Save the running game to a named save file, like the game's own Save. Used before closing the game. Args: name (letters, digits, space, _ or -), or status=true to ask whether the save is still being written (pending).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"boolean"}}}},
 	{"name":"notify_player","description":"Tell the player something in game: a pop-up the player closes with OK, and/or a chat line. Use when a job is blocked and the player must act (unlock something, bring materials, add power). Args: message (required), title, sender (chat name), popup (default true), chat (default true).","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"title":{"type":"string"},"sender":{"type":"string"},"popup":{"type":"boolean"},"chat":{"type":"boolean"}},"required":["message"]}},
@@ -3975,6 +4348,14 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("notify_player"))
 	{
 		return ToolNotifyPlayer(Args);
+	}
+	if (ToolName == TEXT("hands"))
+	{
+		return ToolHands(Args);
+	}
+	if (ToolName == TEXT("portable_miner"))
+	{
+		return ToolPortableMiner(Args);
 	}
 	if (ToolName == TEXT("load_game"))
 	{
