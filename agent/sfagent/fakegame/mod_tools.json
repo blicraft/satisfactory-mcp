@@ -706,6 +706,36 @@
   }
  },
  {
+  "name": "load_game",
+  "description": "Open a save by its file name (without .sav), from the main menu or in game, like the game's Load. The world reloads right after; poll get_game_info until mapName is not the menu. Args: name.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    }
+   },
+   "required": [
+    "name"
+   ]
+  }
+ },
+ {
+  "name": "save_game",
+  "description": "Save the running game to a named save file, like the game's own Save. Used before closing the game. Args: name (letters, digits, space, _ or -), or status=true to ask whether the save is still being written (pending).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "name": {
+     "type": "string"
+    },
+    "status": {
+     "type": "boolean"
+    }
+   }
+  }
+ },
+ {
   "name": "notify_player",
   "description": "Tell the player something in game: a pop-up the player closes with OK, and/or a chat line. Use when a job is blocked and the player must act (unlock something, bring materials, add power). Args: message (required), title, sender (chat name), popup (default true), chat (default true).",
   "inputSchema": {

@@ -33,7 +33,7 @@ IMPLEMENTED = {
     "start_recording", "stop_recording", "get_recording",
     "lightweight_list", "lightweight_remove",
     # fair play (the mod's default): what the player can do, and in-game notices
-    "get_progress", "notify_player", "todo",
+    "get_progress", "notify_player", "todo", "save_game", "load_game",
 }
 # Tools the mod turns off in fair play.
 CHEAT_TOOLS = {"give_item", "spawn_buildable", "teleport_player", "set_phase", "move_buildable", "construct_test"}
@@ -808,6 +808,19 @@ class FakeWorld:
                 "inventory": {k: v for k, v in self.inventory.items() if v > 0},
                 "power": {"generators": len(gens), "running": len(running),
                           "availableMW": float(sum(t.kind.generator_mw for t in running)), "usedMW": float(used)}}
+
+    def t_load_game(self, a):
+        name = "".join(c for c in str(a.get("name", ""))[:64] if c.isalnum() or c in " _-").strip()
+        return {"loading": name} if name else {"error": "name required (the save file name without .sav)"}
+
+    def t_save_game(self, a):
+        if a.get("status"):
+            return {"pending": False}
+        name = "".join(c for c in str(a.get("name", ""))[:64] if c.isalnum() or c in " _-").strip()
+        if not name:
+            return {"error": "name required (letters, digits, space, _ or -)"}
+        self.saves = getattr(self, "saves", []) + [name]
+        return {"saving": name, "pending": True}
 
     def t_todo(self, a):
         mode = str(a.get("mode", "add")).lower()

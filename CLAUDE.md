@@ -99,6 +99,10 @@ starter project.
   recipe entries with amounts, no free text. New `todo` tool; blocked jobs short on materials put their
   buildings on it (mode ensure), built ones come off (mode remove). Unlocks and power stay in the pop-up.
 - Steve chose: with Splitter/Merger locked, build_production_line falls back to a 1-machine line.
+- Dev cycle: `scripts\dev_cycle.ps1` runs tests, saves and closes the game (mod tool save_game),
+  repackages like Alpakit (RunUAT PackagePlugin, same args), starts the game and loads the newest
+  "MCP test" save (Steam start, then mod tool load_game; a direct exe start loses the args), runs read-only checks and the no-model iron line
+  job, and pushes only with -Push. Steve allowed save+close, the MCP test save and the job without asking.
 
 ## Next stages, in order
 

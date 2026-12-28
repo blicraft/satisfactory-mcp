@@ -65,6 +65,8 @@
 #include "FGTrainStationIdentifier.h"
 #include "FGTrainDockingRules.h"
 #include "FGLocomotive.h"
+#include "FGSaveSession.h"
+#include "FGGameMode.h"
 #include "FGRailroadVehicle.h"
 
 namespace
@@ -2945,6 +2947,62 @@ namespace
 	}
 
 	// Tell the player something in game: a pop-up (needs an OK click) and/or a chat line.
+	FMcpToolResult ToolLoadGame(const TSharedPtr<FJsonObject>& Args)
+	{
+		// Opens a save by name (from the main menu or in game), as the game's Load does. The world
+		// reloads right after this answers; poll get_game_info until mapName is no longer the menu.
+		FString Name;
+		Args->TryGetStringField(TEXT("name"), Name);
+		FString Clean;
+		for (TCHAR C : Name.Left(64))
+			if (FChar::IsAlnum(C) || C == TEXT(' ') || C == TEXT('_') || C == TEXT('-')) Clean.AppendChar(C);
+		Clean.TrimStartAndEndInline();
+		if (Clean.IsEmpty())
+			return {true, TEXT("{\"error\":\"name required (the save file name without .sav)\"}")};
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no world\"}")};
+		RunOnGameThread([&World, &Clean]()
+		{
+			UGameplayStatics::OpenLevel(World, FName(TEXT("Persistent_Level")), true,
+				FString::Printf(TEXT("%s=%s"), AFGGameMode::LoadGameOption, *Clean));
+		});
+		return {false, FString::Printf(TEXT("{\"loading\":\"%s\"}"), *Clean)};
+	}
+
+	FMcpToolResult ToolSaveGame(const TSharedPtr<FJsonObject>& Args)
+	{
+		// Saves the running game to a named file (as the game's own Save does), so scripts can close the
+		// game without losing progress. The save finishes in the background: call again with
+		// status=true until pending is false.
+		FString Name;
+		bool bStatus = false;
+		Args->TryGetBoolField(TEXT("status"), bStatus);
+		Args->TryGetStringField(TEXT("name"), Name);
+		FString Clean;
+		for (TCHAR C : Name.Left(64))
+			if (FChar::IsAlnum(C) || C == TEXT(' ') || C == TEXT('_') || C == TEXT('-')) Clean.AppendChar(C);
+		Clean.TrimStartAndEndInline();
+		if (!bStatus && Clean.IsEmpty())
+			return {true, TEXT("{\"error\":\"name required (letters, digits, space, _ or -)\"}")};
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, &Clean, bStatus, &Result]()
+		{
+			UFGSaveSession* Session = UFGSaveSession::Get(World);
+			if (!Session) { Result = TEXT("{\"error\":\"no save session\"}"); return; }
+			if (bStatus)
+			{
+				Result = FString::Printf(TEXT("{\"pending\":%s}"), Session->HasSaveGameOperationPending() ? TEXT("true") : TEXT("false"));
+				return;
+			}
+			if (Session->HasSaveGameOperationPending()) { Result = TEXT("{\"error\":\"a save is already running\",\"pending\":true}"); return; }
+			Session->SaveGame(Clean, FOnSaveGameComplete(), nullptr);
+			Result = FString::Printf(TEXT("{\"saving\":\"%s\",\"pending\":true}"), *Clean);
+		});
+		return {Result.Contains(TEXT("\"error\"")), Result};
+	}
+
 	FMcpToolResult ToolNotifyPlayer(const TSharedPtr<FJsonObject>& Args)
 	{
 		FString Title = TEXT("Bot"), Message, Sender = TEXT("Bot");
@@ -3002,6 +3060,33 @@ namespace
 		}
 		if (!bClass || !bNum) return false;
 		SL->ProcessEvent(F, Buf.GetData());
+		return true;
+	}
+
+	// Fallback when the server call doesn't create the entry: write the list's own saved entries
+	// (mShoppingListClassEntries: ObjectClass + Amount) and let it rebuild its objects as on a client.
+	bool SetTodoAmountDirect(UFGShoppingListComponent* SL, UClass* Cls, int32 Amount)
+	{
+		FArrayProperty* AP = SL ? FindFProperty<FArrayProperty>(SL->GetClass(), TEXT("mShoppingListClassEntries")) : nullptr;
+		FStructProperty* SP = AP ? CastField<FStructProperty>(AP->Inner) : nullptr;
+		if (!SP) return false;
+		FObjectPropertyBase* ClsP = FindFProperty<FObjectPropertyBase>(SP->Struct, TEXT("ObjectClass"));
+		FIntProperty* AmtP = FindFProperty<FIntProperty>(SP->Struct, TEXT("Amount"));
+		if (!ClsP || !AmtP) return false;
+		FScriptArrayHelper H(AP, AP->ContainerPtrToValuePtr<void>(SL));
+		int32 Idx = INDEX_NONE;
+		for (int32 i = 0; i < H.Num(); ++i)
+			if (ClsP->GetObjectPropertyValue_InContainer(H.GetRawPtr(i)) == Cls) { Idx = i; break; }
+		if (Idx == INDEX_NONE)
+		{
+			if (Amount <= 0) return true;
+			Idx = H.AddValue();
+			ClsP->SetObjectPropertyValue_InContainer(H.GetRawPtr(Idx), Cls);
+		}
+		if (Amount <= 0) H.RemoveValues(Idx, 1);
+		else AmtP->SetPropertyValue_InContainer(H.GetRawPtr(Idx), Amount);
+		if (UFunction* F = SL->FindFunction(FName(TEXT("OnRep_ShoppingListClassEntries"))))
+			SL->ProcessEvent(F, nullptr);
 		return true;
 	}
 
@@ -3063,7 +3148,17 @@ namespace
 				if (New != Cur)
 				{
 					if (Obj && bFound) Obj->SetAmount(New);
-					else if (!SetTodoAmountViaServer(SL, R.Get(), New)) E->SetStringField(TEXT("error"), TEXT("could not add to the To Do list"));
+					else
+					{
+						SetTodoAmountViaServer(SL, R.Get(), New);
+						bool bNow = false;
+						UFGShoppingListObject* Now = SL->GetShoppingListObjectFromClass(R.Get(), bNow);
+						if (!(Now && bNow && Now->GetAmount() == New))
+						{
+							if (SetTodoAmountDirect(SL, R.Get(), New)) E->SetStringField(TEXT("via"), TEXT("entries"));
+							else E->SetStringField(TEXT("error"), TEXT("could not add to the To Do list"));
+						}
+					}
 				}
 				bool bAfter = false;
 				UFGShoppingListObject* After = SL->GetShoppingListObjectFromClass(R.Get(), bAfter);
@@ -3097,6 +3192,11 @@ namespace
 				Cost.Add(MakeShared<FJsonValueObject>(C));
 			}
 			J->SetArrayField(TEXT("totalCost"), Cost);
+			if (FArrayProperty* AP = FindFProperty<FArrayProperty>(SL->GetClass(), TEXT("mShoppingListClassEntries")))
+			{
+				FScriptArrayHelper H(AP, AP->ContainerPtrToValuePtr<void>(SL));
+				J->SetNumberField(TEXT("savedEntries"), H.Num());  // what the save holds, for checking
+			}
 			Result = FinishJson(J);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -3833,6 +3933,8 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
 	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
 	{"name":"todo","description":"The game's To Do list (the player's shopping list): put buildings on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["add","ensure","remove","list"]},"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"amount":{"type":"integer"}},"required":["query"]}}}}},
+	{"name":"load_game","description":"Open a save by its file name (without .sav), from the main menu or in game, like the game's Load. The world reloads right after; poll get_game_info until mapName is not the menu. Args: name.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
+	{"name":"save_game","description":"Save the running game to a named save file, like the game's own Save. Used before closing the game. Args: name (letters, digits, space, _ or -), or status=true to ask whether the save is still being written (pending).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"boolean"}}}},
 	{"name":"notify_player","description":"Tell the player something in game: a pop-up the player closes with OK, and/or a chat line. Use when a job is blocked and the player must act (unlock something, bring materials, add power). Args: message (required), title, sender (chat name), popup (default true), chat (default true).","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"title":{"type":"string"},"sender":{"type":"string"},"popup":{"type":"boolean"},"chat":{"type":"boolean"}},"required":["message"]}},
 	{"name":"power_check","description":"Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle), power poles nearby (powered = on a circuit with a running generator), each socket's free wire slots, and wireMaxM (longest power line allowed). Args: near_x,near_y,radius_m.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
 	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
@@ -3873,6 +3975,14 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("notify_player"))
 	{
 		return ToolNotifyPlayer(Args);
+	}
+	if (ToolName == TEXT("load_game"))
+	{
+		return ToolLoadGame(Args);
+	}
+	if (ToolName == TEXT("save_game"))
+	{
+		return ToolSaveGame(Args);
 	}
 	if (ToolName == TEXT("todo"))
 	{
