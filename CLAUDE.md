@@ -19,7 +19,8 @@ An AI bot for Satisfactory that works with any LLM.
   foundation slab mode, a benchmark, and a **pretend game** that serves the
   mod's exact tool schemas so everything can be tested without Satisfactory.
 - `docs/` has the design notes: COMPANIONS.md (bot teammates and the C++ work
-  still to do), WATCH_ME.md, SLABS.md, YOUTUBE_LEARNING.md.
+  still to do), WATCH_ME.md, SLABS.md, YOUTUBE_LEARNING.md, ONBOARDING.md (a guided
+  first session for a new bot, like ADA; design only).
 
 ## Steve's standing wishes for this project
 
