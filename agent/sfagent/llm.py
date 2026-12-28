@@ -51,6 +51,9 @@ class LiteLLMChat:
 
         kwargs = dict(model=self.model, messages=messages, tools=to_openai_tools(tools) if tools else None,
                       temperature=self.temperature, **self.extra)
+        # Newer models (e.g. claude-sonnet-5-5) reject a custom temperature; let LiteLLM drop
+        # unsupported sampling params instead of failing.
+        kwargs.setdefault("drop_params", True)
         if self.api_base:
             kwargs["api_base"] = self.api_base
         resp = litellm.completion(**kwargs)
