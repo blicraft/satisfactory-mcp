@@ -81,3 +81,14 @@ def test_extract_with_fake_model():
 def test_validate_names():
     rec = record_from_dict({**RECIPE, "inputs": {"Unobtainium": 5}})
     assert validate_names(rec, {"Iron Ingot", "Smelter", "Iron Ore"}) == ["Unobtainium"]
+
+
+def test_transcript_with_glued_timestamps(tmp_path):
+    p = tmp_path / "t.txt"
+    p.write_text("Chapter 1: Introduction\n0:000 secondsHello everyone\n0:088 secondsquestions, which\n"
+                 "Chapter 2: Grass fields\n1:071 minute, 7 secondsRocky Desert would be\n"
+                 "1:32:041 hour, 32 minutes, 4 secondsbye-bye. Sync to video time\n", encoding="utf-8")
+    from sfagent.knowledge.youtube import load_transcript_file
+    assert load_transcript_file(p) == [("", "Chapter 1: Introduction"), ("0:00", "Hello everyone"),
+                                       ("0:08", "questions, which"), ("", "Chapter 2: Grass fields"),
+                                       ("1:07", "Rocky Desert would be"), ("1:32:04", "bye-bye.")]

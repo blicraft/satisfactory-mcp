@@ -16,6 +16,22 @@ from urllib.parse import parse_qs, urlparse
 
 _ID_RE = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _TS_RE = re.compile(r"^\s*(\d{1,2}:)?\d{1,2}:\d{2}\s*$")
+# Newer copies glue the timestamp, its spoken form and the caption together on one line:
+# "1:071 minute, 7 secondsRocky Desert would be..." -> ("1:07", "Rocky Desert would be...").
+_GLUED_RE = re.compile(r"^((?:\d{1,2}:)?\d{1,2}:\d{2})"
+                       r"((?:\d+ hours?,? ?)?(?:\d+ minutes?,? ?)?(?:\d+ seconds?)?)(.*)$")
+
+
+def _split_glued(line: str) -> tuple[str, str] | None:
+    m = _GLUED_RE.match(line)
+    if not m or not m.group(2):
+        return None
+    parts = [int(x) for x in m.group(1).split(":")]
+    secs = sum(v * 60 ** k for k, v in enumerate(reversed(parts)))
+    spoken = {u: int(n) for n, u in re.findall(r"(\d+) (hour|minute|second)", m.group(2))}
+    if spoken.get("hour", 0) * 3600 + spoken.get("minute", 0) * 60 + spoken.get("second", 0) != secs:
+        return None
+    return m.group(1), m.group(3).strip()
 
 
 def video_id(url_or_id: str) -> str:
@@ -59,6 +75,15 @@ def load_transcript_file(path: str | Path) -> list[tuple[str, str]]:
         if _TS_RE.match(line):
             current_ts = line
             continue
+        glued = _split_glued(line)
+        if glued:
+            current_ts, line = glued
+            if not line:
+                continue
+        if re.match(r"^Chapter \d+: ", line):  # chapter headings stay on their own line
+            segments.append(("", line))
+            continue
+        line = re.sub(r"\s*Sync to video time$", "", line)
         if segments and segments[-1][0] == current_ts:
             segments[-1] = (current_ts, segments[-1][1] + " " + line)
         else:

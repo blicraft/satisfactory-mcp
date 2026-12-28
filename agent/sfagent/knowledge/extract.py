@@ -33,7 +33,7 @@ Completion = Callable[[str, list[dict[str, str]]], str]
 def _litellm_complete(model: str, messages: list[dict[str, str]]) -> str:
     import litellm  # type: ignore
 
-    resp = litellm.completion(model=model, messages=messages, temperature=0)
+    resp = litellm.completion(model=model, messages=messages, temperature=0, drop_params=True)
     return resp.choices[0].message.content or ""
 
 
