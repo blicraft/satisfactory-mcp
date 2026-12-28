@@ -15,8 +15,9 @@ Rusty:  Where may I build? Stand in the middle of the area and say "here",
 you:    here, 300 m
 Rusty:  Got it: within 300 m of this spot. Anything I must never touch?
 you:    the HUB and the train yard
-Rusty:  Noted. How much may I spend from your inventory per job, without asking?
-you:    100 iron plates
+Rusty:  Noted. How much may I spend from your inventory without asking, per job
+        and per hour?
+you:    100 iron plates a job, 300 an hour
 Rusty:  Thanks. Step 1 of 6: mine some iron. Show me one miner on an iron node:
         say "watch me", build it, then say "done".
         ...
@@ -55,7 +56,7 @@ Saved per bot in a small file (`bots/<name>.json`), editable, shown with
 |---|---|---|
 | Build area | within 300 m of a spot, or a list of areas | the area-claim tools: a job outside it is refused before anything is placed |
 | No-touch zones | the HUB, the train yard (spot and radius) | the same check; `dismantle` stays off as it is now |
-| Spending limit per job | 100 Iron Plate, or "ask over 50 of anything" | the fair-play pre-flight: a job that costs more asks you first |
+| Spending limits, per job and per hour | 100 Iron Plate a job and 300 an hour, or "ask over 50 of anything" | the fair-play pre-flight: a job that costs more than the job limit, or would take the last hour's spending over the hourly limit, asks you first. Spending is logged per bot to count the hour |
 | Power budget | at most 30 MW without asking | the pre-flight's power check |
 | Chat level | quiet (pop-ups only when blocked) or chatty (progress in chat) | the bot's messages |
 
@@ -70,7 +71,7 @@ it can.
 | 2 | Smelt it | belt the miner to a smelter, set Iron Ingot | the same at its own miner | smelter `producing`, recipe Iron Ingot | belts, `set_recipe` |
 | 3 | Store it | a storage container at the end | the same | storage `storedItems` has Iron Ingot and is growing | `build_production_line` for iron |
 | 4 | Power it | a pole by the machines, wired to the grid | its own pole and wires | `power_check`: on a circuit with a running generator; `hasPower` true | wiring, `wire_chain` |
-| 5 | Make power | (from the HUB burners) feed or build a generator | a coal generator on coal and water, when unlocked | `get_progress`: spare MW went up | power builds |
+| 5 | Make power | fuel the HUB's biomass burners, or build a generator | fuel a biomass burner, or a coal generator on coal and water once unlocked | `get_progress`: spare MW went up (biomass burners count) | power builds |
 | 6 | A product line | iron plate or wire, your layout | the same line elsewhere | `summarize_area`: output at the target rate | `build_pattern` with your saved patterns |
 
 After step 6 the bot is **onboarded**: chat jobs like "Rusty, build an iron
@@ -90,7 +91,9 @@ What the bot may do follows what it has shown:
 
 "Rusty, back to learning" lowers its level; finishing a step raises it. Each
 bot has its own level, so a new bot starts as **New** even when others are
-onboarded.
+onboarded. Onboarding is done once per bot, not once per save: in a new save
+an onboarded bot keeps its level, house rules and patterns. Fair play still
+checks the new save's own unlocks, inventory and power on every job.
 
 ## Tokens
 
@@ -125,11 +128,9 @@ Still to build:
    Plus tests in the pretend game: each step passes when done right, and fails
    with a clear reason when not.
 
-## Open questions for Steve
+## Decided with Steve (Dec 28, 2026)
 
-- Should a bot that is onboarded in one save need onboarding again in a new
-  save? (Suggested: house rules and patterns carry over, steps are re-checked
-  quickly in the new save.)
-- Should the spending limit be per job, per hour, or both?
-- Should step 5 (making power) wait until the Coal Generator is unlocked, or
-  should biomass burners count?
+- A new save does not need onboarding again: level, house rules and patterns
+  carry over (fair play still checks each save's unlocks, inventory and power).
+- Spending limits apply both per job and per hour.
+- The HUB's biomass burners count for step 5 (making power).
