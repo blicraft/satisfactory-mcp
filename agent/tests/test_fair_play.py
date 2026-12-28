@@ -143,8 +143,18 @@ def test_locked_buildings_stay_off_the_to_do_list_and_built_ones_come_off():
     w.locked["Conveyor Splitter"] = "Tier 1 milestone 'Logistics'"
     w.inventory["Iron Rod"] = 3
     build_production_line(call, w.advance, {"product": "iron ingot"})
-    assert "Conveyor Splitter" not in w.todo and w.todo.get("Smelter") == 2
+    assert "Conveyor Splitter" not in w.todo and w.todo.get("Smelter") == 1  # simple line fallback
     w2, call2 = setup()
     call2("todo", items=[{"query": "Smelter", "amount": 3}])
     r = build_production_line(call2, w2.advance, {"product": "iron ingot"})
     assert r["machinesProducing"] == 2 and w2.todo["Smelter"] == 1  # 2 built, 1 of the player's own left
+
+
+def test_locked_splitter_and_merger_fall_back_to_a_simple_line():
+    w, call = setup()
+    w.locked["Conveyor Splitter"] = "Tier 1 milestone 'Logistics'"
+    w.locked["Conveyor Merger"] = "Tier 1 milestone 'Logistics'"
+    r = build_production_line(call, w.advance, {"product": "iron ingot"})
+    assert r["machines"] == r["machinesProducing"] == 1, r
+    assert any("simple line" in p for p in r["problems"]) and w.notices == []
+    assert not any("Splitter" in t.kind.cls or "Merger" in t.kind.cls for t in w.things)

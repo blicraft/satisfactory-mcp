@@ -203,6 +203,7 @@ def _free_node(call: Call, resource: str, near: tuple[float, float],
     return best
 
 
+SPLIT_MERGE = ("Conveyor Splitter", "Conveyor Merger")
 POLE_QUERY = "Power Pole Mk.1"
 LINE_QUERY = "Power Line"
 POLE_SLOTS = 4  # wires a Power Pole Mk.1 takes
@@ -347,6 +348,14 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     n = max(1, min(int(args.get("machines") or most), most))
     if args.get("machines") and int(args["machines"]) > most:
         problems.append(f"asked for {args['machines']} machines; the node and belt feed {most}, so built {most}")
+    # Fair play without Splitter or Merger unlocked: fall back to the simple line (miner, one machine,
+    # storage) instead of blocking the whole job.
+    unlocked = set(prog.get("unlockedBuildings") or []) if prog.get("fairPlay") else set()
+    lacking = [q for q in SPLIT_MERGE if unlocked and q not in unlocked]
+    if n > 1 and lacking:
+        problems.append(f"{' and '.join(lacking)} not unlocked yet, so built a simple line with 1 "
+                        f"{MACHINE_NAMES[machine_cls]} instead of {n}")
+        n = 1
 
     x0, y0, z0 = node["x"], node["y"], node["z"]
     plan = [("Miner Mk.1", "Build_MinerMk1_C", x0, y0)]

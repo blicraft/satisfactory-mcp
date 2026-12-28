@@ -87,6 +87,8 @@ inventory (wires and power poles too), and runs only what your power can carry. 
   doesn't pile up entries, and once the bot builds them they come off the list (never below zero;
   the game keeps one entry per building, so it can't tell your entries from the bot's). Locked
   buildings can't go on the list, so the pop-up names what unlocks them.
+- If Conveyor Splitter or Merger is still locked, a whole-line job builds the simple line instead
+  (miner, one machine, storage) and says so, rather than stopping.
 - Power follows the game's rules too. Each new line gets its own power pole, wired to the nearest
   powered connection that still has a free slot (a running generator, a working machine or a powered
   pole). A Power Pole Mk.1 takes 4 lines, so 3 machines plus the incoming line; bigger lines get a

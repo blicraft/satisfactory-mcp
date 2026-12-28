@@ -98,6 +98,7 @@ starter project.
 - To Do list (Steve's wish): the game's To Do list is the shopping list (UFGShoppingListComponent),
   recipe entries with amounts, no free text. New `todo` tool; blocked jobs short on materials put their
   buildings on it (mode ensure), built ones come off (mode remove). Unlocks and power stay in the pop-up.
+- Steve chose: with Splitter/Merger locked, build_production_line falls back to a 1-machine line.
 
 ## Next stages, in order
 
