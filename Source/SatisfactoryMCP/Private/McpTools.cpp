@@ -55,6 +55,8 @@
 #include "FGChatManager.h"
 #include "FGBlueprintFunctionLibrary.h"
 #include "UI/FGPopupWidget.h"
+#include "ShoppingList/FGShoppingListComponent.h"
+#include "ShoppingList/FGShoppingListObject.h"
 #include "GameFramework/PlayerState.h"
 #include "UObject/UnrealType.h"
 #include "FGRailroadSubsystem.h"
@@ -2985,6 +2987,121 @@ namespace
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
 
+	// Set a class's amount on the To Do list through the game's own server call (it creates the entry).
+	bool SetTodoAmountViaServer(UFGShoppingListComponent* SL, UClass* Cls, int32 Amount)
+	{
+		UFunction* F = SL ? SL->FindFunction(FName(TEXT("Server_SetNumForClassInShoppingList"))) : nullptr;
+		if (!F) return false;
+		TArray<uint8> Buf;
+		Buf.SetNumZeroed(FMath::Max<int32>(F->ParmsSize, 1));
+		bool bClass = false, bNum = false;
+		for (TFieldIterator<FProperty> It(F); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+		{
+			if (FObjectPropertyBase* OP = CastField<FObjectPropertyBase>(*It)) { OP->SetObjectPropertyValue_InContainer(Buf.GetData(), Cls); bClass = true; }
+			else if (FIntProperty* IP = CastField<FIntProperty>(*It)) { IP->SetPropertyValue_InContainer(Buf.GetData(), Amount); bNum = true; }
+		}
+		if (!bClass || !bNum) return false;
+		SL->ProcessEvent(F, Buf.GetData());
+		return true;
+	}
+
+	// The game's To Do list (the shopping list): add, top up to, or take off buildings by recipe, or list it.
+	// The game itself then shows the total materials and what the player already has.
+	FMcpToolResult ToolTodo(const TSharedPtr<FJsonObject>& Args)
+	{
+		FString Mode = TEXT("add");
+		Args->TryGetStringField(TEXT("mode"), Mode);
+		Mode = Mode.ToLower();
+		if (Mode != TEXT("add") && Mode != TEXT("ensure") && Mode != TEXT("remove") && Mode != TEXT("list"))
+			return {true, TEXT("{\"error\":\"mode must be add, ensure, remove or list\"}")};
+		TArray<TPair<FString, int32>> Want;
+		const TArray<TSharedPtr<FJsonValue>>* Items = nullptr;
+		if (Args->TryGetArrayField(TEXT("items"), Items) && Items)
+		{
+			for (const TSharedPtr<FJsonValue>& V : *Items)
+			{
+				const TSharedPtr<FJsonObject>* O = nullptr;
+				if (!V.IsValid() || !V->TryGetObject(O) || !O) continue;
+				FString Q; double N = 1;
+				(*O)->TryGetStringField(TEXT("query"), Q);
+				(*O)->TryGetNumberField(TEXT("amount"), N);
+				if (!Q.IsEmpty()) Want.Add({Q, FMath::Clamp(FMath::RoundToInt(N), 0, 9999)});
+			}
+		}
+		if (Mode != TEXT("list") && Want.Num() == 0)
+			return {true, TEXT("{\"error\":\"items [{query, amount}] required\"}")};
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, &Mode, &Want, &Result]()
+		{
+			APlayerController* PC = World->GetFirstPlayerController();
+			UFGShoppingListComponent* SL = PC ? UFGShoppingListComponent::GetShoppingListComponent(PC) : nullptr;
+			if (!SL) { Result = TEXT("{\"error\":\"To Do list not found\"}"); return; }
+			TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+			TArray<TSharedPtr<FJsonValue>> Done;
+			for (const TPair<FString, int32>& W : Want)
+			{
+				TSharedRef<FJsonObject> E = MakeShared<FJsonObject>();
+				E->SetStringField(TEXT("query"), W.Key);
+				TSubclassOf<UFGRecipe> R = RecipeFor(*W.Key);
+				if (!R) { E->SetStringField(TEXT("error"), TEXT("no buildable recipe matched")); Done.Add(MakeShared<FJsonValueObject>(E)); continue; }
+				if (Mode != TEXT("remove") && !IsRecipeUnlocked(World, R))
+				{
+					// The game's list only takes what this save can build.
+					E->SetStringField(TEXT("error"), TEXT("locked"));
+					Done.Add(MakeShared<FJsonValueObject>(E));
+					continue;
+				}
+				bool bFound = false;
+				UFGShoppingListObject* Obj = SL->GetShoppingListObjectFromClass(R.Get(), bFound);
+				const int32 Cur = (Obj && bFound) ? Obj->GetAmount() : 0;
+				int32 New = Cur;
+				if (Mode == TEXT("add")) New = Cur + W.Value;
+				else if (Mode == TEXT("ensure")) New = FMath::Max(Cur, W.Value);
+				else if (Mode == TEXT("remove")) New = FMath::Max(0, Cur - W.Value);
+				if (New != Cur)
+				{
+					if (Obj && bFound) Obj->SetAmount(New);
+					else if (!SetTodoAmountViaServer(SL, R.Get(), New)) E->SetStringField(TEXT("error"), TEXT("could not add to the To Do list"));
+				}
+				bool bAfter = false;
+				UFGShoppingListObject* After = SL->GetShoppingListObjectFromClass(R.Get(), bAfter);
+				{
+					const UFGRecipe* RC = R->GetDefaultObject<UFGRecipe>();
+					E->SetStringField(TEXT("item"), (RC && !RC->GetProducts().IsEmpty()) ? ItemName(RC->GetProducts()[0].ItemClass) : W.Key);
+				}
+				E->SetNumberField(TEXT("was"), Cur);
+				E->SetNumberField(TEXT("now"), (After && bAfter) ? After->GetAmount() : 0);
+				Done.Add(MakeShared<FJsonValueObject>(E));
+			}
+			if (Done.Num() > 0) J->SetArrayField(TEXT("changed"), Done);
+			TArray<UFGShoppingListObject*> All;
+			SL->GetShoppingListObjects(All);
+			TArray<TSharedPtr<FJsonValue>> List;
+			for (UFGShoppingListObject* O : All)
+			{
+				if (!O || O->GetAmount() <= 0) continue;
+				TSharedRef<FJsonObject> L = MakeShared<FJsonObject>();
+				L->SetStringField(TEXT("name"), O->GetShoppingListNameAsString());
+				L->SetNumberField(TEXT("amount"), O->GetAmount());
+				List.Add(MakeShared<FJsonValueObject>(L));
+			}
+			J->SetArrayField(TEXT("list"), List);
+			TArray<TSharedPtr<FJsonValue>> Cost;
+			for (const FItemAmount& A : SL->GetShoppingListCost())
+			{
+				TSharedRef<FJsonObject> C = MakeShared<FJsonObject>();
+				C->SetStringField(TEXT("item"), ItemName(A.ItemClass));
+				C->SetNumberField(TEXT("count"), A.Amount);
+				Cost.Add(MakeShared<FJsonValueObject>(C));
+			}
+			J->SetArrayField(TEXT("totalCost"), Cost);
+			Result = FinishJson(J);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
 	FMcpToolResult ToolConstructTest(const TSharedPtr<FJsonObject>& Args)
 	{
 		FString Query;
@@ -3715,6 +3832,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"wire_chain","description":"Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Fair play: no span longer than the game allows. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"},"spacing_m":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
 	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
+	{"name":"todo","description":"The game's To Do list (the player's shopping list): put buildings on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["add","ensure","remove","list"]},"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"amount":{"type":"integer"}},"required":["query"]}}}}},
 	{"name":"notify_player","description":"Tell the player something in game: a pop-up the player closes with OK, and/or a chat line. Use when a job is blocked and the player must act (unlock something, bring materials, add power). Args: message (required), title, sender (chat name), popup (default true), chat (default true).","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"title":{"type":"string"},"sender":{"type":"string"},"popup":{"type":"boolean"},"chat":{"type":"boolean"}},"required":["message"]}},
 	{"name":"power_check","description":"Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle), power poles nearby (powered = on a circuit with a running generator), each socket's free wire slots, and wireMaxM (longest power line allowed). Args: near_x,near_y,radius_m.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
 	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
@@ -3755,6 +3873,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("notify_player"))
 	{
 		return ToolNotifyPlayer(Args);
+	}
+	if (ToolName == TEXT("todo"))
+	{
+		return ToolTodo(Args);
 	}
 
 	if (ToolName == TEXT("get_game_info"))

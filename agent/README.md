@@ -82,6 +82,11 @@ inventory (wires and power poles too), and runs only what your power can carry. 
   missing, nothing is placed and you get **one in-game pop-up** (plus a chat line) listing it:
   what to unlock and which milestone unlocks it, how many of which items, how much more power.
 - `notify_player` lets any agent show such a pop-up or chat line.
+- When materials are short, the job's buildings also go on the game's own **To Do list** (the
+  `todo` tool), so the game shows the total materials and what you already have. Asking again
+  doesn't pile up entries, and once the bot builds them they come off the list (never below zero;
+  the game keeps one entry per building, so it can't tell your entries from the bot's). Locked
+  buildings can't go on the list, so the pop-up names what unlocks them.
 - Power follows the game's rules too. Each new line gets its own power pole, wired to the nearest
   powered connection that still has a free slot (a running generator, a working machine or a powered
   pole). A Power Pole Mk.1 takes 4 lines, so 3 machines plus the incoming line; bigger lines get a

@@ -125,3 +125,26 @@ def test_no_powered_connection_is_reported_as_a_need():
     w.generator_fueled = set()
     r = build_production_line(call, w.advance, {"product": "iron ingot"})
     assert "free slot" in r["needs"]["grid"] and "power poles" in w.notices[0]["message"]
+
+
+def test_short_on_materials_puts_the_job_on_the_to_do_list_once():
+    w, call = setup()
+    w.inventory["Iron Rod"] = 3
+    build_production_line(call, w.advance, {"product": "iron ingot"})
+    first = dict(w.todo)
+    assert first["Smelter"] == 2 and first["Miner Mk.1"] == 1 and first["Power Pole Mk.1"] >= 1
+    assert "To Do list" in w.notices[0]["message"] and machines(w) == []
+    build_production_line(call, w.advance, {"product": "iron ingot"})  # asked again: no pile-up
+    assert w.todo == first
+
+
+def test_locked_buildings_stay_off_the_to_do_list_and_built_ones_come_off():
+    w, call = setup()
+    w.locked["Conveyor Splitter"] = "Tier 1 milestone 'Logistics'"
+    w.inventory["Iron Rod"] = 3
+    build_production_line(call, w.advance, {"product": "iron ingot"})
+    assert "Conveyor Splitter" not in w.todo and w.todo.get("Smelter") == 2
+    w2, call2 = setup()
+    call2("todo", items=[{"query": "Smelter", "amount": 3}])
+    r = build_production_line(call2, w2.advance, {"product": "iron ingot"})
+    assert r["machinesProducing"] == 2 and w2.todo["Smelter"] == 1  # 2 built, 1 of the player's own left

@@ -33,7 +33,7 @@ IMPLEMENTED = {
     "start_recording", "stop_recording", "get_recording",
     "lightweight_list", "lightweight_remove",
     # fair play (the mod's default): what the player can do, and in-game notices
-    "get_progress", "notify_player",
+    "get_progress", "notify_player", "todo",
 }
 # Tools the mod turns off in fair play.
 CHEAT_TOOLS = {"give_item", "spawn_buildable", "teleport_player", "set_phase", "move_buildable", "construct_test"}
@@ -180,6 +180,7 @@ class FakeWorld:
         self.fair_play = False
         self.locked: dict[str, str] = {}  # product -> what unlocks it
         self.notices: list[dict[str, Any]] = []  # pop-ups shown by notify_player
+        self.todo: dict[str, int] = {}  # the in-game To Do list: building -> amount
         self.inventory: dict[str, int] = {
             "Portable Miner": 4, "Iron Plate": 200, "Iron Rod": 100, "Wire": 200, "Concrete": 100,
             "Reinforced Iron Plate": 20, "Cable": 100, "Rotor": 10,
@@ -807,6 +808,39 @@ class FakeWorld:
                 "inventory": {k: v for k, v in self.inventory.items() if v > 0},
                 "power": {"generators": len(gens), "running": len(running),
                           "availableMW": float(sum(t.kind.generator_mw for t in running)), "usedMW": float(used)}}
+
+    def t_todo(self, a):
+        mode = str(a.get("mode", "add")).lower()
+        if mode not in ("add", "ensure", "remove", "list"):
+            return {"error": "mode must be add, ensure, remove or list"}
+        items = [i for i in a.get("items") or [] if i.get("query")]
+        if mode != "list" and not items:
+            return {"error": "items [{query, amount}] required"}
+        changed = []
+        for it in items:
+            k = _match_kind(str(it["query"]))
+            if not k:
+                changed.append({"query": it["query"], "error": "no buildable recipe matched"})
+                continue
+            if mode != "remove" and k.product in self.locked:
+                changed.append({"query": it["query"], "error": "locked"})
+                continue
+            n, cur = max(0, int(it.get("amount", 1))), self.todo.get(k.product, 0)
+            new = {"add": cur + n, "ensure": max(cur, n), "remove": max(0, cur - n)}[mode]
+            if new:
+                self.todo[k.product] = new
+            else:
+                self.todo.pop(k.product, None)
+            changed.append({"query": it["query"], "item": k.product, "was": cur, "now": new})
+        cost: dict[str, int] = {}
+        for name, n in self.todo.items():
+            for i, c in next(k for k in KINDS + [BELT_KIND] if k.product == name).cost.items():
+                cost[i] = cost.get(i, 0) + c * n
+        out = {"list": [{"name": k, "amount": v} for k, v in self.todo.items()],
+               "totalCost": [{"item": i, "count": c} for i, c in cost.items()]}
+        if changed:
+            out["changed"] = changed
+        return out
 
     def t_notify_player(self, a):
         msg = str(a["message"])[:2000]

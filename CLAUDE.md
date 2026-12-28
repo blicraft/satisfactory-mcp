@@ -93,6 +93,11 @@ starter project.
   cost check. Mod: power_check reports free slots, powered poles and wireMaxM; wire/wire_chain refuse
   over-long spans and full connectors in fair play. The pretend game gives machines 1 slot (a guess;
   the real game reports its own numbers).
+- Real save confirmed: wireMaxM 100, machines and HUB burners take 1 power line each. The mod picked the
+  lift-mounted splitter twin (Recipe_...SplitterLift_C), causing "Must be built on a lift"; fixed.
+- To Do list (Steve's wish): the game's To Do list is the shopping list (UFGShoppingListComponent),
+  recipe entries with amounts, no free text. New `todo` tool; blocked jobs short on materials put their
+  buildings on it (mode ensure), built ones come off (mode remove). Unlocks and power stay in the pop-up.
 
 ## Next stages, in order
 

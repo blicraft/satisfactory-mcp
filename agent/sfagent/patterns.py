@@ -156,7 +156,7 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
     if no_grid and prog.get("fairPlay"):
         needs["grid"] = GRID_NEED
     if needs:
-        msg = tell_player(call, f"pattern {pattern['name']}", needs, bot)
+        msg = tell_player(call, f"pattern {pattern['name']}", needs, bot, pieces=queries + [POLE_QUERY] * run_poles)
         return {"error": "blocked: the player has been told what is needed", "needs": needs, "told": msg}
 
     pos = [here["x"], here["y"], here["z"]]

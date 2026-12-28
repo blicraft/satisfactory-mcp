@@ -130,9 +130,40 @@ def needs_message(job: str, needs: dict[str, Any]) -> str:
     return "\n".join(lines)
 
 
-def tell_player(call: Call, job: str, needs: dict[str, Any], bot: str | None = None) -> str:
-    """One in-game pop-up (and chat line) listing what the player needs to provide."""
+def _todo_items(pieces: list[str], skip: set[str]) -> list[dict[str, Any]]:
+    counts: dict[str, int] = {}
+    for q in pieces:
+        if q not in skip:
+            counts[q] = counts.get(q, 0) + 1
+    return [{"query": q, "amount": n} for q, n in counts.items()]
+
+
+def add_to_todo(call: Call, pieces: list[str], needs: dict[str, Any]) -> list[str]:
+    """Put the job's buildings on the game's To Do list, so the game shows the materials and counts them
+    down as the player gathers them. Only when materials are short; locked buildings can't go on it.
+    'ensure' keeps a repeated request from piling up."""
+    if not needs.get("missing"):
+        return []
+    items = _todo_items(pieces, {lk["what"] for lk in needs.get("locked", [])})
+    r = call("todo", mode="ensure", items=items) if items else {}
+    return [f"{c['now']} {c['item']}" for c in r.get("changed", []) if "error" not in c and c.get("now")]
+
+
+def take_off_todo(call: Call, pieces: list[str]) -> None:
+    """Once built, take the job's buildings back off the To Do list (never below zero)."""
+    items = _todo_items(pieces, set())
+    if items:
+        call("todo", mode="remove", items=items)
+
+
+def tell_player(call: Call, job: str, needs: dict[str, Any], bot: str | None = None,
+                pieces: list[str] | None = None) -> str:
+    """One in-game pop-up (and chat line) listing what the player needs to provide. With pieces, the job's
+    buildings also go on the game's To Do list."""
     msg = needs_message(job, needs)
+    listed = add_to_todo(call, pieces or [], needs)
+    if listed:
+        msg += "\nOn your To Do list now (it shows the materials): " + ", ".join(listed)
     call("notify_player", title=f"{bot or 'Bot'} needs something", message=msg, sender=bot or "Bot")
     return msg
 
@@ -368,7 +399,8 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     if needs:
         if claim_id:
             call("release_area", claim_id=claim_id)
-        msg = tell_player(call, f"the {product} line", needs, bot)
+        msg = tell_player(call, f"the {product} line", needs, bot,
+                          pieces=[q for q, _, _, _ in plan] + [POLE_QUERY] * run_poles)
         return _err("blocked: the player has been told what is needed", needs=needs, told=msg)
 
     # 5. Check placement, then build everything in one batch.
@@ -384,6 +416,8 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     built = call("build_many", items=items)
     if built.get("failed"):
         problems += [why(r) for r in built.get("results", []) if "built" not in r]
+    if prog.get("fairPlay"):
+        take_off_todo(call, [items[k]["query"] for k, r in enumerate(built.get("results", [])) if "built" in r])
 
     # 6. Find what we built and connect it.
     st = call("get_machine_status", near_x=cx, near_y=cy, near_z=z0, radius_m=35, limit=30)
