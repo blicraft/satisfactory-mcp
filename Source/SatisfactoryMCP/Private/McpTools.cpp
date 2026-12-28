@@ -983,6 +983,12 @@ namespace
 		const FString Q = LowerUnicode(Query);
 		UClass* RecipeBase = UFGRecipe::StaticClass();
 		TSubclassOf<UFGRecipe> Partial = nullptr;
+		// Some buildables have a lift-mounted twin with the same display name (Recipe_...SplitterLift_C).
+		// Unless the query asks for "lift", prefer the plain recipe: the twin must sit on a conveyor lift
+		// and no milestone lists it, so it fails placement and has no unlock to report.
+		const bool bWantLift = Q.Contains(TEXT("lift"));
+		TSubclassOf<UFGRecipe> LiftTwin = nullptr;
+		FString LiftTwinProduct;
 		for (TObjectIterator<UClass> It; It; ++It)
 		{
 			UClass* RClass = *It;
@@ -1000,6 +1006,11 @@ namespace
 				const FString CName = LowerUnicode(PCls->GetName());
 				if (Disp == Q || CName == Q)
 				{
+					if (!bWantLift && RClass->GetName().Contains(TEXT("Lift")))
+					{
+						if (!LiftTwin) { LiftTwin = RClass; LiftTwinProduct = UFGItemDescriptor::GetItemName(PCls).ToString(); }
+						continue;
+					}
 					OutRecipe = RClass;
 					OutProduct = UFGItemDescriptor::GetItemName(PCls).ToString();
 					return true;
@@ -1010,6 +1021,12 @@ namespace
 					if (Near.Num() < 8) Near.Add(UFGItemDescriptor::GetItemName(PCls).ToString());
 				}
 			}
+		}
+		if (LiftTwin)
+		{
+			OutRecipe = LiftTwin;
+			OutProduct = LiftTwinProduct;
+			return true;
 		}
 		if (Partial)
 		{
