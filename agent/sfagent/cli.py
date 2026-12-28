@@ -44,8 +44,13 @@ def _cmd_pretend(args) -> int:
     from .fakegame.server import make_server
     from .fakegame.world import FakeWorld
 
-    srv, token = make_server(FakeWorld(speed=args.speed), port=args.port, token=args.token)
-    print(f"pretend game on http://127.0.0.1:{args.port}/mcp  token: {token}  speed: {args.speed}x", flush=True)
+    world = FakeWorld(speed=args.speed)
+    world.fair_play = args.fair_play
+    for item in args.lock or []:
+        world.locked[item] = "a HUB upgrade (pretend)"
+    srv, token = make_server(world, port=args.port, token=args.token)
+    print(f"pretend game on http://127.0.0.1:{args.port}/mcp  token: {token}  speed: {args.speed}x"
+          f"{'  fair play' if args.fair_play else ''}", flush=True)
     try:
         srv.serve_forever()
     except KeyboardInterrupt:
@@ -173,6 +178,10 @@ def main(argv: list[str] | None = None) -> int:
     pg.add_argument("--port", type=int, default=8898)
     pg.add_argument("--token", default=None)
     pg.add_argument("--speed", type=float, default=60.0, help="game seconds per real second")
+    pg.add_argument("--fair-play", action="store_true",
+                    help="like the mod's default: tech tree, costs and power apply, no cheat tools")
+    pg.add_argument("--lock", action="append", metavar="BUILDING",
+                    help="with --fair-play, treat this building as not unlocked yet (repeatable)")
 
     r = sub.add_parser("run")
     r.add_argument("--goal", required=True)

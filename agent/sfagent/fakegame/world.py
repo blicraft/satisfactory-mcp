@@ -32,7 +32,14 @@ IMPLEMENTED = {
     "list_claims", "get_chat_messages", "send_chat_message",
     "start_recording", "stop_recording", "get_recording",
     "lightweight_list", "lightweight_remove",
+    # fair play (the mod's default): what the player can do, and in-game notices
+    "get_progress", "notify_player",
 }
+# Tools the mod turns off in fair play.
+CHEAT_TOOLS = {"give_item", "spawn_buildable", "teleport_player", "set_phase", "move_buildable", "construct_test"}
+# A power line costs Cable per started 25 m in fair play (the mod's approximation).
+LINE_COST = {"Cable": 1}
+LINE_UNIT_M = 25.0
 FOUNDATION_CLS = "Build_Foundation_8x2_01_C"
 FOUNDATION_PRODUCT = "Foundation 8m x 2m"
 FOUNDATION_COST = {"Concrete": 5}  # approximate
@@ -164,6 +171,11 @@ class FakeWorld:
         self.events: list[dict[str, Any]] = []  # every build, belt, wire, recipe and dismantle, for recordings
         self.recordings: dict[int, dict[str, Any]] = {}
         self.player = (0.0, 0.0, 10.0)
+        # Fair play mirrors the mod: locked items, costs from the inventory, no cheat tools.
+        # Off by default here so older scenarios keep their generous setup.
+        self.fair_play = False
+        self.locked: dict[str, str] = {}  # product -> what unlocks it
+        self.notices: list[dict[str, Any]] = []  # pop-ups shown by notify_player
         self.inventory: dict[str, int] = {
             "Portable Miner": 4, "Iron Plate": 200, "Iron Rod": 100, "Wire": 200, "Concrete": 100,
             "Reinforced Iron Plate": 20, "Cable": 100, "Rotor": 10,
@@ -202,6 +214,8 @@ class FakeWorld:
         self._simulate()
         if name not in {t["name"] for t in self.tools}:
             return True, json.dumps({"error": f"unknown tool: {name}"})
+        if self.fair_play and name in CHEAT_TOOLS:
+            return True, json.dumps({"error": f"{name} is off in fair play (mcp.ini fair_play=false turns fair play off)"})
         if name not in IMPLEMENTED:
             return True, json.dumps({"error": f"pretend game does not implement {name}"})
         try:
@@ -255,6 +269,19 @@ class FakeWorld:
             if c.bot != bot.name and math.dist((c.x, c.y), pos[:2]) <= c.radius:
                 reasons.append(f"inside {c.bot}'s claimed area (claim {c.id}: {c.purpose or 'no purpose given'})")
         return reasons
+
+    def _fair_block(self, what: str, cost: dict[str, int], bot: Bot | None, mult: int = 1) -> dict[str, Any] | None:
+        """Like the mod's fair play check: locked, or not enough materials. None when allowed."""
+        if not self.fair_play:
+            return None
+        if what in self.locked:
+            return {"what": what, "error": "locked", "unlockedBy": self.locked[what]}
+        inv = self._inv(bot)
+        missing = [{"item": i, "need": n * max(1, mult), "have": inv.get(i, 0)}
+                   for i, n in cost.items() if inv.get(i, 0) < n * max(1, mult)]
+        if missing:
+            return {"what": what, "error": "not enough materials", "missing": missing}
+        return None
 
     def _event(self, a: dict[str, Any], kind: str, **data) -> None:
         self.events.append({"seq": len(self.events) + 1, "t": round(self.now(), 1),
@@ -492,7 +519,10 @@ class FakeWorld:
         if "foundation" in str(a["query"]).lower():
             return self._build_foundation(a)
         kind = _match_kind(str(a["query"]))
-        if not kind or kind is BELT_KIND:
+        if kind is BELT_KIND:
+            # Like the mod: a belt recipe is found, so fair play can say it's locked.
+            return self._fair_block(kind.product, kind.cost, self._bot(a)) or {"error": "use build_belt for belts"}
+        if not kind:
             return {"error": "no buildable recipe matched", "nearMatches": [k.product for k in KINDS]}
         pos = self._pos(a)
         if kind.cls == "Build_MinerMk1_C":
@@ -501,6 +531,9 @@ class FakeWorld:
             if near:
                 pos = (near[0]["x"], near[0]["y"], near[0]["z"])
         bot = self._bot(a)
+        block = self._fair_block(kind.product, kind.cost, bot)
+        if block:
+            return block
         reasons, node = self._check_place(kind, pos, bot)
         at = {"x": round(pos[0], 2), "y": round(pos[1], 2), "z": round(pos[2], 2)}
         if a.get("dry_run"):
@@ -556,6 +589,9 @@ class FakeWorld:
         q = str(a.get("query") or BELT_KIND.product).lower()
         if q not in BELT_KIND.product.lower() and q not in BELT_KIND.cls.lower():
             return {"error": "no belt recipe matched", "nearMatches": [""]}
+        block = self._fair_block(BELT_KIND.product, BELT_KIND.cost, self._bot(a))
+        if block:
+            return block
         frm = self._pos(a, "from_x", "from_y", "from_z")
         to = self._pos(a, "to_x", "to_y", "to_z")
         radius = float(a.get("radius_m", 6))
@@ -612,9 +648,17 @@ class FakeWorld:
         if r1 == r2:
             return {"alreadyConnected": True, "a": info(t1, p1), "b": info(t2, p2)}
         inv = self._inv(self._bot(a))
-        if inv.get("Wire", 0) < 1:
-            return {"error": "wire connect failed", "reasons": "Not enough materials: Wire"}
-        inv["Wire"] -= 1
+        if self.fair_play:
+            units = max(1, math.ceil(_dist(t1.socket, t2.socket) / LINE_UNIT_M))
+            block = self._fair_block("Power Line", LINE_COST, self._bot(a), units)
+            if block:
+                return block
+            for i, n in LINE_COST.items():
+                inv[i] -= n * units
+        else:
+            if inv.get("Wire", 0) < 1:
+                return {"error": "wire connect failed", "reasons": "Not enough materials: Wire"}
+            inv["Wire"] -= 1
         self.circuits[r2] = r1
         self._event(a, "wire", a_id=t1.id, b_id=t2.id)
         mid = tuple((p + q) / 2 for p, q in zip(t1.socket, t2.socket))
@@ -634,6 +678,18 @@ class FakeWorld:
         steps = max(1, math.ceil(length / spacing))
         prev, poles, wires = t1, 0, 0
         pole_kind = KINDS[4]
+        if self.fair_play:
+            bot = self._bot(a)
+            units = max(1, math.ceil(length / LINE_UNIT_M))
+            costs = ((pole_kind.product, pole_kind.cost, steps - 1), ("Power Line", LINE_COST, units))
+            for what, cost, mult in costs:
+                block = self._fair_block(what, cost, bot, mult) if mult > 0 else None
+                if block:
+                    return block
+            inv = self._inv(bot)
+            for _, cost, mult in costs:
+                for i, n in cost.items():
+                    inv[i] -= n * mult
         for i in range(1, steps + 1):
             if i < steps:
                 f = i / steps
@@ -707,6 +763,30 @@ class FakeWorld:
                 j["storedItems"] = {k: int(v) for k, v in t.stored.items() if int(v) > 0}
             machines.append(j)
         return {"totalMachines": len(found), "noPower": self.no_power, "machines": machines}
+
+    def t_get_progress(self, a):
+        flt = str(a.get("filter", "")).lower()
+        names = [k.product for k in KINDS + [BELT_KIND]] + [FOUNDATION_PRODUCT, "Power Line"]
+        unlocked = sorted(n for n in names if n not in self.locked and flt in n.lower())
+        gens = [t for t in self._machines() if t.kind.generator_mw]
+        running = [t for t in gens if t.id in self.generator_fueled]
+        used = sum(t.kind.power_mw for t in self._machines() if t.kind.power_mw and self._powered(t)
+                   and t.id in self.circuits) if not self.no_power else 0.0
+        return {"fairPlay": self.fair_play, "gameSettings": {"noBuildCost": False, "noPower": self.no_power},
+                "activeMilestone": None, "unlockedBuildings": unlocked,
+                "unlockedItemRecipes": sorted(r for r in RECIPES if flt in r.lower()),
+                "inventory": {k: v for k, v in self.inventory.items() if v > 0},
+                "power": {"generators": len(gens), "running": len(running),
+                          "availableMW": float(sum(t.kind.generator_mw for t in running)), "usedMW": float(used)}}
+
+    def t_notify_player(self, a):
+        msg = str(a["message"])[:2000]
+        popup, chat = bool(a.get("popup", True)), bool(a.get("chat", True))
+        if popup:
+            self.notices.append({"title": str(a.get("title", "Bot")), "message": msg})
+        if chat:
+            self.say(str(a.get("sender", "Bot"))[:40], " ".join(msg.splitlines()))
+        return {"popup": popup, "chat": chat}
 
     def t_power_check(self, a):
         center = (float(a["near_x"]), float(a["near_y"]))

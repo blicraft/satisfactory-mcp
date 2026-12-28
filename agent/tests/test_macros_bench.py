@@ -89,7 +89,8 @@ def test_simple_toolset_is_small_and_cheaper():
     simple = Agent(router, ScriptedChat(lambda m: Reply()), "g", toolset="simple")
     names = {t["name"] for t in simple.tool_specs()}
     assert names == {"get_player_state", "get_resource_nodes", "build_production_line", "summarize_area", "finish",
-                     "wait", "send_chat_message", "list_claims", "bot_state", "find_flat_area", "build_foundation_slab"}
+                     "wait", "send_chat_message", "list_claims", "bot_state", "find_flat_area", "build_foundation_slab",
+                     "get_progress", "notify_player"}
     assert len(json.dumps(simple.tool_specs())) < len(json.dumps(full.tool_specs())) / 4
     assert len(simple.system_prompt()) < len(full.system_prompt())
 

@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .macros import BELT_QUERY, SHORT, _powered_socket, summarize_area
+from .macros import BELT_QUERY, MACHINE_MW, SHORT, _powered_socket, check_can_build, summarize_area, tell_player, why
 
 Call = Callable[..., dict[str, Any]]
 Wait = Callable[[float], None]
@@ -130,6 +130,14 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
     cx, cy = sum(s[0] for s in spots) / len(spots), sum(s[1] for s in spots) / len(spots)
     radius = max(math.dist((cx, cy), s[:2]) for s in spots) + 8
 
+    # Fair play: unlocks, materials and power for the whole pattern before placing anything.
+    queries = [p["query"] for p in pattern["pieces"]]
+    mw = sum(MACHINE_MW.get(p["cls"], 0.0) for p in pattern["pieces"])
+    needs = check_can_build(call, queries, mw, (ax, ay, az), also_unlocked=(BELT_QUERY,) if pattern["belts"] else ())
+    if needs:
+        msg = tell_player(call, f"pattern {pattern['name']}", needs, bot)
+        return {"error": "blocked: the player has been told what is needed", "needs": needs, "told": msg}
+
     pos = [here["x"], here["y"], here["z"]]
     claim_id = None
 
@@ -152,7 +160,7 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
         extra = {"flat_z": z} if p["cls"].startswith("Build_Foundation") else {}
         r = call("build", query=p["query"], x=x, y=y, z=z, yaw=p.get("yaw", 0), **extra)
         if "built" not in r:
-            problems.append(f"{SHORT.get(p['cls'], p['query'])}: {r.get('reasons') or r.get('error')}")
+            problems.append(f"{SHORT.get(p['cls'], p['query'])}: {why(r)}")
     st = call("get_machine_status", near_x=cx, near_y=cy, near_z=az, radius_m=radius + 10, limit=60)
     ms = st.get("machines", [])
     no_power = bool(st.get("noPower"))  # No Power game setting: no wiring needed

@@ -659,6 +659,45 @@
   }
  },
  {
+  "name": "get_progress",
+  "description": "What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "filter": {
+     "type": "string"
+    }
+   }
+  }
+ },
+ {
+  "name": "notify_player",
+  "description": "Tell the player something in game: a pop-up the player closes with OK, and/or a chat line. Use when a job is blocked and the player must act (unlock something, bring materials, add power). Args: message (required), title, sender (chat name), popup (default true), chat (default true).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "message": {
+     "type": "string"
+    },
+    "title": {
+     "type": "string"
+    },
+    "sender": {
+     "type": "string"
+    },
+    "popup": {
+     "type": "boolean"
+    },
+    "chat": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "message"
+   ]
+  }
+ },
+ {
   "name": "power_check",
   "description": "Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle). Args: near_x,near_y,radius_m.",
   "inputSchema": {

@@ -50,6 +50,12 @@
 #include "FGPowerConnectionComponent.h"
 #include "FGPowerInfoComponent.h"
 #include "FGGameState.h"
+#include "FGRecipeManager.h"
+#include "FGSchematicManager.h"
+#include "FGChatManager.h"
+#include "FGBlueprintFunctionLibrary.h"
+#include "UI/FGPopupWidget.h"
+#include "GameFramework/PlayerState.h"
 #include "UObject/UnrealType.h"
 #include "FGRailroadSubsystem.h"
 #include "FGRailroadTimeTable.h"
@@ -1015,6 +1021,220 @@ namespace
 		return false;
 	}
 
+	// ---------- Fair play: tech tree, costs and in-game notices ----------
+	// On by default (mcp.ini "fair_play=false" turns it off). Building refuses anything not
+	// unlocked in this save or not affordable from the player's inventory, wires and poles are
+	// paid for, and the cheat tools (give_item, spawn_buildable, teleport, set_phase...) are off.
+	// Game managers are reached through reflection only (ABI-safe, see list_recipes).
+	std::atomic<bool> GFairPlay{true};
+
+	FProperty* FindProp(UObject* O, const TCHAR* Name)
+	{
+		return O ? O->GetClass()->FindPropertyByName(FName(Name)) : nullptr;
+	}
+
+	bool ReadBoolProp(UObject* O, const TCHAR* Name)
+	{
+		FBoolProperty* P = CastField<FBoolProperty>(FindProp(O, Name));
+		return P ? P->GetPropertyValue_InContainer(O) : false;
+	}
+
+	FString ReadTextProp(UObject* O, const TCHAR* Name)
+	{
+		FTextProperty* P = CastField<FTextProperty>(FindProp(O, Name));
+		return P ? P->GetPropertyValue_InContainer(O).ToString() : FString();
+	}
+
+	template <typename ActorT>
+	ActorT* FirstActor(UWorld* World)
+	{
+		for (TActorIterator<ActorT> It(World); It; ++It)
+		{
+			if (*It && IsValid(*It)) return *It;
+		}
+		return nullptr;
+	}
+
+	// Call a UFUNCTION taking one class/object argument and returning bool.
+	bool CallBoolWithClassArg(UObject* O, const TCHAR* Fn, UClass* Arg, bool Default)
+	{
+		UFunction* F = O ? O->FindFunction(FName(Fn)) : nullptr;
+		if (!F) return Default;
+		TArray<uint8> Buf;
+		Buf.SetNumZeroed(FMath::Max<int32>(F->ParmsSize, 1));
+		bool bSet = false;
+		for (TFieldIterator<FProperty> It(F); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+		{
+			if (It->HasAnyPropertyFlags(CPF_ReturnParm)) continue;
+			if (FObjectPropertyBase* OP = CastField<FObjectPropertyBase>(*It))
+			{
+				OP->SetObjectPropertyValue_InContainer(Buf.GetData(), Arg);
+				bSet = true;
+				break;
+			}
+		}
+		if (!bSet) return Default;
+		O->ProcessEvent(F, Buf.GetData());
+		FBoolProperty* RP = CastField<FBoolProperty>(F->GetReturnProperty());
+		return RP ? RP->GetPropertyValue_InContainer(Buf.GetData()) : Default;
+	}
+
+	// Call a UFUNCTION whose only output is an array of classes (e.g. GetAllSchematics).
+	void CallGetClassArray(UObject* O, const TCHAR* Fn, TArray<UClass*>& Out)
+	{
+		UFunction* F = O ? O->FindFunction(FName(Fn)) : nullptr;
+		if (!F) return;
+		TArray<uint8> Buf;
+		Buf.SetNumZeroed(FMath::Max<int32>(F->ParmsSize, 1));
+		for (TFieldIterator<FProperty> It(F); It && It->HasAnyPropertyFlags(CPF_Parm); ++It) It->InitializeValue_InContainer(Buf.GetData());
+		O->ProcessEvent(F, Buf.GetData());
+		for (TFieldIterator<FProperty> It(F); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+		{
+			if (FArrayProperty* AP = CastField<FArrayProperty>(*It))
+			{
+				FScriptArrayHelper H(AP, AP->ContainerPtrToValuePtr<void>(Buf.GetData()));
+				for (int32 i = 0; i < H.Num(); ++i)
+				{
+					if (UClass* C = *reinterpret_cast<UClass**>(H.GetRawPtr(i))) Out.Add(C);
+				}
+			}
+		}
+		for (TFieldIterator<FProperty> It(F); It && It->HasAnyPropertyFlags(CPF_Parm); ++It) It->DestroyValue_InContainer(Buf.GetData());
+	}
+
+	bool IsRecipeUnlocked(UWorld* World, TSubclassOf<UFGRecipe> Recipe)
+	{
+		// Unknown (manager or function missing) counts as unlocked rather than blocking everything.
+		return CallBoolWithClassArg(FirstActor<AFGRecipeManager>(World), TEXT("IsRecipeAvailable"), Recipe.Get(), true);
+	}
+
+	// Which milestone / HUB upgrade / MAM research unlocks a recipe, in words. Empty if unknown.
+	FString UnlockedBy(UWorld* World, UClass* Recipe)
+	{
+		TArray<UClass*> Schematics;
+		CallGetClassArray(FirstActor<AFGSchematicManager>(World), TEXT("GetAllSchematics"), Schematics);
+		FString Fallback;
+		for (UClass* S : Schematics)
+		{
+			UObject* CDO = S ? S->GetDefaultObject() : nullptr;
+			FArrayProperty* UP = CastField<FArrayProperty>(FindProp(CDO, TEXT("mUnlocks")));
+			if (!UP) continue;
+			FScriptArrayHelper UH(UP, UP->ContainerPtrToValuePtr<void>(CDO));
+			bool bHit = false;
+			for (int32 i = 0; i < UH.Num() && !bHit; ++i)
+			{
+				UObject* Unlock = *reinterpret_cast<UObject**>(UH.GetRawPtr(i));
+				FArrayProperty* RP = CastField<FArrayProperty>(FindProp(Unlock, TEXT("mRecipes")));
+				if (!RP) continue;
+				FScriptArrayHelper RH(RP, RP->ContainerPtrToValuePtr<void>(Unlock));
+				for (int32 k = 0; k < RH.Num(); ++k)
+				{
+					if (*reinterpret_cast<UClass**>(RH.GetRawPtr(k)) == Recipe) { bHit = true; break; }
+				}
+			}
+			if (!bHit) continue;
+			FString Name = ReadTextProp(CDO, TEXT("mDisplayName"));
+			if (Name.IsEmpty()) Name = S->GetName();
+			FString Kind;
+			FProperty* TyP = FindProp(CDO, TEXT("mType"));
+			if (FEnumProperty* EP = CastField<FEnumProperty>(TyP))
+			{
+				const int64 V = EP->GetUnderlyingProperty()->GetSignedIntPropertyValue(EP->ContainerPtrToValuePtr<void>(CDO));
+				Kind = EP->GetEnum()->GetNameStringByValue(V);
+			}
+			else if (FByteProperty* BP = CastField<FByteProperty>(TyP))
+			{
+				Kind = BP->Enum ? BP->Enum->GetNameStringByValue(BP->GetPropertyValue_InContainer(CDO)) : FString();
+			}
+			Kind.ReplaceInline(TEXT("EST_"), TEXT(""));
+			int32 Tier = 0;
+			if (FIntProperty* IP = CastField<FIntProperty>(FindProp(CDO, TEXT("mTechTier")))) Tier = IP->GetPropertyValue_InContainer(CDO);
+			FString Text;
+			if (Kind == TEXT("Tutorial")) Text = FString::Printf(TEXT("HUB upgrade '%s'"), *Name);
+			else if (Kind == TEXT("Milestone")) Text = FString::Printf(TEXT("Tier %d milestone '%s'"), Tier, *Name);
+			else if (Kind == TEXT("MAM")) Text = FString::Printf(TEXT("MAM research '%s'"), *Name);
+			else if (Kind == TEXT("Alternate")) Text = FString::Printf(TEXT("alternate recipe '%s' (hard drive)"), *Name);
+			else Text = FString::Printf(TEXT("'%s' (%s)"), *Name, *Kind);
+			if (Kind == TEXT("Cheat") || Kind == TEXT("Custom")) { if (Fallback.IsEmpty()) Fallback = Text; continue; }
+			return Text;
+		}
+		return Fallback;
+	}
+
+	UFGInventoryComponent* PlayerInventory(UWorld* World)
+	{
+		APlayerController* PC = World ? World->GetFirstPlayerController() : nullptr;
+		AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+		return Char ? Char->GetInventory() : nullptr;
+	}
+
+	// Ingredients (times Mult) the player's inventory lacks; empty when affordable.
+	TArray<TSharedPtr<FJsonValue>> MissingItems(UWorld* World, TSubclassOf<UFGRecipe> Recipe, int32 Mult)
+	{
+		TArray<TSharedPtr<FJsonValue>> Out;
+		const UFGRecipe* CDO = Recipe ? Recipe.GetDefaultObject() : nullptr;
+		if (!CDO) return Out;
+		UFGInventoryComponent* Inv = PlayerInventory(World);
+		for (const FItemAmount& C : CDO->GetIngredients())
+		{
+			if (!C.ItemClass) continue;
+			const int32 Need = C.Amount * FMath::Max(1, Mult);
+			const int32 Have = Inv ? Inv->GetNumItems(C.ItemClass) : 0;
+			if (Have >= Need) continue;
+			TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+			J->SetStringField(TEXT("item"), ItemName(C.ItemClass));
+			J->SetNumberField(TEXT("need"), Need);
+			J->SetNumberField(TEXT("have"), Have);
+			Out.Add(MakeShared<FJsonValueObject>(J));
+		}
+		return Out;
+	}
+
+	void ChargePlayer(UWorld* World, TSubclassOf<UFGRecipe> Recipe, int32 Mult)
+	{
+		const UFGRecipe* CDO = Recipe ? Recipe.GetDefaultObject() : nullptr;
+		UFGInventoryComponent* Inv = PlayerInventory(World);
+		if (!CDO || !Inv || Mult <= 0) return;
+		for (const FItemAmount& C : CDO->GetIngredients())
+		{
+			if (C.ItemClass) Inv->Remove(C.ItemClass, C.Amount * Mult);
+		}
+	}
+
+	// Empty when fair play allows building this now; otherwise a JSON error saying what is needed.
+	FString FairPlayBlock(UWorld* World, TSubclassOf<UFGRecipe> Recipe, const FString& What, int32 Mult = 1)
+	{
+		if (!GFairPlay || !Recipe) return FString();
+		TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+		J->SetStringField(TEXT("what"), What);
+		if (!IsRecipeUnlocked(World, Recipe))
+		{
+			J->SetStringField(TEXT("error"), TEXT("locked"));
+			const FString By = UnlockedBy(World, Recipe.Get());
+			if (!By.IsEmpty()) J->SetStringField(TEXT("unlockedBy"), By);
+			return FinishJson(J);
+		}
+		TArray<TSharedPtr<FJsonValue>> Miss = MissingItems(World, Recipe, Mult);
+		if (Miss.Num() > 0)
+		{
+			J->SetStringField(TEXT("error"), TEXT("not enough materials"));
+			J->SetArrayField(TEXT("missing"), Miss);
+			return FinishJson(J);
+		}
+		return FString();
+	}
+
+	TSubclassOf<UFGRecipe> RecipeFor(const TCHAR* Query)
+	{
+		TSubclassOf<UFGRecipe> R = nullptr;
+		FString Product;
+		TArray<FString> Near;
+		return ResolveBuildRecipe(Query, R, Product, Near) ? R : nullptr;
+	}
+
+	// Power lines are priced per started 25 m (an approximation of the build gun's cost).
+	int32 WireUnits(double LengthCm) { return FMath::Max(1, FMath::CeilToInt(LengthCm / 2500.0)); }
+
 	FString HoloDisqualifierText(AFGHologram* H)
 	{
 		TArray<TSubclassOf<UFGConstructDisqualifier>> Disqs;
@@ -1494,6 +1714,10 @@ namespace
 				Result = FString::Printf(TEXT("{\"error\":\"no buildable recipe matched\",\"nearMatches\":[\"%s\"]}"), *List);
 				return;
 			}
+			{
+				const FString Block = FairPlayBlock(World, Recipe, ProductName);
+				if (!Block.IsEmpty()) { Result = Block; return; }
+			}
 
 			APlayerController* PC = World->GetFirstPlayerController();
 			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
@@ -1862,6 +2086,11 @@ namespace
 				Result = FString::Printf(TEXT("{\"error\":\"no belt recipe matched\",\"nearMatches\":[\"%s\"]}"), *List);
 				return;
 			}
+			{
+				// Belt cost grows with length; the game's own check catches the rest of the cost.
+				const FString Block = FairPlayBlock(World, Recipe, ProductName);
+				if (!Block.IsEmpty()) { Result = Block; return; }
+			}
 
 			APlayerController* PC = World->GetFirstPlayerController();
 			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
@@ -2056,6 +2285,12 @@ namespace
 				Result = FString::Printf(TEXT("{\"alreadyConnected\":true,\"a\":%s,\"b\":%s}"), *AInfo, *BInfo);
 				return;
 			}
+			const TSubclassOf<UFGRecipe> LineRecipe = GFairPlay ? RecipeFor(TEXT("Power Line")) : nullptr;
+			const int32 LineUnits = WireUnits(FVector::Dist(CompA->GetComponentLocation(), CompB->GetComponentLocation()));
+			{
+				const FString Block = FairPlayBlock(World, LineRecipe, TEXT("Power Line"), LineUnits);
+				if (!Block.IsEmpty()) { Result = Block; return; }
+			}
 
 			// Wires have no build-menu recipe: vanilla constructs Build_PowerLine and calls
 			// its native Connect() between the two circuit connection components. Do exactly
@@ -2101,6 +2336,7 @@ namespace
 					bConn ? TEXT("true") : TEXT("false"), bSame ? TEXT("true") : TEXT("false"), *AInfo, *BInfo);
 				return;
 			}
+			ChargePlayer(World, LineRecipe, LineUnits);
 			Result = FString::Printf(TEXT("{\"built\":\"Build_PowerLine\",\"at\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"sameCircuit\":true,\"a\":%s,\"b\":%s}"),
 				WL.X / 100.0, WL.Y / 100.0, WL.Z / 100.0, *AInfo, *BInfo);
 		});
@@ -2183,6 +2419,17 @@ namespace
 			const double Len = FVector::Dist(P0, P1);
 			const double StepU = FMath::Max(600.0, Spacing * 100.0);
 			const int32 N = FMath::Max(0, FMath::CeilToInt(Len / StepU) - 1);
+			const TSubclassOf<UFGRecipe> PoleRecipe = GFairPlay ? RecipeFor(TEXT("Power Pole Mk.1")) : nullptr;
+			const TSubclassOf<UFGRecipe> LineRecipe = GFairPlay ? RecipeFor(TEXT("Power Line")) : nullptr;
+			if (N > 0)
+			{
+				const FString Block = FairPlayBlock(World, PoleRecipe, TEXT("Power Pole Mk.1"), N);
+				if (!Block.IsEmpty()) { Result = Block; return; }
+			}
+			{
+				const FString Block = FairPlayBlock(World, LineRecipe, TEXT("Power Line"), WireUnits(Len));
+				if (!Block.IsEmpty()) { Result = Block; return; }
+			}
 			UFGPowerConnectionComponent* Prev = CompA;
 			int32 Poles = 0, Wires = 0;
 			for (int32 i = 1; i <= N; ++i)
@@ -2219,6 +2466,8 @@ namespace
 			}
 			if (!ConnectPair(Prev, CompB)) { Result = TEXT("{\"error\":\"final wire failed\"}"); return; }
 			Wires++;
+			ChargePlayer(World, PoleRecipe, Poles);
+			ChargePlayer(World, LineRecipe, WireUnits(Len));
 			const bool bSame = CircuitOf(CompA) && CircuitOf(CompA) == CircuitOf(CompB);
 			Result = FString::Printf(TEXT("{\"poles\":%d,\"wires\":%d,\"sameCircuit\":%s,\"poleClass\":\"%s\",\"a\":%s,\"b\":%s}"),
 				Poles, Wires, bSame ? TEXT("true") : TEXT("false"), *PoleCls->GetName(), *AInfo, *BInfo);
@@ -2443,10 +2692,157 @@ namespace
 			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
 			Root->SetNumberField(TEXT("totalMachines"), Total);
 			// Advanced Game Settings "No Power": machines run without a power network.
-			const AFGGameState* GS = World->GetGameState<AFGGameState>();
-			Root->SetBoolField(TEXT("noPower"), GS ? GS->GetCheatNoPower() : false);
+			Root->SetBoolField(TEXT("noPower"), ReadBoolProp(World->GetGameState(), TEXT("mCheatNoPower")));
 			Root->SetArrayField(TEXT("machines"), Machines);
 			Result = FinishJson(Root);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
+	// What the player can do right now: unlocks, inventory, power, and settings that waive rules.
+	FMcpToolResult ToolGetProgress(const TSharedPtr<FJsonObject>& Args)
+	{
+		FString Filter;
+		Args->TryGetStringField(TEXT("filter"), Filter);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, &Filter, &Result]()
+		{
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			Root->SetBoolField(TEXT("fairPlay"), GFairPlay.load());
+
+			UObject* GS = World->GetGameState();
+			APlayerController* PC = World->GetFirstPlayerController();
+			TSharedRef<FJsonObject> Settings = MakeShared<FJsonObject>();
+			Settings->SetBoolField(TEXT("noBuildCost"), ReadBoolProp(GS, TEXT("mCheatNoCost")) ||
+				ReadBoolProp(PC ? (UObject*)PC->PlayerState : nullptr, TEXT("NoBuildCost")));
+			Settings->SetBoolField(TEXT("noPower"), ReadBoolProp(GS, TEXT("mCheatNoPower")));
+			Root->SetObjectField(TEXT("gameSettings"), Settings);
+
+			AFGSchematicManager* SM = FirstActor<AFGSchematicManager>(World);
+			if (FObjectPropertyBase* AP = CastField<FObjectPropertyBase>(FindProp(SM, TEXT("mActiveSchematic"))))
+			{
+				if (UClass* Active = Cast<UClass>(AP->GetObjectPropertyValue_InContainer(SM)))
+				{
+					const FString N = ReadTextProp(Active->GetDefaultObject(), TEXT("mDisplayName"));
+					Root->SetStringField(TEXT("activeMilestone"), N.IsEmpty() ? Active->GetName() : N);
+				}
+			}
+
+			TArray<UClass*> Avail;
+			CallGetClassArray(FirstActor<AFGRecipeManager>(World), TEXT("GetAllAvailableRecipes"), Avail);
+			TArray<FString> Buildings, Items;
+			const FString F = LowerUnicode(Filter);
+			for (UClass* R : Avail)
+			{
+				const UFGRecipe* CDO = R ? Cast<UFGRecipe>(R->GetDefaultObject()) : nullptr;
+				if (!CDO) continue;
+				for (const FItemAmount& P : CDO->GetProducts())
+				{
+					UClass* PCls = P.ItemClass;
+					if (!PCls) continue;
+					const FString Name = UFGItemDescriptor::GetItemName(PCls).ToString();
+					if (Name.IsEmpty() || (!F.IsEmpty() && !LowerUnicode(Name).Contains(F))) continue;
+					if (PCls->IsChildOf(UFGBuildDescriptor::StaticClass())) Buildings.AddUnique(Name);
+					else Items.AddUnique(Name);
+				}
+			}
+			Buildings.Sort();
+			Items.Sort();
+			auto ToArr = [](const TArray<FString>& L, int32 Max)
+			{
+				TArray<TSharedPtr<FJsonValue>> A;
+				for (int32 i = 0; i < L.Num() && i < Max; ++i) A.Add(MakeShared<FJsonValueString>(L[i]));
+				return A;
+			};
+			Root->SetArrayField(TEXT("unlockedBuildings"), ToArr(Buildings, 200));
+			Root->SetArrayField(TEXT("unlockedItemRecipes"), ToArr(Items, 200));
+
+			TSharedRef<FJsonObject> InvJ = MakeShared<FJsonObject>();
+			if (UFGInventoryComponent* Inv = PlayerInventory(World))
+			{
+				TArray<FInventoryStack> Stacks;
+				Inv->GetInventoryStacks(Stacks);
+				TMap<FString, int32> Sum;
+				for (const FInventoryStack& S : Stacks)
+				{
+					if (S.HasItems()) Sum.FindOrAdd(ItemName(S.Item.GetItemClass())) += S.NumItems;
+				}
+				for (const TPair<FString, int32>& P : Sum) InvJ->SetNumberField(P.Key, P.Value);
+			}
+			Root->SetObjectField(TEXT("inventory"), InvJ);
+
+			int32 Gens = 0, Running = 0;
+			double CapMW = 0, UseMW = 0;
+			for (TActorIterator<AFGBuildableGenerator> It(World); It; ++It)
+			{
+				AFGBuildableGenerator* G = *It;
+				if (!G || !IsValid(G)) continue;
+				bool bCan = false; float Cap = 0.f;
+				if (UFunction* Fn = G->FindFunction(FName(TEXT("CanStartPowerProduction")))) G->ProcessEvent(Fn, &bCan);
+				if (UFunction* Fn = G->FindFunction(FName(TEXT("GetPowerProductionCapacity")))) G->ProcessEvent(Fn, &Cap);
+				++Gens;
+				if (bCan) { ++Running; CapMW += FMath::Max(0.f, Cap); }
+			}
+			for (TObjectIterator<UFGPowerInfoComponent> It; It; ++It)
+			{
+				UFGPowerInfoComponent* C = *It;
+				if (!C || !IsValid(C) || !C->GetOwner() || C->GetOwner()->GetWorld() != World) continue;
+				float Actual = 0.f;
+				if (UFunction* Fn = C->FindFunction(FName(TEXT("GetActualConsumption")))) C->ProcessEvent(Fn, &Actual);
+				if (Actual > 0.f) UseMW += Actual;
+			}
+			TSharedRef<FJsonObject> Pw = MakeShared<FJsonObject>();
+			Pw->SetNumberField(TEXT("generators"), Gens);
+			Pw->SetNumberField(TEXT("running"), Running);
+			Pw->SetNumberField(TEXT("availableMW"), FMath::RoundToDouble(CapMW * 10.0) / 10.0);
+			Pw->SetNumberField(TEXT("usedMW"), FMath::RoundToDouble(UseMW * 10.0) / 10.0);
+			Root->SetObjectField(TEXT("power"), Pw);
+			Result = FinishJson(Root);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
+	// Tell the player something in game: a pop-up (needs an OK click) and/or a chat line.
+	FMcpToolResult ToolNotifyPlayer(const TSharedPtr<FJsonObject>& Args)
+	{
+		FString Title = TEXT("Bot"), Message, Sender = TEXT("Bot");
+		if (!Args->TryGetStringField(TEXT("message"), Message) || Message.IsEmpty())
+			return {true, TEXT("{\"error\":\"message required\"}")};
+		Args->TryGetStringField(TEXT("title"), Title);
+		Args->TryGetStringField(TEXT("sender"), Sender);
+		bool bPopup = true, bChat = true;
+		Args->TryGetBoolField(TEXT("popup"), bPopup);
+		Args->TryGetBoolField(TEXT("chat"), bChat);
+		Message = Message.Left(2000);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, &Title, &Message, &Sender, bPopup, bChat, &Result]()
+		{
+			bool bShown = false, bPosted = false;
+			APlayerController* PC = World->GetFirstPlayerController();
+			if (bPopup && PC)
+			{
+				UFGBlueprintFunctionLibrary::AddPopupWithCloseDelegate(PC, FText::FromString(Title), FText::FromString(Message),
+					FPopupClosed(), PID_OK, nullptr, nullptr, false);
+				bShown = true;
+			}
+			if (bChat)
+			{
+				if (AFGChatManager* CM = FirstActor<AFGChatManager>(World))
+				{
+					FChatMessageStruct Msg;
+					Msg.MessageText = FText::FromString(Message.Replace(TEXT("\n"), TEXT(" ")));
+					Msg.MessageType = EFGChatMessageType::CMT_CustomMessage;
+					Msg.MessageSender = FText::FromString(Sender);
+					Msg.MessageSenderColor = FLinearColor(1.f, 0.55f, 0.1f);
+					CM->BroadcastChatMessage(Msg, nullptr);
+					bPosted = true;
+				}
+			}
+			Result = FString::Printf(TEXT("{\"popup\":%s,\"chat\":%s}"), bShown ? TEXT("true") : TEXT("false"), bPosted ? TEXT("true") : TEXT("false"));
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -3180,6 +3576,8 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"wire_chain","description":"Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"},"spacing_m":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
+	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
+	{"name":"notify_player","description":"Tell the player something in game: a pop-up the player closes with OK, and/or a chat line. Use when a job is blocked and the player must act (unlock something, bring materials, add power). Args: message (required), title, sender (chat name), popup (default true), chat (default true).","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"title":{"type":"string"},"sender":{"type":"string"},"popup":{"type":"boolean"},"chat":{"type":"boolean"}},"required":["message"]}},
 	{"name":"power_check","description":"Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle). Args: near_x,near_y,radius_m.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
 	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
 ])json";
@@ -3198,6 +3596,28 @@ FString FMcpTools::GetToolsListJson()
 FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJson)
 {
 	const TSharedPtr<FJsonObject> Args = ParseArgs(ParamsJson);
+
+	// Fair play: tools that hand out items, skip the tech tree or move the player are off.
+	static const TCHAR* CheatTools[] = { TEXT("give_item"), TEXT("spawn_buildable"), TEXT("teleport_player"),
+		TEXT("set_phase"), TEXT("move_buildable"), TEXT("construct_test") };
+	if (GFairPlay)
+	{
+		for (const TCHAR* C : CheatTools)
+		{
+			if (ToolName == C)
+			{
+				return {true, FString::Printf(TEXT("{\"error\":\"%s is off in fair play (mcp.ini fair_play=false turns fair play off)\"}"), C)};
+			}
+		}
+	}
+	if (ToolName == TEXT("get_progress"))
+	{
+		return ToolGetProgress(Args);
+	}
+	if (ToolName == TEXT("notify_player"))
+	{
+		return ToolNotifyPlayer(Args);
+	}
 
 	if (ToolName == TEXT("get_game_info"))
 	{
@@ -3335,4 +3755,14 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	Unknown.bIsError = true;
 	Unknown.Text = FString::Printf(TEXT("{\"error\":\"unknown tool: %s\"}"), *ToolName);
 	return Unknown;
+}
+
+void FMcpTools::SetFairPlay(bool bOn)
+{
+	GFairPlay = bOn;
+}
+
+bool FMcpTools::IsFairPlay()
+{
+	return GFairPlay;
 }

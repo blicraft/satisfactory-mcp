@@ -70,6 +70,22 @@ sfagent crew --bot Rusty --bot Sparky --model anthropic/<model> --token game=dem
 sfagent say "Rusty, build an iron ingot line" --as Steve --token game=demo
 ```
 
+## Fair play (the mod's default)
+
+The bot plays by the game's rules: it builds only what this save has unlocked, pays from your
+inventory (wires and power poles too), and runs only what your power can carry. The cheat tools
+(`give_item`, `spawn_buildable`, `teleport_player`, `set_phase`, `move_buildable`) are off.
+
+- `get_progress` shows what is unlocked, your inventory, spare power, and whether the save has
+  No Build Cost or No Power turned on (those waive the rules for the whole save).
+- `build_production_line` and `build_pattern` check the whole job first. If something is
+  missing, nothing is placed and you get **one in-game pop-up** (plus a chat line) listing it:
+  what to unlock and which milestone unlocks it, how many of which items, how much more power.
+- `notify_player` lets any agent show such a pop-up or chat line.
+- To turn fair play off (for example in a Creative test world), put `fair_play=false` in
+  `<game>/FactoryGame/Mods/SatisfactoryMCP/mcp.ini`.
+- Try it without the game: `sfagent pretend-game --fair-play --lock "Conveyor Belt Mk.1"`.
+
 ## Using as few tokens as possible
 
 Token use is a design rule here. What the loop does about it:

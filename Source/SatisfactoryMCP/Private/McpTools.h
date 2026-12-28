@@ -17,4 +17,8 @@ public:
 
 	/** Dispatch a tools/call. ToolName + ParamsJson (may be empty). */
 	static FMcpToolResult Call(const FString& ToolName, const FString& ParamsJson);
+
+	/** Fair play (default on): respect the tech tree and costs, no cheat tools. From mcp.ini. */
+	static void SetFairPlay(bool bOn);
+	static bool IsFairPlay();
 };

@@ -51,6 +51,86 @@ def _err(msg: str, **extra) -> dict[str, Any]:
     return {"error": msg, **extra}
 
 
+# Power each machine draws at 100% (MW), for the fair play power check.
+MACHINE_MW = {"Build_MinerMk1_C": 5.0, "Build_SmelterMk1_C": 4.0, "Build_ConstructorMk1_C": 4.0}
+
+
+def why(r: dict[str, Any]) -> str:
+    """One line from a tool result, including the mod's fair play details."""
+    if r.get("error") == "locked":
+        return f"{r.get('what', '?')} is locked" + (f" (unlocked by {r['unlockedBy']})" if r.get("unlockedBy") else "")
+    if r.get("missing"):
+        lack = ", ".join(f"{m['need'] - m['have']} {m['item']}" for m in r["missing"])
+        return f"{r.get('what', '?')}: not enough materials, short {lack}"
+    return str(r.get("reasons") or r.get("error") or r.get("reason") or r)
+
+
+def _build_cost(call: Call, name: str, cache: dict[str, dict[str, int] | None]) -> dict[str, int] | None:
+    if name not in cache:
+        cache[name] = None
+        for it in call("list_recipes", item=name, limit=40).get("items", []):
+            if it.get("hologram") and any(p["item"].lower() == name.lower() for p in it.get("products", [])):
+                cache[name] = {i["item"]: int(i["count"]) for i in it.get("ingredients", [])}
+                break
+    return cache[name]
+
+
+def check_can_build(call: Call, pieces: list[str], power_mw: float, at: tuple[float, float, float],
+                    also_unlocked: tuple[str, ...] = ()) -> dict[str, Any]:
+    """Fair play pre-flight: are all pieces unlocked, is the inventory enough for all of them together,
+    and is there spare power? Returns what is needed (empty when nothing is). No-op when fair play is off."""
+    prog = call("get_progress")
+    if "error" in prog or not prog.get("fairPlay"):
+        return {}
+    needs: dict[str, Any] = {}
+    unlocked = set(prog.get("unlockedBuildings") or [])
+    if unlocked:
+        locked = []
+        for name in dict.fromkeys(list(pieces) + list(also_unlocked)):
+            if name in unlocked:
+                continue
+            # A dry run makes the mod say what unlocks it.
+            r = call("build", query=name, x=at[0], y=at[1], z=at[2], dry_run=True)
+            locked.append({"what": name, "unlockedBy": r.get("unlockedBy")})
+        if locked:
+            needs["locked"] = locked
+    inv = prog.get("inventory") or {}
+    total: dict[str, int] = {}
+    cache: dict[str, dict[str, int] | None] = {}
+    for name in pieces:
+        for item, n in (_build_cost(call, name, cache) or {}).items():
+            total[item] = total.get(item, 0) + n
+    missing = [{"item": i, "need": n, "have": int(inv.get(i, 0))} for i, n in total.items() if inv.get(i, 0) < n]
+    if missing:
+        needs["missing"] = missing
+    if not (prog.get("gameSettings") or {}).get("noPower"):
+        pw = prog.get("power") or {}
+        spare = float(pw.get("availableMW", 0)) - float(pw.get("usedMW", 0))
+        if spare < power_mw:
+            needs["power"] = {"needMW": power_mw, "spareMW": round(max(0.0, spare), 1),
+                              "running": pw.get("running", 0), "generators": pw.get("generators", 0)}
+    return needs
+
+
+def needs_message(job: str, needs: dict[str, Any]) -> str:
+    lines = [f"I can't build {job} yet. Needed:"]
+    for lk in needs.get("locked", []):
+        lines.append(f"- Unlock {lk['what']}" + (f" ({lk['unlockedBy']})" if lk.get("unlockedBy") else ""))
+    for m in needs.get("missing", []):
+        lines.append(f"- {m['need'] - m['have']} more {m['item']} (have {m['have']}, need {m['need']})")
+    if p := needs.get("power"):
+        lines.append(f"- {p['needMW'] - p['spareMW']:.0f} MW more power (spare {p['spareMW']:.0f} MW, this needs "
+                     f"{p['needMW']:.0f} MW): fuel a generator or build one")
+    return "\n".join(lines)
+
+
+def tell_player(call: Call, job: str, needs: dict[str, Any], bot: str | None = None) -> str:
+    """One in-game pop-up (and chat line) listing what the player needs to provide."""
+    msg = needs_message(job, needs)
+    call("notify_player", title=f"{bot or 'Bot'} needs something", message=msg, sender=bot or "Bot")
+    return msg
+
+
 def _conn(m: dict[str, Any], direction: str, index: int = 0) -> dict[str, Any] | None:
     cs = [c for c in m.get("connections", []) if c["dir"] == direction]
     return cs[index] if index < len(cs) else None
@@ -148,10 +228,20 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         mv = call("bot_move", x=cx, y=cy, z=z0)
         wait(float(mv.get("etaSeconds", 0)) + 1)
 
-    # 4. Check, then build everything in one batch.
+    # 4. Fair play: unlocks, materials and power for the whole line before placing anything.
+    needs = check_can_build(call, [q for q, _, _, _ in plan], MACHINE_MW.get("Build_MinerMk1_C", 0) +
+                            n * MACHINE_MW.get(machine_cls, 0), (x0, y0, z0), also_unlocked=(BELT_QUERY,))
+    if needs:
+        if claim_id:
+            call("release_area", claim_id=claim_id)
+        msg = tell_player(call, f"the {product} line", needs, bot)
+        return _err("blocked: the player has been told what is needed", needs=needs, told=msg)
+
+    # 5. Check placement, then build everything in one batch.
+    #    (Under fair play a piece can still fail here for placement reasons, not cost.)
     items = [{"query": q, "x": x, "y": y, "z": z0} for q, _, x, y in plan]
     dry = call("build_many", items=[{**i, "dry_run": True} for i in items])
-    bad = [f"{items[k]['query']}: {r.get('reasons') or r.get('error')}" for k, r in enumerate(dry.get("results", []))
+    bad = [f"{items[k]['query']}: {why(r)}" for k, r in enumerate(dry.get("results", []))
            if not r.get("valid")]
     if bad:
         if claim_id:
@@ -159,9 +249,9 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         return _err("can't place the line here", reasons=bad)
     built = call("build_many", items=items)
     if built.get("failed"):
-        problems += [str(r.get("reasons") or r.get("error")) for r in built.get("results", []) if "built" not in r]
+        problems += [why(r) for r in built.get("results", []) if "built" not in r]
 
-    # 5. Find what we built and connect it.
+    # 6. Find what we built and connect it.
     st = call("get_machine_status", near_x=cx, near_y=cy, near_z=z0, radius_m=35, limit=30)
     ms = st.get("machines", [])
     no_power = bool(st.get("noPower"))
@@ -182,14 +272,14 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
             belts.append(_belt(call, splitter, m, a_out=k))
             belts.append(_belt(call, m, merger, b_in=k))
         belts.append(_belt(call, merger, storage))
-    problems += [f"belt: {b.get('reasons') or b.get('error')}" for b in belts if "built" not in b]
+    problems += [f"belt: {why(b)}" for b in belts if "built" not in b]
 
     for m in machines:
         r = call("set_recipe", x=m["x"], y=m["y"], z=m["z"], product=product, radius_m=2)
         if not r.get("recipeSet"):
             problems.append(f"recipe: {r.get('error')}")
 
-    # 6. Power: from the nearest powered connector to the miner, then miner to each machine.
+    # 7. Power: from the nearest powered connector to the miner, then miner to each machine.
     #    Not needed when the game's No Power setting is on.
     src = None if no_power else _powered_socket(call, x0, y0)
     msock = (miner.get("powerSockets") or [None])[0]
@@ -202,15 +292,21 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         tool = "wire_chain" if far > 90 else "wire"
         r = call(tool, x1=src["px"], y1=src["py"], z1=src["pz"], x2=msock["px"], y2=msock["py"], z2=msock["pz"])
         if not (r.get("sameCircuit") or r.get("alreadyConnected")):
-            problems.append(f"power to miner: {r.get('error') or r.get('reason')}")
+            problems.append(f"power to miner: {why(r)}")
         for m in machines:
             s = (m.get("powerSockets") or [None])[0]
             if s:
                 r = call("wire", x1=msock["px"], y1=msock["py"], z1=msock["pz"], x2=s["px"], y2=s["py"], z2=s["pz"])
                 if not (r.get("sameCircuit") or r.get("alreadyConnected")):
-                    problems.append(f"power to machine: {r.get('error') or r.get('reason')}")
+                    problems.append(f"power to machine: {why(r)}")
 
-    # 7. Let it run, then check.
+    # A belt or power line can still run short (its cost grows with length): tell the player once.
+    short = [p for p in problems if "not enough materials" in p or " is locked" in p]
+    if short:
+        call("notify_player", title=f"{bot or 'Bot'} needs something", sender=bot or "Bot",
+             message=f"The {product} line is placed but not finished:\n- " + "\n- ".join(short))
+
+    # 8. Let it run, then check.
     wait(20)
     check = summarize_area(call, {"x": cx, "y": cy, "z": z0, "radius_m": 30})
     kind = SHORT[machine_cls]

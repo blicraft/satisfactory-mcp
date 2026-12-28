@@ -11,6 +11,7 @@
 #include <thread>
 
 #include "McpRpc.h"
+#include "McpTools.h"
 
 namespace
 {
@@ -61,6 +62,11 @@ namespace
 				const FString Val = T.Mid(Eq + 1).TrimStart().TrimEnd();
 				if (Key == TEXT("token") && !Val.IsEmpty()) GToken = Val;
 				else if (Key == TEXT("port") && !Val.IsEmpty()) OutPort = FMath::Clamp(FCString::Atoi(*Val), 1024, 65535);
+				else if (Key == TEXT("fair_play") && !Val.IsEmpty())
+				{
+					const FString V = Val.ToLower();
+					FMcpTools::SetFairPlay(!(V == TEXT("false") || V == TEXT("0") || V == TEXT("off") || V == TEXT("no")));
+				}
 			}
 		}
 

@@ -82,6 +82,11 @@ starter project.
   - a 2-machine line's splitter often fails on uneven ground ("Must be built on a lift");
   - `get_machine_status` now reports producing, productivity, hasPower, storedItems and noPower
     (needs the mod rebuilt with Alpakit; the game must be closed so the DLL can be replaced).
+- Steve's wish (Dec 28): the bot plays within the game's rules (tech tree, resources, power) and
+  tells him in game what is needed. Built as "fair play", on by default (mcp.ini fair_play=false
+  turns it off): see agent/README.md. The mod reads game managers through reflection only.
+  Pop-up when blocked, chat for progress, bot uses the player's inventory only (fetching from
+  storage is a possible next step). Power line cost is approximated as Cable per started 25 m.
 
 ## Next stages, in order
 

@@ -38,11 +38,20 @@ You have your own body and inventory; the game applies your reach, costs and are
 # The small tool set for local or cheap models: whole-job actions plus a few looks.
 SIMPLE_TOOLS = {"get_player_state", "get_resource_nodes", "bot_state", "list_claims", "send_chat_message",
                 "build_production_line", "summarize_area", "finish", "wait", "search_knowledge",
-                "list_patterns", "build_pattern", "find_flat_area", "build_foundation_slab"}
+                "list_patterns", "build_pattern", "find_flat_area", "build_foundation_slab",
+                "get_progress", "notify_player"}
+
+# The game's rules hold: tech tree, materials, power. Shared by both prompts.
+FAIR_PLAY_RULES = """Play within the game's rules: only build what is unlocked and affordable from the inventory, and only
+run machines the power can carry (get_progress shows unlocks, inventory and power). If a result says "blocked",
+"locked" or "not enough materials", don't look for a way around it: the player has been told what is needed
+(build_production_line sends the in-game notice itself; otherwise use notify_player once), then call finish with
+success=false and the list of what is needed.
+"""
 
 SIMPLE_PROMPT = """You play Satisfactory through tools. Goal: {goal}
 Use build_production_line for whole lines and summarize_area to check. Call finish with a one-line summary when done or stuck.
-{mode_rules}{knowledge}"""
+""" + FAIR_PLAY_RULES + """{mode_rules}{knowledge}"""
 
 SYSTEM_PROMPT = """You are a player bot in the factory game Satisfactory, acting through tools.
 Goal: {goal}
@@ -56,7 +65,7 @@ How to work:
   and machines draw power. Use wait to let production run before checking.
 - Keep tool calls purposeful; batch with build_many when placing several machines.
 - When the goal is met, or you are stuck, call finish with an honest summary.
-{mode_rules}{knowledge}"""
+""" + FAIR_PLAY_RULES + """{mode_rules}{knowledge}"""
 
 LOCAL_TOOLS = [
     {"name": "finish", "description": "End the run. success=true only if you verified the goal in game state.",
