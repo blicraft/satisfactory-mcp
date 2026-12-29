@@ -373,8 +373,22 @@ def _conn(m: dict[str, Any], direction: str, index: int = 0) -> dict[str, Any] |
     return cs[index] if index < len(cs) else None
 
 
+def _side_conn(m: dict[str, Any], direction: str, near: dict[str, Any] | None) -> dict[str, Any] | None:
+    """A splitter's output / merger's input on the side facing a machine: the game numbers these openings the
+    same way whatever the yaw, so picking by number crossed the two side belts on a line facing 270 (Steve:
+    "take a look at the belts, they cross over each other")."""
+    cs = [c for c in m.get("connections", []) if c["dir"] == direction and not c.get("connected")]
+    if not cs or near is None:
+        return None
+    return min(cs, key=lambda c: math.dist((c["cx"], c["cy"]), (near["cx"], near["cy"])))
+
+
 def _belt(call: Call, a: dict[str, Any], b: dict[str, Any], a_out: int = 0, b_in: int = 0) -> dict[str, Any]:
     o, i = _conn(a, "out", a_out), _conn(b, "in", b_in)
+    if "Attachment" in a.get("class", "") and i:  # splitter -> machine: the opening nearest the machine's input
+        o = _side_conn(a, "out", i) or o
+    if "Attachment" in b.get("class", "") and o:  # machine -> merger: the opening nearest the machine's output
+        i = _side_conn(b, "in", o) or i
     if not o or not i:
         return _err("missing connector", frm=a.get("class"), to=b.get("class"))
     return call("build_belt", from_x=o["cx"], from_y=o["cy"], from_z=o["cz"], to_x=i["cx"], to_y=i["cy"], to_z=i["cz"],

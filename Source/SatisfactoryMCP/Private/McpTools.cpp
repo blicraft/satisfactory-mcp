@@ -2084,11 +2084,18 @@ namespace
 			AFGBuildable* Owner = Best->GetOuterBuildable();
 			const FVector L = Best->GetComponentLocation();
 			const FVector F = Best->GetForwardVector();
-			OutInfo = FString::Printf(TEXT("{\"class\":\"%s\",\"distance_m\":%.1f,\"connected\":%s,\"at\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f},\"facing\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f},\"name\":\"%s\"}"),
+			FString To = TEXT("null");
+			if (UFGFactoryConnectionComponent* O = Best->IsConnected() ? Best->GetConnection() : nullptr)
+			{
+				const FVector OL = O->GetComponentLocation();
+				To = FString::Printf(TEXT("{\"class\":\"%s\",\"name\":\"%s\",\"at\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f}}"),
+					O->GetOwner() ? *O->GetOwner()->GetClass()->GetName() : TEXT("?"), *O->GetName(), OL.X / 100.0, OL.Y / 100.0, OL.Z / 100.0);
+			}
+			OutInfo = FString::Printf(TEXT("{\"class\":\"%s\",\"distance_m\":%.1f,\"connected\":%s,\"at\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f},\"facing\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f},\"name\":\"%s\",\"connectedTo\":%s}"),
 				Owner ? *Owner->GetClass()->GetName() : TEXT("?"),
 				BestDist / 100.0,
 				Best->IsConnected() ? TEXT("true") : TEXT("false"),
-				L.X / 100.0, L.Y / 100.0, L.Z / 100.0, F.X, F.Y, F.Z, *Best->GetName());
+				L.X / 100.0, L.Y / 100.0, L.Z / 100.0, F.X, F.Y, F.Z, *Best->GetName(), *To);
 		}
 		return Best;
 	}
