@@ -43,6 +43,7 @@
 #include "Hologram/FGSplineHologram.h"
 #include "Hologram/FGWireHologram.h"
 #include "Hologram/FGResourceExtractorHologram.h"
+#include "Hologram/FGConveyorLiftHologram.h"
 #include "FGConstructDisqualifier.h"
 
 #include <atomic>
@@ -1747,6 +1748,8 @@ namespace
 		const bool bYawGiven = Args->TryGetNumberField(TEXT("yaw"), Yaw);
 		double FlatZ = 0;
 		const bool bFlat = Args->TryGetNumberField(TEXT("flat_z"), FlatZ);
+		double TopZ = 0;  // conveyor lifts: the height click (meters, absolute)
+		const bool bTop = Args->TryGetNumberField(TEXT("top_z"), TopZ);
 		bool DryRun = false;
 		const bool bDry = Args->TryGetBoolField(TEXT("dry_run"), DryRun) && DryRun;
 		// grid: snap x,y to world-grid cell centers (cell size g, centers at k*g + g/2,
@@ -1766,7 +1769,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bYawGiven, bFlat, FlatZ, bDry, DryRun, &Result]()
+		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bYawGiven, bFlat, FlatZ, bTop, TopZ, bDry, DryRun, &Result]()
 		{
 			TSubclassOf<UFGRecipe> Recipe = nullptr;
 			FString ProductName;
@@ -1921,6 +1924,55 @@ namespace
 				H->SetActorRotation(FRotator(Cur.Pitch, Yaw, Cur.Roll));
 			}
 
+			// Conveyor lift: the build gun's second step sets the height. Click the base, then aim at the top
+			// height and click again (pumping ticks like build_belt so the step can finish synchronously).
+			FString LiftNote;
+			if (AFGConveyorLiftHologram* LH = Cast<AFGConveyorLiftHologram>(H))
+			{
+				if (bTop)
+				{
+					const FVector Base = H->GetActorLocation();
+					const FVector Top(Base.X, Base.Y, TopZ * 100.0);
+					// Like the player's aim: a ray from 10 m away, level with the top, crossing the lift's axis.
+					const FVector Side = H->GetActorRightVector() * 1000.0;
+					FHitResult TopHit = MakePointHit(Top, nullptr, -H->GetActorRightVector());
+					TopHit.TraceStart = Top - Side;
+					TopHit.TraceEnd = Top + Side;
+					if (!H->HasActorBegunPlay()) H->DispatchBeginPlay();
+					const double Want = FMath::Abs(TopZ * 100.0 - Base.Z);
+					bool bLiftDone = H->DoMultiStepPlacement(true);  // base click: on to the height step
+					for (int32 t = 0; t < 40 && !bLiftDone; ++t)
+					{
+						H->UpdateHologramPlacement(TopHit);
+						H->Tick(0.05f);
+						if (t >= 3 && FMath::Abs(LH->GetHeight() - Want) < 150.0) break;
+					}
+					// Still at another height: set the top directly (the game builds the lift from mTopTransform),
+					// rounded to the lift's step height.
+					if (FMath::Abs(LH->GetHeight() - Want) >= 150.0)
+					{
+						if (FStructProperty* TP = FindFProperty<FStructProperty>(AFGConveyorLiftHologram::StaticClass(), TEXT("mTopTransform")))
+						{
+							float StepH = 100.f;
+							if (FFloatProperty* SP = FindFProperty<FFloatProperty>(AFGConveyorLiftHologram::StaticClass(), TEXT("mStepHeight")))
+							{
+								StepH = FMath::Max(1.f, SP->GetPropertyValue_InContainer(LH));
+							}
+							FTransform* TT = TP->ContainerPtrToValuePtr<FTransform>(LH);
+							FVector L = TT->GetTranslation();
+							L.Z = FMath::RoundToDouble(Want / StepH) * StepH * (TopZ * 100.0 >= Base.Z ? 1.0 : -1.0);
+							TT->SetTranslation(L);
+							LH->Tick(0.05f);
+						}
+					}
+					LiftNote = FString::Printf(TEXT(",\"liftHeight\":%.1f,\"liftBaseZ\":%.1f"), LH->GetHeight() / 100.0, Base.Z / 100.0);
+				}
+				else
+				{
+					LiftNote = TEXT(",\"note\":\"top_z not given: the lift is built at its minimum height\"");
+				}
+			}
+
 			// Conveyor/pipeline attachments (splitters, mergers) must snap onto an existing
 			// line: reproduce the build gun's snap so vanilla "must be built on ..." rules pass.
 			if (H->IsA(AFGConveyorAttachmentHologram::StaticClass()) || H->IsA(AFGPipelineAttachmentHologram::StaticClass()))
@@ -1967,6 +2019,10 @@ namespace
 			{
 				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\"}"), *ProductName);
 			}
+			if (!LiftNote.IsEmpty() && Result.EndsWith(TEXT("}")))
+			{
+				Result = Result.Left(Result.Len() - 1) + LiftNote + TEXT("}");
+			}
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -1996,10 +2052,13 @@ namespace
 		if (Best)
 		{
 			AFGBuildable* Owner = Best->GetOuterBuildable();
-			OutInfo = FString::Printf(TEXT("{\"class\":\"%s\",\"distance_m\":%.1f,\"connected\":%s}"),
+			const FVector L = Best->GetComponentLocation();
+			const FVector F = Best->GetForwardVector();
+			OutInfo = FString::Printf(TEXT("{\"class\":\"%s\",\"distance_m\":%.1f,\"connected\":%s,\"at\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f},\"facing\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f},\"name\":\"%s\"}"),
 				Owner ? *Owner->GetClass()->GetName() : TEXT("?"),
 				BestDist / 100.0,
-				Best->IsConnected() ? TEXT("true") : TEXT("false"));
+				Best->IsConnected() ? TEXT("true") : TEXT("false"),
+				L.X / 100.0, L.Y / 100.0, L.Z / 100.0, F.X, F.Y, F.Z, *Best->GetName());
 		}
 		return Best;
 	}
@@ -2353,6 +2412,10 @@ namespace
 			}
 
 			Result = FinishHoloBuild(H, World, TEXT("build_belt"), bDry);
+			if (bDry && Result.StartsWith(TEXT("{\"dryRun\"")))  // which connectors the belt would join
+			{
+				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"from\":%s,\"to\":%s}"), *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo);
+			}
 			if (Result.StartsWith(TEXT("{\"built\"")))
 			{
 				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"from\":%s,\"to\":%s%s}"), *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
@@ -4653,7 +4716,7 @@ FString FMcpTools::GetToolsListJson()
 	static const TCHAR* ToolsJsonA2 = LR"json(
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
-	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
+	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's top, the build gun's second click), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"top_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
 	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";

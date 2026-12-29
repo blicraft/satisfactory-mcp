@@ -383,7 +383,7 @@
  },
  {
   "name": "build",
-  "description": "Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).",
+  "description": "Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's top, the build gun's second click), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -406,6 +406,9 @@
      "type": "number"
     },
     "flat_z": {
+     "type": "number"
+    },
+    "top_z": {
      "type": "number"
     },
     "dry_run": {

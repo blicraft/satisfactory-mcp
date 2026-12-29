@@ -43,6 +43,8 @@ MACRO_NAMES = {t["name"] for t in MACRO_TOOLS}
 MAX_PER_SPLITTER = 3
 # The real game's display name; mod builds before the fix default to "Conveyor Belt Mk1", which matches nothing.
 BELT_QUERY = "Conveyor Belt Mk.1"
+LIFT_QUERY = "Conveyor Lift Mk.1"
+LIFT_MAX_M = 46.0  # a little under the game's limit for one lift
 SHORT = {"Build_MinerMk1_C": "miner", "Build_SmelterMk1_C": "smelter", "Build_ConstructorMk1_C": "constructor",
          "Build_StorageContainerMk1_C": "storage", "Build_ConveyorAttachmentSplitter_C": "splitter",
          "Build_ConveyorAttachmentMerger_C": "merger", "Build_PowerPoleMk1_C": "pole",
@@ -117,6 +119,60 @@ def _ranked_yaws(call: Call, x0: float, y0: float, us: list[float], vs: list[flo
     if keys is not None:
         keys.extend(k for k, _ in sorted(keyed))
     return [y for _, y in sorted(keyed)]
+
+
+def _lift_plan(call: Call, x0: float, y0: float, z0: float, yaw: float, vs: list[float], need: float,
+               obstacles: list[tuple[float, float]]) -> dict[str, Any] | None:
+    """A cliff on the way, like a player would handle it (Steve: "I have conveyor belt lifts also that help with
+    height differences"): the miner stays on its node, a lift at the foot of the cliff carries the ore up, and the
+    rest of the line stands on the flat ground on top. None if this direction has no such cliff and flat top."""
+    us = [8.0 + 2.0 * k for k in range(40)]  # up to 86 m out
+    zs = []
+    for u in us:
+        g = call("get_ground_z", x=_along(x0, y0, yaw, u, 0)[0], y=_along(x0, y0, yaw, u, 0)[1]).get("groundZ_m")
+        if g is None:
+            return None
+        zs.append(float(g))
+    edge = next((k for k in range(len(zs) - 1) if abs(zs[k + 1] - zs[k]) > 4.0), None)
+    if edge is None or edge < 2:
+        return None
+    low = zs[:edge + 1]
+    if max(low) - min(low) > 6.0:
+        return None
+    # The top starts where the ground has finished rising: a cliff can take a few samples and have ledges
+    # (Steve's base cliff has one 6 m up), so the first spot level with the high ground just beyond.
+    high = max(zs[edge + 1:edge + 10])
+    k = next((j for j in range(edge + 1, len(zs) - 3)
+              if zs[j] >= high - 2.0 and max(zs[j:j + 4]) - min(zs[j:j + 4]) <= 1.5), None)
+    if k is None:
+        return None
+    u_top = us[k] + 2.0
+    u_lift = us[edge] - 2.0
+    z_low = call("get_ground_z", x=_along(x0, y0, yaw, u_lift, 0)[0], y=_along(x0, y0, yaw, u_lift, 0)[1]).get("groundZ_m")
+    if z_low is None:
+        return None
+    side = max([abs(v) for v in vs] + [0.0])
+    # The rest of the line on top: straight on, or turned along the top (Steve's base plateau is 126 m wide but
+    # only 75 m deep). A turned line keeps its side rows clear of the edge.
+    # A turned line may also start a little behind the lift (the belt from the lift's top runs back to it).
+    for turn, back in [(0.0, 0.0)] + [(t, b) for t in (-90.0, 90.0) for b in (0.0, 12.0, 24.0, 36.0, 48.0)]:
+        t_u = u_top + 4.0 + (side + 6.0 if turn else 0.0)
+        line_yaw = (yaw + turn) % 360
+        tx, ty = _along(*_along(x0, y0, yaw, t_u, 0), line_yaw, -back, 0)
+        js = range(int(need // 4) + 2)
+        pts = [_along(tx, ty, line_yaw, 4.0 * j, v) for j in js for v in vs]
+        top = [call("get_ground_z", x=px, y=py).get("groundZ_m") for px, py in pts]
+        if any(t is None for t in top) or max(top) - min(top) > 4.0:
+            continue
+        if any(math.dist(o, sp) < 9 for o in obstacles for sp in pts):
+            continue
+        z_top = sorted(top)[len(top) // 2]
+        if not 4.0 <= z_top - z_low <= LIFT_MAX_M or z_top < z0:
+            continue
+        ox, oy = _along(tx, ty, line_yaw, -4.0, 0)  # the line's own origin: its first row starts just past the top
+        return {"yaw": yaw, "u": u_lift, "z_low": float(z_low), "z_top": float(z_top), "line_yaw": line_yaw,
+                "ox": ox, "oy": oy, "turned": bool(turn)}
+    return None
 
 
 def _remove_pad(call: Call, pad: list[tuple[float, float]], pad_top: float) -> None:
@@ -631,15 +687,28 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
                                                          "node_z": nxt["z"], "_auto_node": True}, bot)
     # Still steep after that (a cliff, or every flat way blocked by buildings): a pad can rise only 3.5 m, so
     # don't build (Dec 29: next to Steve's base the one clear way ran up a 33 m cliff; half the line ended on top).
-    if keys and keys[0][3] > STEEP_MAX and keys[0][2] > PAD_MAX_SPREAD:
+    lift = None
+    if keys and keys[0][3] > STEEP_MAX and keys[0][2] > PAD_MAX_SPREAD and (not unlocked or LIFT_QUERY in unlocked):
+        all_vs = sorted({v for r in rows for v in r[3]})
+        for y_try in yaws:
+            lift = _lift_plan(call, x0, y0, z0, y_try, all_vs, uc + 4, others)
+            if lift:
+                break
+    if lift:
+        # The miner stays on its node; the rest of the line is laid out from its own origin on the top.
+        yaws = [lift["line_yaw"]]
+        problems.append(f"carried the ore up a {lift['z_top'] - lift['z_low']:.0f} m cliff with a conveyor lift")
+    elif keys and keys[0][3] > STEEP_MAX and keys[0][2] > PAD_MAX_SPREAD:
         return _err(f"no room for the line at this node: the clear way runs into a {keys[0][2]:.0f} m climb "
                     f"and the flat ways are blocked by buildings", direction={"scores": keys})
     n = sum(counts)
     n_belts = 2 + sum((2 * k if k > 1 else 0) + (1 if k == 1 else 2) for k in counts) - 1
 
+    lx0, ly0 = (lift["ox"], lift["oy"]) if lift else (x0, y0)
+
     def lay_out(yaw: float) -> dict[str, Any]:
-        at = lambda u, v=0.0: _along(x0, y0, yaw, u, v)
-        plan = [("Miner Mk.1", "Build_MinerMk1_C", *at(0))]
+        at = lambda u, v=0.0: _along(lx0, ly0, yaw, u, v)
+        plan = [("Miner Mk.1", "Build_MinerMk1_C", x0, y0)]
         for (us, um, uq, vs), cls in zip(rows, classes):
             if us is not None:
                 plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", *at(us)))
@@ -673,7 +742,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # miner's base, so every belt port is at the same height (a foundation's top is its flat_z + 0.5 m).
     pad: list[tuple[float, float]] = []
     pad_top = z0 + 0.1
-    if keys and (keys[0][3] > PAD_STEEP or keys[0][2] > PAD_SPREAD) and "Foundation (1 m)" in unlocked_all(prog):
+    if not lift and keys and (keys[0][3] > PAD_STEEP or keys[0][2] > PAD_SPREAD) and "Foundation (1 m)" in unlocked_all(prog):
         pad = pad_cells([at(u, v) for u in (12.0, uc + 5) for v in (min(min(r[3]) for r in rows) - 9,
                                                                       max(max(r[3]) for r in rows) + 9)],
                         (x0, y0))
@@ -698,7 +767,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     extra = {"Iron Plate": plates, **({"Cable": cable} if cable else {})}
     if pad:
         extra["Concrete"] = extra.get("Concrete", 0) + PAD_CONCRETE * len(pad)
-    needs = check_can_build(call, [q for q, _, _, _ in plan] + [POLE_QUERY] * run_poles, mw, (x0, y0, z0),
+    needs = check_can_build(call, [q for q, _, _, _ in plan] + [POLE_QUERY] * run_poles + [LIFT_QUERY] * bool(lift), mw, (x0, y0, z0),
                             also_unlocked=(BELT_QUERY,) + (() if no_power else (POLE_QUERY, LINE_QUERY)),
                             extra_items=extra, prog=prog)
     if not grid and not no_power and prog.get("fairPlay"):
@@ -714,8 +783,10 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     #    (Under fair play a piece can still fail here for placement reasons, not cost.)
     def make_items(yaw: float, plan: list) -> tuple[list[dict[str, Any]], list[list[int]]]:
         def yaw_for(q: str) -> float:
+            if q == "Miner Mk.1" and lift:
+                return lift["yaw"]  # its output faces the lift
             return (yaw + ATTACHMENT_YAW) % 360 if q in SPLIT_MERGE else yaw
-        zq = lambda q: z0 if q == "Miner Mk.1" or not pad else pad_top + 0.2  # on the pad
+        zq = lambda q: z0 if q == "Miner Mk.1" else lift["z_top"] if lift else pad_top + 0.2 if pad else z0
         items = [{"query": q, "x": x, "y": y, "z": zq(q), **({"yaw": yaw_for(q)} if yaw_for(q) and "Pole" not in q else {})}
                  for q, _, x, y in plan]
         # In reach-sized chunks along the line, so a bot with a body can walk it (one chunk without one).
@@ -769,7 +840,11 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         return _err("can't place the line here (tried all four directions)", reasons=first_bad)
     # What stands near the site now, so the line's own pieces can be told apart afterwards (for rebuilds).
     reach = uc / 2 + 30.0 + (min(math.dist((grid["px"], grid["py"]), (cx, cy)), 110.0) if grid else 0.0)
-    before = snapshot(call, cx, cy, z0, reach)
+    reach = max(reach, math.dist((x0, y0), (cx, cy)) + 12.0)  # a lifted line's miner stands apart
+    zc = (z0 + lift["z_top"]) / 2 if lift else z0  # the middle height (a lifted line spans the cliff)
+    if lift:
+        reach += abs(lift["z_top"] - z0) / 2
+    before = snapshot(call, cx, cy, zc, reach)
     results = run_chunks(False)
     built = {"results": results, "failed": sum(1 for r in results if "built" not in r)}
     if built["failed"]:
@@ -780,7 +855,8 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
             call("todo", mode="remove", items=[{"query": "Cable", "amount": cable}])
 
     # 6. Find what we built and connect it.
-    st = call("get_machine_status", near_x=cx, near_y=cy, near_z=z0, radius_m=uc / 2 + 25, limit=60)
+    st = call("get_machine_status", near_x=cx, near_y=cy, near_z=zc,
+              radius_m=max(uc / 2 + 25, reach), limit=60)
     ms = st.get("machines", [])
     no_power = no_power or bool(st.get("noPower"))
     miner = _match(ms, "Build_MinerMk1_C", x0, y0)
@@ -798,6 +874,21 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
 
     belts = []
     src = miner
+    if lift:  # the lift goes up after the line (it needs nothing under it), then the ore rides it
+        lx, ly = _along(x0, y0, lift["yaw"], lift["u"], 0)
+        # A lift's bottom opening faces its local +x: turned 90 degrees back from the line, it faces the miner
+        # (at the line's own yaw it faced away and the belt had to U-turn: "too steep" / "invalid shape").
+        lr = call("build", query=LIFT_QUERY, x=lx, y=ly, z=lift["z_low"], yaw=(lift["yaw"] - 90) % 360,
+                  top_z=lift["z_top"] + 1.0)
+        if "error" in lr:
+            problems.append(f"lift: {lr.get('reasons') or lr['error']}")
+        else:
+            bz = float(lr.get("liftBaseZ", lr["at"]["z"]))
+            lx, ly = lr["at"]["x"], lr["at"]["y"]  # the game puts a lift a couple of metres off the asked spot
+            lifted = {"class": "Build_ConveyorLiftMk1_C", "x": lx, "y": ly, "z": bz, "connections": [
+                {"dir": "in", "cx": lx, "cy": ly, "cz": bz},
+                {"dir": "out", "cx": lx, "cy": ly, "cz": bz + float(lr.get("liftHeight", 0))}]}
+            src = lifted  # the miner's belt goes on after the top one (see below)
 
     def belt(a, b, a_out=0, b_in=0):  # walk to each belt first (a bot with a body)
         walker.near((a["x"] + b["x"]) / 2, (a["y"] + b["y"]) / 2, z0)
@@ -814,6 +905,10 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
                 belts.append(belt(m, mg, b_in=k))
             src = mg
     belts.append(belt(src, storage))
+    if src is not miner and lift and "lifted" in locals():
+        # Only now: a new lift's two openings are both free, and a belt aimed at the bottom one snapped to the top
+        # ("too long", "too steep"); with the top belted, the bottom is the only one left.
+        belts.append(belt(miner, lifted))
     problems += [f"belt: {why(b)}" for b in belts if "built" not in b]
 
     for row, prod in zip(stage_ms, chain):
@@ -836,7 +931,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
 
     # 8. Let it run, then check: working = making its stage's product with the output belted.
     wait(20 + 10 * (len(chain) - 1))  # later stages start once the first ones have filled the belts
-    check = summarize_area(call, {"x": cx, "y": cy, "z": z0, "radius_m": uc / 2 + 20})
+    check = summarize_area(call, {"x": cx, "y": cy, "z": zc, "radius_m": max(uc / 2 + 20, reach)})
     stuck = {p.split(":")[0] for p in check.get("problems", []) if "output not belted" in p}
     kinds = {SHORT[c] for c in classes}
     flowing = sum(1 for m in check.get("machines", []) if m.get("what") in kinds and m.get("making") in chain
@@ -852,7 +947,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         "expectedPerMin": counts[-1] * RECIPES[product][2][product], "machinesProducing": flowing,
         "storage": {"x": storage["x"], "y": storage["y"], "z": storage["z"], "holds": box.get("holds", {})},
         "claimStillHeld": claim_id, "problems": problems + check.get("problems", []),
-        "pieces": new_pieces(before, snapshot(call, cx, cy, z0, reach)),
+        "pieces": new_pieces(before, snapshot(call, cx, cy, zc, reach)),
         "direction": {"yaw": yaw, "ranked": yaws, "scores": [list(k) for k in keys], "pad": len(pad)},
     }
 
