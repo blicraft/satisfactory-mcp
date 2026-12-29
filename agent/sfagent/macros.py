@@ -44,6 +44,7 @@ MAX_PER_SPLITTER = 3
 # The real game's display name; mod builds before the fix default to "Conveyor Belt Mk1", which matches nothing.
 BELT_QUERY = "Conveyor Belt Mk.1"
 LIFT_QUERY = "Conveyor Lift Mk.1"
+HERE_M = 150.0  # "here": the node nearest the player, this close
 LIFT_MAX_M = 46.0  # a little under the game's limit for one lift
 SHORT = {"Build_MinerMk1_C": "miner", "Build_SmelterMk1_C": "smelter", "Build_ConstructorMk1_C": "constructor",
          "Build_StorageContainerMk1_C": "storage", "Build_ConveyorAttachmentSplitter_C": "splitter",
@@ -70,6 +71,7 @@ PAD_STEEP, PAD_SPREAD = 0.06, 1.5  # above either, the line goes on a flat found
 PAD_CONCRETE = 5  # about what a 1 m foundation costs
 STEEP_GENTLE = 0.25  # below this everywhere, directions are compared by total spread (the ground probe also hits
                      # buildings, so a few bumps are often an old machine, not the land)
+PAD_RISE_M = 3.5  # how far a pad may sit above the miner's base
 PAD_MAX_SPREAD = 8.0  # metres of ground height along a line that a pad (at most 3.5 m up) can still even out
 
 
@@ -180,6 +182,7 @@ def _remove_pad(call: Call, pad: list[tuple[float, float]], pad_top: float) -> N
     instances, so they go by position)."""
     for px, py in pad:
         call("lightweight_remove", x=px, y=py, z=pad_top - 0.5, radius_m=1.5)
+    # Note: removed foundations keep their collision until the save is reloaded (ground probes still hit them).
 
 
 def belt_plates(n: int) -> int:
@@ -636,6 +639,27 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     if feed:
         o = args["origin"]
         node = {"resource": resource, "x": float(o["x"]), "y": float(o["y"]), "z": float(o["z"]), "purity": None}
+    elif args.get("here"):
+        # "build a wire line here": the node nearest the player, even with Portable Miners on it; they're picked
+        # up first, like a player would (Steve: "if there's a portable miner on the copper node remove it and build").
+        me = call("get_player_state").get("positionMeters") or here  # "here" is where the player stands
+        mine = [n for n in call("get_resource_nodes", limit=1000).get("nodes", [])
+                if n.get("resource") == resource and n.get("kind", "node") == "node"
+                and math.dist((n["x"], n["y"]), (me["x"], me["y"])) <= HERE_M]
+        if not mine:
+            return _err(f"no {resource} node within {HERE_M:.0f} m of you")
+        node = min(mine, key=lambda n: math.dist((n["x"], n["y"]), (me["x"], me["y"])))
+        taken = call("find_buildables", name="Miner", near_x=node["x"], near_y=node["y"], near_z=node["z"], radius_m=4)
+        if taken.get("totalMatches"):
+            return _err(f"the nearest {resource} node ({round(node['x'])}, {round(node['y'])}) already has a Miner")
+        pm = [p for p in call("portable_miner", mode="list").get("portableMiners", [])
+              if math.dist((p["x"], p["y"]), (node["x"], node["y"])) < 6]
+        if pm:
+            r = call("portable_miner", mode="pickup", near_x=node["x"], near_y=node["y"])
+            if "error" in r:
+                return _err(f"couldn't pick up the Portable Miner on the node: {r['error']}")
+            got = ", ".join(f"{n} {i}" for i, n in (r.get("collected") or {}).items())
+            problems.append(f"picked up {r.get('pickedUp', 0)} Portable Miner(s) from the node" + (f" ({got} to you)" if got else ""))
     elif args.get("node_x") is not None and args.get("node_y") is not None:
         node = {"resource": resource, "x": float(args["node_x"]), "y": float(args["node_y"]),
                 "z": float(args.get("node_z", here["z"])), "purity": None}
@@ -778,16 +802,32 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # miner's base, so every belt port is at the same height (a foundation's top is its flat_z + 0.5 m).
     pad: list[tuple[float, float]] = []
     pad_top = z0 + 0.1
-    if not lift and keys and (keys[0][3] > PAD_STEEP or keys[0][2] > PAD_SPREAD) and "Foundation (1 m)" in unlocked_all(prog):
-        pad = pad_cells([at(u, v) for u in (12.0, uc + 5) for v in (min(min(r[3]) for r in rows) - 9,
-                                                                      max(max(r[3]) for r in rows) + 9)],
-                        (x0, y0))
-        # The pad's top at the highest ground under it (a buried foundation is refused), at most 3.5 m above the
-        # miner's base so the first belt can still climb onto it.
-        highs = [call("get_ground_z", x=cx_, y=cy_).get("groundZ_m") for cx_, cy_ in pad]
-        highs = [h for h in highs if h is not None]
-        if highs:
-            pad_top = min(max(z0 + 0.1, max(highs)), z0 + 3.5)
+    # A steady gentle slope more than a pad can level (it rises at most 3.5 m): follow the ground instead; each short
+    # belt then climbs a little (Dec 29: a 10 m slope south of Steve's copper node got a pad 3.5 m up, the machines
+    # stood on the ground above it and the first and last belts were too steep).
+    follow = bool(keys) and keys[0][2] > PAD_RISE_M and keys[0][3] <= STEEP_MAX
+    if follow:
+        problems.append(f"followed the slope ({keys[0][2]:.0f} m along the line, too much for a level pad)")
+    if not lift and not follow and keys and (keys[0][3] > PAD_STEEP or keys[0][2] > PAD_SPREAD)             and "Foundation (1 m)" in unlocked_all(prog):
+        def pad_for(at_):
+            cells = pad_cells([at_(u, v) for u in (12.0, uc + 5) for v in (min(min(r[3]) for r in rows) - 9,
+                                                                            max(max(r[3]) for r in rows) + 9)], (x0, y0))
+            # The pad's top at the highest ground under it (a buried foundation is refused), at most 3.5 m above
+            # the miner's base.
+            hs = [h for h in (call("get_ground_z", x=cx_, y=cy_).get("groundZ_m") for cx_, cy_ in cells) if h is not None]
+            return cells, (min(max(z0 + 0.1, max(hs)), z0 + PAD_RISE_M) if hs else z0 + 0.1)
+        pad, pad_top = pad_for(at)
+        # Up onto the pad: the first belt must not climb more than a belt can, so leave it room.
+        need = (pad_top - z0) / STEEP_MAX - 5.0
+        if need > 0:
+            extra = min(12.0, need)
+            rows = [(None if a_ is None else a_ + extra, b_ + extra, None if c_ is None else c_ + extra, vs)
+                    for a_, b_, c_, vs in rows]
+            uc += extra
+            L = lay_out(yaws[0])
+            yaw, at, plan, (cx, cy), pole_spots = L["yaw"], L["at"], L["plan"], L["center"], L["pole_spots"]
+            grid, max_m, run_poles, cable = L["grid"], L["max_m"], L["run_poles"], L["cable"]
+            pad, pad_top = pad_for(at)
 
     # 3. A bot claims the site and walks there.
     claim_id = None
@@ -948,7 +988,20 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
                     belts.append(belt(m, mg, b_in=k))
             src = mg
     if not split_end:
-        belts.append(belt(src, storage))
+        last = belt(src, storage)
+        o = _conn(src, "out") if isinstance(src, dict) else None
+        if "built" not in last and "steep" in why(last).lower() and o and storage:
+            # On a slope the box can stand metres above what feeds it, 4 m away: put it level with that belt, sunk a
+            # little into the ground (Steve's copper wire line, Dec 29).
+            call("dismantle", x=storage["x"], y=storage["y"], z=storage["z"], radius_m=2, name="StorageContainer")
+            fz = float(o["cz"]) - 1.0
+            nb = call("build", query="Storage Container", x=storage["x"], y=storage["y"], z=fz, yaw=yaw, flat_z=fz)
+            if "built" in nb:
+                again = call("get_machine_status", near_x=storage["x"], near_y=storage["y"], near_z=fz, radius_m=4)
+                storage = _match(again.get("machines", []), "Build_StorageContainerMk1_C", storage["x"], storage["y"]) or storage
+                boxes[0] = storage
+                last = belt(src, storage)
+        belts.append(last)
     if src is not miner and lift and "lifted" in locals():
         # Only now: a new lift's two openings are both free, and a belt aimed at the bottom one snapped to the top
         # ("too long", "too steep"); with the top belted, the bottom is the only one left.

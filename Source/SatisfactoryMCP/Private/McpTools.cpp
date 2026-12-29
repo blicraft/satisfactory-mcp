@@ -3798,9 +3798,45 @@ namespace
 				J->SetObjectField(TEXT("collected"), G);
 				if (bFull) J->SetStringField(TEXT("note"), TEXT("player inventory full, some left in the miners"));
 			}
+			else if (Mode == TEXT("pickup"))
+			{
+				// Pick up the portable miners at a spot (within 6 m of near_x/near_y), like the player does: what they
+				// hold and the Portable Miner itself go to the player's inventory. Frees the node for a real Miner.
+				if (!bSpot) { Result = TEXT("{\"error\":\"pickup needs near_x and near_y\"}"); return; }
+				const FVector Spot(NX * 100.0, NY * 100.0, 0);
+				TArray<FString> NearNames;
+				TSubclassOf<UFGItemDescriptor> PM = FindItemDescriptor(TEXT("Portable Miner"), NearNames);
+				int32 Picked = 0;
+				TMap<FString, int32> Got;
+				for (int32 k = Near.Num() - 1; k >= 0; --k)
+				{
+					AFGPortableMiner* M = Near[k];
+					if (FVector::Dist2D(M->GetActorLocation(), Spot) > 600.0) continue;
+					if (UFGInventoryComponent* O = M->GetOutputInventory())
+					{
+						TArray<FInventoryStack> St;
+						O->GetInventoryStacks(St);
+						if (!Inv->HasEnoughSpaceForStacks(St)) { Result = TEXT("{\"error\":\"the player's inventory has no room for what the portable miner holds\"}"); return; }
+						for (const FInventoryStack& S : St)
+						{
+							const int32 A = Inv->AddStack(S, true);
+							Got.FindOrAdd(ItemName(S.Item.GetItemClass())) += A;
+						}
+						O->Empty();
+					}
+					if (PM) Inv->AddStack(FInventoryStack(1, PM), true);
+					M->Destroy();
+					Near.RemoveAt(k);
+					++Picked;
+				}
+				TSharedRef<FJsonObject> G = MakeShared<FJsonObject>();
+				for (const TPair<FString, int32>& KV : Got) G->SetNumberField(KV.Key, KV.Value);
+				J->SetNumberField(TEXT("pickedUp"), Picked);
+				J->SetObjectField(TEXT("collected"), G);
+			}
 			else if (Mode != TEXT("list"))
 			{
-				Result = TEXT("{\"error\":\"mode must be place, collect or list\"}");
+				Result = TEXT("{\"error\":\"mode must be place, collect, pickup or list\"}");
 				return;
 			}
 			TArray<TSharedPtr<FJsonValue>> L;
@@ -4832,7 +4868,7 @@ FString FMcpTools::GetToolsListJson()
 	static const TCHAR* ToolsJsonB2 = LR"json(
 	{"name":"list_storages","description":"Storage containers (and other storages): class, location in meters, items held. Args: near_x/near_y/near_z + radius_m (default 200) to look near a point, include_empty (default false), limit (default 25, max 200).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"include_empty":{"type":"boolean"},"limit":{"type":"integer"}}}},
 	{"name":"stash","description":"Put the player's inventory (not equipment or hand slots) into storage containers within radius_m (default 30, max 300) of near_x/near_y/near_z (meters; default the player), like moving stacks across by hand: containers already holding an item first, then the nearest. keep: item names to keep. Returns moved and left (didn't fit) per item, storagesUsed. take: [{item, count}] instead moves items the other way, from those containers (nearest first) into the player's inventory; returns taken and short.","inputSchema":{"type":"object","properties":{"take":{"type":"array","items":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"}}}},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"keep":{"type":"array","items":{"type":"string"}}}}},
-	{"name":"portable_miner","description":"Portable Miners near the player (within 300 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), list (default). Returns portableMiners: resource, x, y, holds, producing.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["place","collect","list"]},"resource":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
+	{"name":"portable_miner","description":"Portable Miners near the player (within 300 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), pickup (pick up the portable miners within 6 m of near_x/near_y: their ore and the Portable Miner go to the player, freeing the node), list (default). Returns portableMiners: resource, x, y, holds, producing.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["place","collect","pickup","list"]},"resource":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
 	{"name":"load_game","description":"Open a save by its file name (without .sav), from the main menu or in game, like the game's Load. The world reloads right after; poll get_game_info until mapName is not the menu. Args: name.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
 	{"name":"save_game","description":"Save the running game to a named save file, like the game's own Save. Used before closing the game. Args: name (letters, digits, space, _ or -), or status=true to ask whether the save is still being written (pending).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"boolean"}}}},
 	{"name":"notify_player","description":"Tell the player something in game: a pop-up the player closes with OK, and/or a chat line. Use when a job is blocked and the player must act (unlock something, bring materials, add power). Args: message (required), title, sender (chat name), popup (default true), chat (default true).","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"title":{"type":"string"},"sender":{"type":"string"},"popup":{"type":"boolean"},"chat":{"type":"boolean"}},"required":["message"]}},

@@ -848,7 +848,7 @@
  },
  {
   "name": "portable_miner",
-  "description": "Portable Miners near the player (within 300 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), list (default). Returns portableMiners: resource, x, y, holds, producing.",
+  "description": "Portable Miners near the player (within 300 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), pickup (pick up the portable miners within 6 m of near_x/near_y: their ore and the Portable Miner go to the player, freeing the node), list (default). Returns portableMiners: resource, x, y, holds, producing.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -857,6 +857,7 @@
      "enum": [
       "place",
       "collect",
+      "pickup",
       "list"
      ]
     },

@@ -145,6 +145,9 @@ starter project.
   carries 60/min: a last stage making more gets a container per machine. Base screw setup: Pure iron node -> lift
   up a 28 m cliff -> splitter -> two 1-2-3 lines (240 Screws/min at the Mk.1 belt limit). A hand-mining deposit
   can share a node's spot (skip kind=deposit). Never dismantle by a broad filter: belts are found by their start point.
+  Removed lightweight foundations keep their collision until the save is reloaded (ground probes still hit them).
+  "A line here" = the node nearest the player (150 m), picking up Portable Miners on it (mod portable_miner pickup).
+  Gentle slopes over 3.5 m: the line follows the ground (no pad); a too-steep last belt rebuilds the box level.
 
 ## Next stages, in order
 

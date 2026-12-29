@@ -1000,8 +1000,19 @@ class FakeWorld:
                     self.inventory[pm["resource"]] = self.inventory.get(pm["resource"], 0) + pm["holds"]
                     pm["holds"], pm["since"] = 0, now
             out["collected"] = got
+        elif mode == "pickup":  # like the mod: what they hold and the miners themselves go to the player
+            spot = (float(a["near_x"]), float(a["near_y"]))
+            got, picked = {}, 0
+            for pm in [p for p in self.portables if self._near_player(p["x"], p["y"]) and math.dist((p["x"], p["y"]), spot) <= 6]:
+                if pm["holds"]:
+                    got[pm["resource"]] = got.get(pm["resource"], 0) + pm["holds"]
+                    self.inventory[pm["resource"]] = self.inventory.get(pm["resource"], 0) + pm["holds"]
+                self.inventory["Portable Miner"] = self.inventory.get("Portable Miner", 0) + 1
+                self.portables.remove(pm)
+                picked += 1
+            out.update(pickedUp=picked, collected=got)
         elif mode != "list":
-            return {"error": "mode must be place, collect or list"}
+            return {"error": "mode must be place, collect, pickup or list"}
         out["portableMiners"] = [{k: pm[k] for k in ("resource", "x", "y", "holds")} | {"producing": pm["holds"] < 100}
                                  for pm in self.portables if self._near_player(pm["x"], pm["y"])]
         return out

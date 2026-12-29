@@ -224,7 +224,8 @@ class Crew:
         b = BUILD_LINE_RE.match(text.strip())
         product = line_product(b.group(1)) if b else None
         if product:
-            order.line = {"product": product, **({"machines": int(b.group(2))} if b.group(2) else {})}
+            order.line = {"product": product, **({"machines": int(b.group(2))} if b.group(2) else {}),
+                          **({"here": True} if re.search(r"\b(?:here|near me|nearby|close by|by me)\b", text, re.I) else {})}
         self._assign(order)
         return order
 

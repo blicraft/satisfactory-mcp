@@ -231,3 +231,24 @@ def test_line_order_with_here_skips_the_model():
     for t in ("build a wire line here", "build a wire line over here please", "make a screw line near me",
               "put a wire line here", "place a copper ingot line", "add another screw line", "set up a cable line"):
         assert BUILD_LINE_RE.match(t), t
+
+
+def test_a_line_here_uses_the_nearest_node_and_picks_up_its_portable_miner():
+    # Real chat (Dec 29): "rusty put a wire line here" next to a Pure copper node with two Portable Miners on it
+    # went 1 km away; Steve: "if there's a portable miner on the copper node remove it and build".
+    import math
+    w, router = setup()
+    crew = Crew(router, {"Rusty": ScriptedChat([])})
+    crew.ensure_bots()
+    node = next(n for n in w.nodes if n["resource"] == "Copper Ore")
+    w.player = (node["x"] + 20, node["y"], 10.0)
+    w.portables.append({"resource": "Copper Ore", "x": node["x"], "y": node["y"], "holds": 40, "since": w.now()})
+    before = w.inventory.get("Portable Miner", 0)
+    w.say("Steve", "rusty put a copper ingot line here")
+    crew.poll()
+    [r] = crew.run_pending()
+    text = " ".join(m["text"] for m in w.chat if m["sender"] == "Rusty")
+    assert r.usage == {"line": 1} and "picked up 1 Portable Miner" in text, text
+    miners = [t for t in w.things if t.kind.cls == "Build_MinerMk1_C"]
+    assert miners and math.dist(miners[0].pos[:2], (node["x"], node["y"])) < 1 and not w.portables
+    assert w.inventory.get("Portable Miner", 0) == before + 1
