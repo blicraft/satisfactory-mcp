@@ -430,12 +430,13 @@ class Crew:
                                steps=[advisor.Step("walls along the long sides of the floor", "walls",
                                                    {"x": float(at.group(1)), "y": float(at.group(2))} if at else {})]))
             return True
-        ex = extend.EXPAND_RE.search(t)
+        at = re.search(r"\s+at\s*\(?\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*\)?\s*$", t)
+        ex = extend.EXPAND_RE.search(t[:at.start()] if at else t)
         target = (line_product(ex.group(1)) or assembly.product_for("build " + ex.group(1))) if ex else None
         if target:  # "expand this wire line into a cable line": a machine after the line's box, no model
             self._assign(Order(bot, f"add {target} after the line by you", m["sender"], m["id"],
                                steps=[advisor.Step(f"add a machine making {target} after the line's box", "extend_line",
-                                                   {"product": target})]))
+                                                   {"product": target, **({"near": [float(at.group(1)), float(at.group(2))]} if at else {})})]))
             return True
         part = assembly.product_for(t)
         if part:  # "build reinforced plates here": an Assembler cell next to the player, no model
@@ -514,7 +515,7 @@ class Crew:
                                             "build_line": self._line_job(w.name, agent._wait, agent._game_json),
                                             "put_away": lambda args, c=agent._game_json: storage.put_away(c, args.get("keep")),
                                             "assembler_cell": lambda args, c=agent._game_json: assembly.build_cell(c, args["product"]),
-                                            "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"]),
+                                            "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"], tuple(args["near"]) if args.get("near") else None),
                                             "walls": lambda args, c=agent._game_json: extend.walls(
                                                 c, *((args["x"], args["y"]) if "x" in args else (lambda p: (p["x"], p["y"]))(
                                                     c("get_player_state").get("positionMeters") or {"x": 0, "y": 0})))})

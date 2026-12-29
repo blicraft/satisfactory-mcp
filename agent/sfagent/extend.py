@@ -162,11 +162,15 @@ def walls(call: Call, x: float, y: float, radius_m: float = 80.0) -> dict[str, A
     return {"report": f"Built {n} walls along the long sides of the floor ({len(level)} foundations); the ends stay open for the belts."}
 
 
-def extend(call: Call, target: str) -> dict[str, Any]:
-    """Returns {"report": text} or {"error": text}."""
+def extend(call: Call, target: str, near: tuple[float, float] | None = None) -> dict[str, Any]:
+    """Returns {"report": text} or {"error": text}. near: the line to build onto ("... at (x, y)"), else the player."""
     from .assembly import ASSEMBLER
+    spot = None
+    if near:
+        g = call("get_ground_z", x=near[0], y=near[1]).get("groundZ_m", 0.0)
+        spot = {"x": near[0], "y": near[1], "z": g}
     if target in ASSEMBLER:
-        me = call("get_player_state").get("positionMeters")
+        me = spot or call("get_player_state").get("positionMeters")
         if not me:
             return {"error": "I can't see where you are"}
         ins, _ = ASSEMBLER[target]
@@ -189,7 +193,7 @@ def extend(call: Call, target: str) -> dict[str, Any]:
         return {"error": f"{target} takes more than one input"}
     (src_item, need), = ins.items()
     src_game = _game_item(src_item)
-    me = call("get_player_state").get("positionMeters")
+    me = spot or call("get_player_state").get("positionMeters")
     if not me:
         return {"error": "I can't see where you are"}
     # The container nearest the player that holds the input and has a free output.
