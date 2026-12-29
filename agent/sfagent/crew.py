@@ -41,7 +41,8 @@ BUILD_PATTERN_RE = re.compile(r"^build (?:the |a |an |another )?(.+?)(?: again)?
 # "build an iron ingot line", "make a concrete line with 2 machines": straight to the macro, no model.
 BUILD_LINE_RE = re.compile(r"^(?:please |can you |could you |let'?s |lets )?(?:i need(?: to (?:build|make|set up))?|we need(?: to (?:build|make))?|"
                            r"build|make|set up|put down)(?: me| us)? (?:an? |and |another |the |one |some )?"
-                           r"([a-z]+(?: [a-z]+)?) (?:production )?(?:line|setup)(?: with (\d+) \w+)?(?: please)?[.!?]?$", re.I)
+                           r"([a-z]+(?: [a-z]+)?) (?:production )?(?:line|setup)(?: with (\d+) \w+)?"
+                           r"(?: (?:over )?here| near me| nearby| close by| by me)?(?: please)?[.!?]?$", re.I)
 REBUILD_RE = re.compile(r"^(?:please |can you |could you )?(?:re-?build|redo|rebuild)(?: that| the| my| this| your| our)?"
                         r"(?: ([a-z]+(?: [a-z]+)?))?(?: line| setup| one| it)?(?: with (\d+) \w+)?(?: please)?[.!?]?$", re.I)
 
@@ -459,6 +460,14 @@ class Crew:
                     summary = (f"Built {a} {r['product']} line on the {r['node'].get('purity') or ''} {r['node']['resource']} node "
                                f"({stages}, about {r['expectedPerMin']:.0f}/min): {working}.{extra} "
                                f"Say \"{w.name}, rebuild that line\" any time.")
+                    # "here" can't always be here: say so when the nearest free node is a walk away (Steve asked for
+                    # a wire line "here" and got one 1 km off with no word why).
+                    me = self._call("get_player_state").get("positionMeters")
+                    if me and r["node"].get("x") is not None:
+                        d = math.dist((me["x"], me["y"]), (r["node"]["x"], r["node"]["y"]))
+                        if d > 150:
+                            summary += (f" It's {d:.0f} m from you at ({round(r['node']['x'])}, {round(r['node']['y'])}): "
+                                        f"that was the nearest free {r['node']['resource']} node that takes a miner.")
                     result = AgentResult(True, r["machinesProducing"] == r["machines"], summary, 0, 0, {"line": 1})
             elif slab:  # slab mode: deterministic, no model call
                 p = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
