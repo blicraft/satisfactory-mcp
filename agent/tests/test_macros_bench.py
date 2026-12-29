@@ -59,8 +59,8 @@ def test_line_macro_respects_node_limits_and_unknowns():
     call = game_call(router)
     r = build_production_line(call, w.advance, {"product": "Concrete"})
     assert r["machines"] == 1 and r["machinesProducing"] == 1  # impure limestone feeds one constructor
-    r = build_production_line(call, w.advance, {"product": "Iron Plate"})
-    assert "error" in r and "Build a Iron Ingot line first" in r["error"]
+    r = build_production_line(call, w.advance, {"product": "Iron Plate"})  # chains back to the ore now
+    assert [st["makes"] for st in r["stages"]] == ["Iron Ingot", "Iron Plate"] and r["machinesProducing"] == r["machines"], r
     r = build_production_line(call, w.advance, {"product": "Unobtainium"})
     assert "unknown product" in r["error"]
 

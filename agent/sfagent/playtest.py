@@ -34,6 +34,7 @@ class Playtest:
     folder: Path
     screenshot: Callable[[str], str | None] | None = None  # name -> saved file, or None
     settle: Callable[[float], None] = time.sleep
+    product: str = "iron ingot"  # the line it asks Rusty for (e.g. "screw")
     findings: list[str] = field(default_factory=list)
     log: list[str] = field(default_factory=list)
     shots: list[str] = field(default_factory=list)
@@ -71,6 +72,9 @@ class Playtest:
                 self.find(f'"{text}": a reply that does not say what is needed: {t[:160]}')
         return said
 
+    def _a(self) -> str:
+        return "an" if self.product[:1].lower() in "aeiou" else "a"
+
     def find(self, what: str) -> None:
         self.findings.append(what)
 
@@ -93,7 +97,8 @@ class Playtest:
         ys = [p["y"] for p in pieces if "PowerPole" not in p["cls"]]
         if xs:
             short, long_ = sorted((max(xs) - min(xs), max(ys) - min(ys)))  # the line may run any of 4 ways
-            if short > 22 or long_ > 45:
+            stages = max(1, len(built.get("stages") or [1]))
+            if short > 22 + 2 * (stages - 1) or long_ > 20 + 25 * stages:  # ~45 m a stage-1 line, ~95 m for screws
                 self.find(f"{label}: spread over {long_:.0f} x {short:.0f} m (expected a tight line)")
         solid = [p for p in pieces if not any(k in p["cls"] for k in ("Belt", "PowerPole", "Attachment"))]
         for i, a in enumerate(solid):
@@ -101,7 +106,9 @@ class Playtest:
                 if math.dist((a["x"], a["y"]), (b["x"], b["y"])) < 4:
                     self.find(f"{label}: {a['cls']} and {b['cls']} overlap (under 4 m apart)")
         for tries in range(10):
-            st = self.call("get_machine_status", near_x=n["x"], near_y=n["y"] + 20, near_z=n["z"], radius_m=35, limit=30)
+            mx, my = sum(p["x"] for p in pieces) / len(pieces), sum(p["y"] for p in pieces) / len(pieces)
+            rad = max(math.dist((p["x"], p["y"]), (mx, my)) for p in pieces) + 5
+            st = self.call("get_machine_status", near_x=mx, near_y=my, near_z=n["z"], radius_m=rad, limit=60)
             ms = [m for m in st.get("machines", []) if any(abs(m["x"] - p["x"]) < 1 and abs(m["y"] - p["y"]) < 1 for p in pieces)]
             working = [m for m in ms if "Miner" not in m["class"] and "Storage" not in m["class"] and m.get("producing")]
             want = built.get("machines", 1)
@@ -148,7 +155,7 @@ class Playtest:
 
         # 4. Build a line without the model.
         before = {ln["id"] for ln in self.crew.lines.all()}
-        said = self.order("Rusty, build an iron ingot line")
+        said = self.order(f"Rusty, build {self._a()} {self.product} line")
         line = next((ln for ln in self.crew.lines.all() if ln["id"] not in before), None)
         if not line and any("can't build it yet" in t for t in said):
             # Like a player would: ask what to do, agree, and try again (the whole advise-then-help loop).
@@ -157,13 +164,13 @@ class Playtest:
                 done = self.order("Rusty, do it", max_replies=12)
                 if not any("All done" in t for t in done):
                     self.find("the advisor's plan did not finish: " + (done[-1][:160] if done else "no reply"))
-                said = self.order("Rusty, build an iron ingot line")
+                said = self.order(f"Rusty, build {self._a()} {self.product} line")
                 line = next((ln for ln in self.crew.lines.all() if ln["id"] not in before), None)
         if line:
-            self.check_line("new iron ingot line", line)
+            self.check_line(f"new {self.product} line", line)
             self.shot("built_line")
         elif not any("blocked" in t.lower() or "can't build" in t.lower() for t in said):
-            self.find("build an iron ingot line: no line and no reason given")
+            self.find(f"build {self._a()} {self.product} line: no line and no reason given")
         else:
             todo = self.call("todo", mode="list")
             self.log.append(f"  (blocked; To Do list: {todo.get('list')})")

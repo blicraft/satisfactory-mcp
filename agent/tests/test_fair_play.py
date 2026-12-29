@@ -204,3 +204,10 @@ def test_a_line_turns_away_from_a_slope():
     yaw = _flattest_yaw(lambda t, **a: ground(t, **a), 0, 0, [0, 8, 12, 16, 23, 27], [0])
     assert yaw != 0.0 and _along(0, 0, yaw, 27)[1] <= 0.5  # it runs anywhere but up the slope
     assert [round(c, 6) for c in _along(0, 0, 90, 10)] == [-10, 0]  # yaw 90: items flow west, like the game
+
+
+def test_a_line_turns_away_from_buildings():
+    from sfagent.macros import _flattest_yaw
+    flat = lambda t, **a: {"groundZ_m": 0.0}
+    base = [(0.0, 20.0), (0.0, 40.0)]  # buildings to the north
+    assert _flattest_yaw(flat, 0, 0, [0, 8, 16, 27], [0], base) != 0.0

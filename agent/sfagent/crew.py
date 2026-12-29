@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from . import advisor
 from .gamedata import RAW_RESOURCES, RECIPES
-from .lines import LOCAL_M, LineBook, rebuild_line, refund_text, still_there
+from .lines import LineBook, own_pieces, rebuild_line, refund_text, still_there
 from .macros import build_production_line, needs_short, where
 from .llm import ChatModel
 from .loop import Agent, AgentResult
@@ -39,17 +39,21 @@ SLAB_RE = re.compile(r"^(?:slab mode|foundation mode|(?:lay|build) (?:some |a fe
                      r"(?:[,:]?\s*(\d+))?(?:\s*slabs)?[.!]?$", re.I)
 BUILD_PATTERN_RE = re.compile(r"^build (?:the |a |an |another )?(.+?)(?: again)?[.!]?$", re.I)
 # "build an iron ingot line", "make a concrete line with 2 machines": straight to the macro, no model.
-BUILD_LINE_RE = re.compile(r"^(?:please |can you |could you )?(?:build|make|set up|put down)(?: me| us)? (?:an? |another |the |one )?"
+BUILD_LINE_RE = re.compile(r"^(?:please |can you |could you |let'?s |lets )?(?:i need(?: to (?:build|make|set up))?|we need(?: to (?:build|make))?|"
+                           r"build|make|set up|put down)(?: me| us)? (?:an? |and |another |the |one |some )?"
                            r"([a-z]+(?: [a-z]+)?) (?:production )?(?:line|setup)(?: with (\d+) \w+)?(?: please)?[.!?]?$", re.I)
 REBUILD_RE = re.compile(r"^(?:please |can you |could you )?(?:re-?build|redo|rebuild)(?: that| the| my| this| your| our)?"
                         r"(?: ([a-z]+(?: [a-z]+)?))?(?: line| setup| one| it)?(?: with (\d+) \w+)?(?: please)?[.!?]?$", re.I)
 
 
 def line_product(name: str) -> str | None:
-    """'iron ingot' / 'iron' / 'concrete' -> a product a line can make straight from a node."""
+    """'iron ingot' / 'iron' / 'screw' / 'screws' / 'rod' -> a product a line can make from a node (chained)."""
+    from .macros import chain_for
     n = name.strip().title()
-    ok = [p for p, r in RECIPES.items() if set(r[1]) <= RAW_RESOURCES]
-    return n if n in ok else next((p for p in ok if p.split()[0] == n), None)
+    n = {"Screws": "Screw", "Rods": "Iron Rod", "Rod": "Iron Rod", "Plates": "Iron Plate", "Plate": "Iron Plate",
+         "Iron Rods": "Iron Rod", "Iron Plates": "Iron Plate", "Ingot": "Iron Ingot", "Ingots": "Iron Ingot"}.get(n, n)
+    ok = [p for p in RECIPES if chain_for(p)]
+    return n if n in ok else next((p for p in ok if p.split()[0] == n and p.endswith("Ingot")), None)
 
 
 @dataclass
@@ -238,10 +242,8 @@ class Crew:
             return True
         # Only take apart a line that is still the way it was built: every machine, belt and box where it was
         # left (Steve's save once came back from an older save and a rebuild took a different line half apart).
-        n0 = line["node"]
-        solid = lambda ps: {(p["cls"], round(p["x"]), round(p["y"])) for p in ps if "PowerLine" not in p["cls"]
-                            and math.dist((p["x"], p["y"]), (n0["x"], n0["y"])) <= LOCAL_M}
-        gone = solid(line["pieces"]) - solid(standing)
+        solid = lambda ps: {(p["cls"], round(p["x"]), round(p["y"])) for p in ps if "PowerLine" not in p["cls"]}
+        gone = solid(own_pieces(line)) - solid(standing)
         if gone:
             self.say(bot, f"The {line['product']} line here doesn't match what I built ({len(gone)} of its pieces "
                           f"aren't where I left them), so I won't take it apart. Say \"{bot}, build a "
@@ -402,9 +404,10 @@ class Crew:
                         self.lines.add(r, bot=w.name)
                     extra = f" Problems: {'; '.join(r['problems'][:4])}." if r.get("problems") else ""
                     a = "an" if r["product"][0] in "AEIOU" else "a"
-                    summary = (f"Built {a} {r['product']} line on the {r['node'].get('purity') or ''} {r['node']['resource']} node: "
-                               f"{r['machinesProducing']} of {r['machines']} machines producing.{extra} "
-                               f"Say \"{w.name}, rebuild that line\" any time.")
+                    stages = " -> ".join(f"{st['machines']} {st['makes']}" for st in r.get("stages", []))
+                    summary = (f"Built {a} {r['product']} line on the {r['node'].get('purity') or ''} {r['node']['resource']} node "
+                               f"({stages}, about {r['expectedPerMin']:.0f}/min): {r['machinesProducing']} of {r['machines']} "
+                               f"machines working.{extra} Say \"{w.name}, rebuild that line\" any time.")
                     result = AgentResult(True, r["machinesProducing"] == r["machines"], summary, 0, 0, {"line": 1})
             elif slab:  # slab mode: deterministic, no model call
                 p = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})

@@ -29,7 +29,7 @@ HAND_MINE_S = 1.0
 HAND = {
     "Iron Plate": ({"Iron Ingot": 3}, 2, 6.0),
     "Iron Rod": ({"Iron Ingot": 1}, 1, 4.0),
-    "Screw": ({"Iron Rod": 1}, 4, 4.0),
+    "Screws": ({"Iron Rod": 1}, 4, 4.0),  # the game's name for the item
     "Wire": ({"Copper Ingot": 1}, 2, 4.0),
     "Cable": ({"Wire": 2}, 1, 4.0),
     "Concrete": ({"Limestone": 3}, 1, 4.0),

@@ -1,6 +1,6 @@
 """Playtest against the real game (used by scripts/dev_cycle.ps1 -Playtest; see sfagent/playtest.py).
 
-  python scripts/playtest.py TOKEN_FILE OUT_DIR [RESTORE_SAVE]
+  python scripts/playtest.py TOKEN_FILE OUT_DIR [RESTORE_SAVE] [PRODUCT]   (PRODUCT default "iron ingot")
 
 Plays the player's side with Rusty in the loaded save, writes OUT_DIR/playtest_report.txt and screenshots,
 then loads RESTORE_SAVE again so nothing the playtest built stays in Steve's world (the dev cycle saves it
@@ -71,12 +71,13 @@ def main() -> int:
     out = Path(sys.argv[2])
     out.mkdir(parents=True, exist_ok=True)
     restore_name = sys.argv[3] if len(sys.argv) > 3 else None
+    product = sys.argv[4] if len(sys.argv) > 4 else "iron ingot"
     if not healthy():
         print(json.dumps({"ok": False, "error": "mod not reachable"}))
         return 2
     _, call = connect(token)
     router = ToolRouter([McpServer("game", HttpTransport(URL + "/mcp", token)).connect()])
-    result = Playtest(router, call, out / "state", screenshot=screenshot(out)).run()
+    result = Playtest(router, call, out / "state", screenshot=screenshot(out), product=product).run()
     report = out / "playtest_report.txt"
     lines = [f"Playtest {time.strftime('%Y-%m-%d %H:%M')}: {'CLEAN' if result['ok'] else f'{len(result['findings'])} findings'}", ""]
     lines += [f"- {f}" for f in result["findings"]] or ["- no findings"]

@@ -50,7 +50,8 @@ class LineBook:
         lines = self.all()
         # Ids are never reused (a rebuilt line gets a new one): milliseconds, bumped past any clash.
         line = {"id": max([int(time.time() * 1000)] + [ln["id"] + 1 for ln in lines]), "save": save, "product": result["product"],
-                "node": result["node"], "machines": result["machines"], "pieces": result["pieces"],
+                "node": result["node"], "machines": result["machines"], "stages": result.get("stages"),
+                "pieces": result["pieces"],
                 "builtBy": bot, "at": time.strftime("%Y-%m-%d %H:%M")}
         self._write(lines + [line])
         return line
@@ -72,13 +73,25 @@ class LineBook:
 LOCAL_M = 50.0  # the line itself: a rebuild leaves the power run out to the grid standing, and reuses it
 
 
+def own_pieces(line: dict[str, Any]) -> list[dict[str, Any]]:
+    """The line itself: every machine, belt and box, plus the poles and wires right beside them. The power run
+    out to the grid (poles and wires farther off) stays standing in a rebuild and feeds the new line."""
+    solid = [p for p in line["pieces"] if "PowerPole" not in p["cls"] and "PowerLine" not in p["cls"]]
+    near = lambda p: any(math.dist((p["x"], p["y"]), (q["x"], q["y"])) <= 25 for q in solid)
+    return solid + [p for p in line["pieces"] if p not in solid and near(p)]
+
+
 def still_there(call: Call, line: dict[str, Any]) -> list[dict[str, Any]]:
-    """The line's own pieces (within 50 m of its node) that are still standing (the player may have taken some down)."""
-    n = line["node"]
-    here = snapshot(call, n["x"], n["y"], n["z"], LOCAL_M + 5)
+    """The line's own pieces that are still standing (the player may have taken some down)."""
+    own = own_pieces(line)
+    if not own:
+        return []
+    cx = sum(p["x"] for p in own) / len(own)
+    cy = sum(p["y"] for p in own) / len(own)
+    reach = max(math.dist((p["x"], p["y"]), (cx, cy)) for p in own) + 5
+    here = snapshot(call, cx, cy, line["node"]["z"], reach)
     have = {(b["cls"], round(b["x"]), round(b["y"])) for b in here}
-    return [p for p in line["pieces"] if (p["cls"], round(p["x"]), round(p["y"])) in have
-            and math.dist((p["x"], p["y"]), (n["x"], n["y"])) <= LOCAL_M]
+    return [p for p in own if (p["cls"], round(p["x"]), round(p["y"])) in have]
 
 
 def take_down(call: Call, pieces: list[dict[str, Any]], wait: Wait | None = None, bot: str | None = None) -> dict[str, Any]:

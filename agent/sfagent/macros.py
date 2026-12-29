@@ -54,23 +54,26 @@ def _along(x0: float, y0: float, yaw: float, u: float, v: float = 0.0) -> tuple[
     return x0 + v * math.cos(r) - u * math.sin(r), y0 + v * math.sin(r) + u * math.cos(r)
 
 
-def _flattest_yaw(call: Call, x0: float, y0: float, us: list[float], vs: list[float]) -> float:
-    """The direction (0, 90, 180 or 270) where the line's ground is flattest: least rise between neighbouring
-    spots along it, then least total spread. Without ground heights (an older mod), 0."""
+def _flattest_yaw(call: Call, x0: float, y0: float, us: list[float], vs: list[float],
+                  obstacles: list[tuple[float, float]] | None = None) -> float:
+    """The direction (0, 90, 180 or 270) that is clear of existing buildings, then flattest: least rise between
+    neighbouring spots along it, then least total spread. Without ground heights (an older mod), 0."""
     best, best_key = 0.0, None
     for yaw in (0.0, 90.0, 180.0, 270.0):
+        spots = [_along(x0, y0, yaw, u, v) for u in us if u > 6 for v in vs]
+        blocked = sum(1 for o in obstacles or [] if any(math.dist(o, sp) < 9 for sp in spots))
         rows = []
         for v in vs:
             zs = []
             for u in us:
                 g = call("get_ground_z", x=_along(x0, y0, yaw, u, v)[0], y=_along(x0, y0, yaw, u, v)[1])
                 if "groundZ_m" not in g:
-                    return 0.0
+                    return best if obstacles else 0.0
                 zs.append(float(g["groundZ_m"]))
             rows.append(zs)
         steep = max(abs(zs[k + 1] - zs[k]) / max(1.0, us[k + 1] - us[k]) for zs in rows for k in range(len(zs) - 1))
         spread = max(max(zs) for zs in rows) - min(min(zs) for zs in rows)
-        key = (round(steep, 2), spread)
+        key = (blocked, round(steep, 2), spread)
         if best_key is None or key < best_key:
             best, best_key = yaw, key
     return best
@@ -346,23 +349,49 @@ def _sock(xy: tuple[float, float], z: float) -> dict[str, float]:
     return {"px": xy[0], "py": xy[1], "pz": z}
 
 
+class Walker:
+    """Keeps a bot with a body within reach of what it works on (a long line is ~70 m; reach is 30 m).
+    A bot without a body (the real mod so far) never walks: the first bot_move error turns this off."""
+
+    def __init__(self, call: Call, wait: Wait, bot: str | None) -> None:
+        self.call, self.wait, self.on, self.pos = call, wait, bool(bot), None
+
+    def near(self, x: float, y: float, z: float, within: float = 18.0) -> None:
+        if not self.on or (self.pos and math.dist(self.pos, (x, y)) <= within):
+            return
+        mv = self.call("bot_move", x=x, y=y, z=z)
+        if "error" in mv:
+            self.on = False
+            return
+        self.wait(float(mv.get("etaSeconds", 0)) + 0.5)
+        self.pos = (x, y)
+
+
+def pole_caps(n_poles: int) -> list[int]:
+    """Free slots per pole in a chain: the first also takes the grid line, and each pole-to-pole link takes a
+    slot at both ends (POLE_SLOTS=4: one pole feeds 3 machines, two feed 2+3, three feed 2+2+3)."""
+    if n_poles == 1:
+        return [POLE_SLOTS - 1]
+    return [POLE_SLOTS - 2] + [POLE_SLOTS - 2] * (n_poles - 2) + [POLE_SLOTS - 1]
+
+
 def local_poles(machines_xy: list[tuple[float, float]], spots: list[tuple[float, float]]) -> list[list[int]]:
-    """Which machines hang off which local pole. The first pole also takes the grid line (and the link
-    to the second pole), so with POLE_SLOTS=4 one pole feeds 3 machines and two poles feed 5."""
-    if len(spots) == 1 or len(machines_xy) <= POLE_SLOTS - 1:
-        return [list(range(len(machines_xy)))] + [[] for _ in spots[1:]]
-    caps = [POLE_SLOTS - 2, POLE_SLOTS - 1]
-    groups: list[list[int]] = [[], []]
-    for i in sorted(range(len(machines_xy)), key=lambda i: math.dist(machines_xy[i], spots[0])):
-        k = 0 if len(groups[0]) < caps[0] and math.dist(machines_xy[i], spots[0]) <= math.dist(machines_xy[i], spots[1]) \
-            else 1 if len(groups[1]) < caps[1] else 0
+    """Which machines hang off which local pole: each to the nearest pole that still has a free slot."""
+    if len(spots) == 1:
+        return [list(range(len(machines_xy)))]
+    caps = pole_caps(len(spots))
+    groups: list[list[int]] = [[] for _ in spots]
+    for i in sorted(range(len(machines_xy)), key=lambda i: min(math.dist(machines_xy[i], sp) for sp in spots)):
+        order = sorted(range(len(spots)), key=lambda k: math.dist(machines_xy[i], spots[k]))
+        k = next((k for k in order if len(groups[k]) < caps[k]), order[0])
         groups[k].append(i)
     return groups
 
 
 def _wire_line(call: Call, targets: list[dict[str, Any]], pole_spots: list[tuple[float, float]], z0: float,
-               max_m: float) -> list[str]:
+               max_m: float, walker: "Walker | None" = None) -> list[str]:
     """Grid -> first local pole (poles in between if far), pole -> pole, and each machine to its pole."""
+    go = walker.near if walker else (lambda x, y, z: None)
     pc = call("power_check", near_x=pole_spots[0][0], near_y=pole_spots[0][1], radius_m=60)
     poles = []
     for spot in pole_spots:
@@ -378,11 +407,13 @@ def _wire_line(call: Call, targets: list[dict[str, Any]], pole_spots: list[tuple
     if not grid:
         problems.append("power: " + GRID_NEED)
     else:
+        go(poles[0]["px"], poles[0]["py"], z0)
         r = connect_power(call, grid, poles[0], max_m)
         if not _wired(r):
             problems.append(f"power to the line's pole: {why(r)}")
-    if len(poles) > 1:
-        r = connect_power(call, poles[0], poles[1], max_m)
+    for k in range(1, len(poles)):
+        go(poles[k]["px"], poles[k]["py"], z0)
+        r = connect_power(call, poles[k - 1], poles[k], max_m)
         if not _wired(r):
             problems.append(f"power pole to pole: {why(r)}")
     groups = local_poles([(t["x"], t["y"]) for t in targets], pole_spots)
@@ -392,21 +423,62 @@ def _wire_line(call: Call, targets: list[dict[str, Any]], pole_spots: list[tuple
             if not s:
                 problems.append(f"power: no connector on the {SHORT.get(targets[i]['class'], targets[i]['class'])}")
                 continue
+            go(s["px"], s["py"], z0)
             r = connect_power(call, poles[k], s, max_m)
             if not _wired(r):
                 problems.append(f"power to the {SHORT.get(targets[i]['class'], 'machine')}: {why(r)}")
     return problems
 
 
+# Belt ports, metres from a machine's centre along the line (measured in Steve's save: smelter in -3 / out +2,
+# storage -4 / +4, miner out +8; the constructor's are a guess the playtest diagnostics will confirm).
+PORT_IN = {"Build_SmelterMk1_C": 3.0, "Build_ConstructorMk1_C": 5.0}
+PORT_OUT = {"Build_SmelterMk1_C": 2.0, "Build_ConstructorMk1_C": 5.0}
+ROW_GAP = {"Build_SmelterMk1_C": 10.0, "Build_ConstructorMk1_C": 11.0}  # side by side in a row
+
+
+def chain_for(product: str) -> list[str] | None:
+    """The stages from a node to the product, each made from one input: Screw -> [Iron Ingot, Iron Rod, Screw]."""
+    out = []
+    p = product
+    while p in RECIPES:
+        out.insert(0, p)
+        (src, _), = RECIPES[p][1].items()
+        if src in RAW_RESOURCES:
+            return out
+        p = src
+    return None
+
+
+def stage_counts(chain: list[str], supply: float, split_ok: bool, first: int | None = None) -> list[int]:
+    """Machines per stage: the most first-stage machines the node and belt feed such that no stage needs more
+    than one splitter's worth (3). For screws that is 1 smelter -> 2 rod -> 3 screw constructors (120/min,
+    the early screw line in Steve's guide video, which the Modeler's rates agree with). No splitters: 1 each."""
+    if not split_ok:
+        return [1] * len(chain)
+    need0 = next(iter(RECIPES[chain[0]][1].values()))
+    top = max(1, min(MAX_PER_SPLITTER, int(supply // need0)))
+    for n1 in ([first] if first else range(top, 0, -1)):
+        counts, flow = [n1], n1 * RECIPES[chain[0]][2][chain[0]]
+        for prod in chain[1:]:
+            k = max(1, math.ceil(flow / next(iter(RECIPES[prod][1].values())) - 0.01))
+            counts.append(k)
+            flow = k * RECIPES[prod][2][prod]
+        if max(counts) <= MAX_PER_SPLITTER:
+            return counts
+    return [1] * len(chain)
+
+
 def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str | None = None) -> dict[str, Any]:
+    """A whole line from a node: miner, then each stage (a row of machines, with a splitter and merger around a
+    row of 2-3), then storage. Ingots and concrete are one stage; Iron Rod, Screw, Wire, Cable, Iron Plate chain
+    back to their ore."""
     product = str(args.get("product", "")).strip().title()
-    if product not in RECIPES:
-        return _err(f"unknown product {product!r}", supported=[p for p, r in RECIPES.items() if set(r[1]) <= RAW_RESOURCES])
-    machine_cls, rin, rout = RECIPES[product]
-    (resource, need), = rin.items()
-    if resource not in RAW_RESOURCES:
-        return _err(f"{product} is made from {resource}, not straight from a node. Build a {resource} line first, "
-                    f"then use the build tools for the {MACHINE_NAMES.get(machine_cls, machine_cls)}s.")
+    product = {"Screws": "Screw", "Iron Rods": "Iron Rod", "Iron Plates": "Iron Plate"}.get(product, product)
+    chain = chain_for(product) if product in RECIPES else None
+    if not chain:
+        return _err(f"unknown product {product!r}", supported=[p for p in RECIPES if chain_for(p)])
+    (resource, need), = RECIPES[chain[0]][1].items()
     problems: list[str] = []
     prog = call("get_progress")
     no_power = bool((prog.get("gameSettings") or {}).get("noPower")) if "error" not in prog else False
@@ -418,65 +490,81 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     if args.get("node_x") is not None and args.get("node_y") is not None:
         node = {"resource": resource, "x": float(args["node_x"]), "y": float(args["node_y"]),
                 "z": float(args.get("node_z", here["z"])), "purity": None}
-        for n in call("get_resource_nodes", limit=200).get("nodes", []):
-            if math.dist((n["x"], n["y"]), (node["x"], node["y"])) < 4:
-                node = n
+        for nd in call("get_resource_nodes", limit=200).get("nodes", []):
+            if math.dist((nd["x"], nd["y"]), (node["x"], node["y"])) < 4:
+                node = nd
     else:
         node = _free_node(call, resource, (here["x"], here["y"]),
                           grid=(grid_hint["px"], grid_hint["py"]) if grid_hint else None)
         if not node:
             return _err(f"no free {resource} node found")
 
-    # 2. How many machines the node and one Mk.1 belt can feed.
+    # 2. How many machines per stage the node and one Mk.1 belt can feed. Fair play without Splitter or
+    #    Merger unlocked: one machine a stage (a simple line) instead of blocking the whole job.
     supply = min(PURITY_RATE.get(node.get("purity"), 60.0), BELT_RATE["Build_ConveyorBeltMk1_C"])
-    most = max(1, min(MAX_PER_SPLITTER, int(supply // need)))
-    n = max(1, min(int(args.get("machines") or most), most))
-    if args.get("machines") and int(args["machines"]) > most:
-        problems.append(f"asked for {args['machines']} machines; the node and belt feed {most}, so built {most}")
-    # Fair play without Splitter or Merger unlocked: fall back to the simple line (miner, one machine,
-    # storage) instead of blocking the whole job.
     unlocked = set(prog.get("unlockedBuildings") or []) if prog.get("fairPlay") else set()
     lacking = [q for q in SPLIT_MERGE if unlocked and q not in unlocked]
-    if n > 1 and lacking:
-        problems.append(f"{' and '.join(lacking)} not unlocked yet, so built a simple line with 1 "
-                        f"{MACHINE_NAMES[machine_cls]} instead of {n}")
-        n = 1
+    want_first = int(args["machines"]) if args.get("machines") else None
+    counts = stage_counts(chain, supply, True, want_first)
+    if want_first and counts[0] != want_first:
+        problems.append(f"asked for {want_first} machines; the node, belt and splitters allow {counts[0]}")
+    if max(counts) > 1 and lacking:
+        problems.append(f"{' and '.join(lacking)} not unlocked yet, so built a simple line with 1 machine a stage "
+                        f"instead of {'/'.join(map(str, counts))}")
+        counts = [1] * len(chain)
+    classes = [RECIPES[p][0] for p in chain]
 
-    # The line runs the way the belt ports face (at yaw 0 in the real game items flow north, +y: outputs
-    # on the +y side, inputs on the -y side), packed close so belts are short and straight
-    # (Steve: the first real line ran east-west with 20 m gaps, so every belt looped round a machine).
-    # Short belts can't climb much (the playtest hit "Conveyor Belt is too steep!" on a slope), so the line
-    # turns to whichever of the four directions has the flattest ground; every piece gets that yaw.
+    # The line runs the way the belt ports face (at yaw 0 items flow north, +y), packed close so belts are
+    # short and straight (Steve: the first real line ran east-west with 20 m gaps), and turns to the
+    # flattest of four directions (short belts can't climb: "Conveyor Belt is too steep!").
     x0, y0, z0 = node["x"], node["y"], node["z"]
-    um, uc = (22, 38) if n > 1 else (16, 27)  # machines and storage, metres along the line from the miner
-    offsets = [0, 10, -10][:n]
-    yaw = _flattest_yaw(call, x0, y0, [0, 8, um - 4, um, uc - 4, uc], offsets)
+    rows = []  # per stage: (u of splitter or None, u of machines, u of merger or None, side offsets)
+    cursor = 8.0  # the miner's output port
+    for cls, k in zip(classes, counts):
+        gap = ROW_GAP.get(cls, 10.0)
+        vs = [0.0, gap, -gap][:k]
+        if k == 1:
+            um = cursor + 5 + PORT_IN.get(cls, 4.0)
+            rows.append((None, um, None, vs))
+            cursor = um + PORT_OUT.get(cls, 4.0)
+        else:
+            us = cursor + 5
+            um = us + 6 + PORT_IN.get(cls, 4.0)
+            uq = um + PORT_OUT.get(cls, 4.0) + 6
+            rows.append((us, um, uq, vs))
+            cursor = uq
+    uc = cursor + 5 + 4  # storage (input port 4 m behind its centre)
+    sample_u = sorted({0.0, 8.0, uc - 4, uc} | {r[1] for r in rows} | {r[1] - 4 for r in rows})
+    # Keep clear of what already stands there (Steve's base is next to a free iron node).
+    others = [(b["x"], b["y"]) for b in snapshot(call, x0, y0, z0, uc + 15)
+              if not any(k in b["cls"] for k in ("PowerLine", "ConveyorBelt")) and math.dist((b["x"], b["y"]), (x0, y0)) > 3]
+    yaw = _flattest_yaw(call, x0, y0, sample_u, sorted({v for r in rows for v in r[3]}), others)
     at = lambda u, v=0.0: _along(x0, y0, yaw, u, v)
-    machine_query = MACHINE_NAMES[machine_cls]
     plan = [("Miner Mk.1", "Build_MinerMk1_C", *at(0))]
-    if n > 1:
-        plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", *at(13)))
-    plan += [(machine_query, machine_cls, *at(um, dx)) for dx in offsets]
-    if n > 1:
-        plan.append(("Conveyor Merger", "Build_ConveyorAttachmentMerger_C", *at(30)))
+    for (us, um, uq, vs), cls in zip(rows, classes):
+        if us is not None:
+            plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", *at(us)))
+        plan += [(MACHINE_NAMES[cls], cls, *at(um, v)) for v in vs]
+        if uq is not None:
+            plan.append(("Conveyor Merger", "Build_ConveyorAttachmentMerger_C", *at(uq)))
     plan.append(("Storage Container", "Build_StorageContainerMk1_C", *at(uc)))
-    cx, cy = at(um)
+    cx, cy = at((rows[0][1] + uc) / 2)
+    n = sum(counts)
+    n_belts = 2 + sum((2 * k if k > 1 else 0) + (1 if k == 1 else 2) for k in counts) - 1
 
-    # Power: a local pole beside the machines (a second one when one pole runs out of slots), wired to
-    # the nearest powered connection with a free slot, with poles in between when it is far.
-    powered_xy = [(x0, y0)] + [at(um, dx) for dx in offsets]  # miner, then the machines
+    # Power: a pole beside each row (poles chained), wired to the nearest powered connection with a free slot.
+    powered_xy = [(x0, y0)] + [at(r[1], v) for r in rows for v in r[3]]  # miner, then every machine
     pole_spots: list[tuple[float, float]] = []
     grid, max_m, run_poles, cable = None, 100.0, 0, 0
     if not no_power:
-        pole_spots = [at(um, min(offsets) - 8)]
-        if len(powered_xy) > POLE_SLOTS - 1:
-            pole_spots.append(at(um, max(offsets) + 8))
+        pole_spots = [at(r[1], min(r[3]) - 8) for r in rows]
+        if len(powered_xy) > sum(pole_caps(len(pole_spots))):
+            pole_spots.append(at(rows[-1][1], max(rows[-1][3]) + 8))
         plan += [(POLE_QUERY, "Build_PowerPoleMk1_C", px, py) for px, py in pole_spots]
         grid, max_m = _grid(call, *pole_spots[0])
         groups = local_poles(powered_xy, pole_spots)
         cable = sum(line_units(math.dist(powered_xy[i], pole_spots[k])) for k, g in enumerate(groups) for i in g)
-        if len(pole_spots) > 1:
-            cable += line_units(math.dist(pole_spots[0], pole_spots[1]))
+        cable += sum(line_units(math.dist(pole_spots[k - 1], pole_spots[k])) for k in range(1, len(pole_spots)))
         if grid:
             run_poles, units = run_cost(math.dist((grid["px"], grid["py"]), pole_spots[0]), max_m)
             cable += units
@@ -484,17 +572,17 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # 3. A bot claims the site and walks there.
     claim_id = None
     if bot:
-        claim_id, taken = claim(call, x=cx, y=cy, radius_m=28, purpose=f"{product} line")
+        claim_id, taken = claim(call, x=cx, y=cy, radius_m=max(28.0, uc / 2 + 12), purpose=f"{product} line")
         if taken:
             return _err(f"site is taken: {taken}")
-        mv = call("bot_move", x=cx, y=cy, z=z0)
-        wait(float(mv.get("etaSeconds", 0)) + 1)
+    walker = Walker(call, wait, bot)
 
     # 4. Fair play: unlocks, materials and power for the whole line before placing anything.
-    needs = check_can_build(call, [q for q, _, _, _ in plan] + [POLE_QUERY] * run_poles,
-                            MACHINE_MW.get("Build_MinerMk1_C", 0) + n * MACHINE_MW.get(machine_cls, 0), (x0, y0, z0),
+    mw = MACHINE_MW.get("Build_MinerMk1_C", 0) + sum(k * MACHINE_MW.get(c, 0) for c, k in zip(classes, counts))
+    plates = belt_plates(1) * n_belts // 2 if max(counts) == 1 else belt_plates(max(counts)) + belt_plates(1) * (len(chain) - 1)
+    needs = check_can_build(call, [q for q, _, _, _ in plan] + [POLE_QUERY] * run_poles, mw, (x0, y0, z0),
                             also_unlocked=(BELT_QUERY,) + (() if no_power else (POLE_QUERY, LINE_QUERY)),
-                            extra_items={"Iron Plate": belt_plates(n), **({"Cable": cable} if cable else {})}, prog=prog)
+                            extra_items={"Iron Plate": plates, **({"Cable": cable} if cable else {})}, prog=prog)
     if not grid and not no_power and prog.get("fairPlay"):
         needs["grid"] = GRID_NEED
     if needs:
@@ -507,55 +595,92 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # 5. Check placement, then build everything in one batch.
     #    (Under fair play a piece can still fail here for placement reasons, not cost.)
     items = [{"query": q, "x": x, "y": y, "z": z0, **({"yaw": yaw} if yaw and "Pole" not in q else {})} for q, _, x, y in plan]
-    dry = call("build_many", items=[{**i, "dry_run": True} for i in items])
-    bad = [f"{items[k]['query']}: {why(r)}" for k, r in enumerate(dry.get("results", []))
-           if not r.get("valid")]
+    # In reach-sized chunks along the line, so a bot with a body can walk it (one chunk without one).
+    chunks: list[list[int]] = []
+    for k in sorted(range(len(items)), key=lambda k: math.dist((items[k]["x"], items[k]["y"]), (x0, y0))):
+        if chunks and (not walker.on or math.dist((items[chunks[-1][0]]["x"], items[chunks[-1][0]]["y"]),
+                                                  (items[k]["x"], items[k]["y"])) <= 30):
+            chunks[-1].append(k)
+        else:
+            chunks.append([k])
+
+    def run_chunks(dry_run: bool) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = [{}] * len(items)
+        for ch in chunks:
+            mx = sum(items[k]["x"] for k in ch) / len(ch)
+            my = sum(items[k]["y"] for k in ch) / len(ch)
+            walker.near(mx, my, z0, within=6)
+            r = call("build_many", items=[{**items[k], **({"dry_run": True} if dry_run else {})} for k in ch])
+            for k, res in zip(ch, r.get("results", [])):
+                out[k] = res
+        return out
+
+    dry_results = run_chunks(True)
+    bad = [f"{items[k]['query']}: {why(r)}" for k, r in enumerate(dry_results) if not r.get("valid")]
     if bad:
         if claim_id:
             call("release_area", claim_id=claim_id)
         return _err("can't place the line here", reasons=bad)
     # What stands near the site now, so the line's own pieces can be told apart afterwards (for rebuilds).
-    reach = 45.0 + (min(math.dist((grid["px"], grid["py"]), (cx, cy)), 110.0) if grid else 0.0)
+    reach = uc / 2 + 30.0 + (min(math.dist((grid["px"], grid["py"]), (cx, cy)), 110.0) if grid else 0.0)
     before = snapshot(call, cx, cy, z0, reach)
-    built = call("build_many", items=items)
-    if built.get("failed"):
-        problems += [why(r) for r in built.get("results", []) if "built" not in r]
+    results = run_chunks(False)
+    built = {"results": results, "failed": sum(1 for r in results if "built" not in r)}
+    if built["failed"]:
+        problems += [why(r) for r in results if "built" not in r]
     if prog.get("fairPlay"):
-        take_off_todo(call, [items[k]["query"] for k, r in enumerate(built.get("results", [])) if "built" in r])
-        if cable and not built.get("failed"):  # the line's Cable came off the list with it (it's used when wiring)
+        take_off_todo(call, [items[k]["query"] for k, r in enumerate(results) if "built" in r])
+        if cable and not built["failed"]:  # the line's Cable came off the list with it (it's used when wiring)
             call("todo", mode="remove", items=[{"query": "Cable", "amount": cable}])
 
     # 6. Find what we built and connect it.
-    st = call("get_machine_status", near_x=cx, near_y=cy, near_z=z0, radius_m=35, limit=30)
+    st = call("get_machine_status", near_x=cx, near_y=cy, near_z=z0, radius_m=uc / 2 + 25, limit=60)
     ms = st.get("machines", [])
     no_power = no_power or bool(st.get("noPower"))
     miner = _match(ms, "Build_MinerMk1_C", x0, y0)
-    machines = [_match(ms, machine_cls, *at(um, dx)) for dx in offsets]
     storage = _match(ms, "Build_StorageContainerMk1_C", *at(uc))
-    splitter = _match(ms, "Build_ConveyorAttachmentSplitter_C", *at(13)) if n > 1 else None
-    merger = _match(ms, "Build_ConveyorAttachmentMerger_C", *at(30)) if n > 1 else None
-    if not miner or not storage or None in machines or (n > 1 and (not splitter or not merger)):
+    stage_ms, splitters, mergers = [], [], []
+    for (us, um, uq, vs), cls in zip(rows, classes):
+        stage_ms.append([_match(ms, cls, *at(um, v)) for v in vs])
+        splitters.append(_match(ms, "Build_ConveyorAttachmentSplitter_C", *at(us)) if us is not None else None)
+        mergers.append(_match(ms, "Build_ConveyorAttachmentMerger_C", *at(uq)) if uq is not None else None)
+    missing = (not miner or not storage or any(None in row for row in stage_ms)
+               or any(us is not None and sp is None for (us, _, _, _), sp in zip(rows, splitters))
+               or any(uq is not None and mg is None for (_, _, uq, _), mg in zip(rows, mergers)))
+    if missing:
         return _err("built pieces not found afterwards", problems=problems)
 
     belts = []
-    if n == 1:
-        belts += [_belt(call, miner, machines[0]), _belt(call, machines[0], storage)]
-    else:
-        belts.append(_belt(call, miner, splitter))
-        for k, m in enumerate(machines):
-            belts.append(_belt(call, splitter, m, a_out=k))
-            belts.append(_belt(call, m, merger, b_in=k))
-        belts.append(_belt(call, merger, storage))
+    src = miner
+
+    def belt(a, b, a_out=0, b_in=0):  # walk to each belt first (a bot with a body)
+        walker.near((a["x"] + b["x"]) / 2, (a["y"] + b["y"]) / 2, z0)
+        return _belt(call, a, b, a_out, b_in)
+
+    for row, sp, mg in zip(stage_ms, splitters, mergers):
+        if len(row) == 1:
+            belts.append(belt(src, row[0]))
+            src = row[0]
+        else:
+            belts.append(belt(src, sp))
+            for k, m in enumerate(row):
+                belts.append(belt(sp, m, a_out=k))
+                belts.append(belt(m, mg, b_in=k))
+            src = mg
+    belts.append(belt(src, storage))
     problems += [f"belt: {why(b)}" for b in belts if "built" not in b]
 
-    for m in machines:
-        r = call("set_recipe", x=m["x"], y=m["y"], z=m["z"], product=product, radius_m=2)
-        if not r.get("recipeSet"):
-            problems.append(f"recipe: {r.get('error')}")
+    for row, prod in zip(stage_ms, chain):
+        for m in row:
+            walker.near(m["x"], m["y"], z0)
+            r = call("set_recipe", x=m["x"], y=m["y"], z=m["z"], product=prod, radius_m=2)
+            if not r.get("recipeSet"):
+                problems.append(f"recipe: {r.get('error')}")
 
-    # 7. Power: grid -> local pole -> each machine (and pole -> second pole). Not needed with No Power.
+    # 7. Power: grid -> first pole (poles in between if far), pole -> pole, each machine to its pole.
+    machines = [m for row in stage_ms for m in row]
     if not no_power:
-        problems += _wire_line(call, [miner] + machines, pole_spots, z0, max_m)
+        problems += _wire_line(call, [miner] + machines, pole_spots, z0, max_m, walker)
 
     # A belt or power line can still run short (its cost grows with length): tell the player once.
     short = [p for p in problems if "not enough materials" in p or " is locked" in p]
@@ -563,14 +688,13 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         call("notify_player", title=f"{bot or 'Bot'} needs something", sender=bot or "Bot",
              message=f"The {product} line is placed but not finished:\n- " + "\n- ".join(short))
 
-    # 8. Let it run, then check.
-    wait(20)
-    check = summarize_area(call, {"x": cx, "y": cy, "z": z0, "radius_m": 30})
-    kind = SHORT[machine_cls]
-    # Working = making the product with its output belted (a machine with nowhere to send it soon stops).
+    # 8. Let it run, then check: working = making its stage's product with the output belted.
+    wait(20 + 10 * (len(chain) - 1))  # later stages start once the first ones have filled the belts
+    check = summarize_area(call, {"x": cx, "y": cy, "z": z0, "radius_m": uc / 2 + 20})
     stuck = {p.split(":")[0] for p in check.get("problems", []) if "output not belted" in p}
-    flowing = sum(1 for m in check.get("machines", []) if m.get("what") == kind and m.get("making") == product
-                  and f"{kind} at {m['at'][0]},{m['at'][1]}" not in stuck)
+    kinds = {SHORT[c] for c in classes}
+    flowing = sum(1 for m in check.get("machines", []) if m.get("what") in kinds and m.get("making") in chain
+                  and f"{m['what']} at {m['at'][0]},{m['at'][1]}" not in stuck)
     box = min((m for m in check.get("machines", []) if m.get("what") == "storage"),
               key=lambda m: math.dist(m["at"], (storage["x"], storage["y"])), default={})
     if bot and claim_id and flowing == n:
@@ -578,7 +702,8 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         claim_id = None
     return {
         "product": product, "node": {k: node.get(k) for k in ("resource", "purity", "x", "y", "z")},
-        "machines": n, "expectedPerMin": n * rout[product], "machinesProducing": flowing,
+        "machines": n, "stages": [{"makes": p, "machines": k} for p, k in zip(chain, counts)],
+        "expectedPerMin": counts[-1] * RECIPES[product][2][product], "machinesProducing": flowing,
         "storage": {"x": storage["x"], "y": storage["y"], "z": storage["z"], "holds": box.get("holds", {})},
         "claimStillHeld": claim_id, "problems": problems + check.get("problems", []),
         "pieces": new_pieces(before, snapshot(call, cx, cy, z0, reach)),

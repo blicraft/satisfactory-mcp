@@ -271,7 +271,8 @@ class FakeWorld:
         return self.bots[name]
 
     def _inv(self, bot: Bot | None) -> dict[str, int]:
-        return bot.inventory if bot else self.inventory
+        # Fair play: bots build from the player's inventory, like the real mod (no bot inventories there yet).
+        return bot.inventory if bot and not self.fair_play else self.inventory
 
     def _rules(self, bot: Bot | None, pos) -> list[str]:
         """Reach and claim rules for a bot acting at pos. The human player is never blocked by claims."""
@@ -824,7 +825,7 @@ class FakeWorld:
     HAND_RECIPES = {  # item: (ingredients, made per craft, manual seconds), roughly the game's
         "Iron Plate": ({"Iron Ingot": 3}, 2, 6.0), "Iron Rod": ({"Iron Ingot": 1}, 1, 4.0),
         "Wire": ({"Copper Ingot": 1}, 2, 4.0), "Cable": ({"Wire": 2}, 1, 4.0),
-        "Concrete": ({"Limestone": 3}, 1, 4.0), "Screw": ({"Iron Rod": 1}, 4, 4.0),
+        "Concrete": ({"Limestone": 3}, 1, 4.0), "Screws": ({"Iron Rod": 1}, 4, 4.0),
     }
     HAND_MINE_S, COLLECT_M, PORTABLE_PER_MIN = 1.0, 300.0, 20.0
 
