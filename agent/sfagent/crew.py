@@ -381,6 +381,13 @@ class Crew:
             self._assign(Order(bot, "build storage containers and put your inventory in them", m["sender"], m["id"],
                                steps=[advisor.Step("put your inventory into storage containers", "put_away", {})]))
             return True
+        take = storage.take_want(self._call, t) if storage.TAKE_RE.match(t) else None
+        if take:  # "collect wire": it's already made, in a container near the player
+            (item, n), = take.items()
+            self._assign(Order(bot, f"fetch {n} {item} from your storage", m["sender"], m["id"],
+                               steps=[advisor.Step(f"Take {n} {item} from your storage containers", "stash",
+                                                   {"take": [{"item": item, "count": n}], "radius_m": advisor.STORE_M})]))
+            return True
         if advisor.MINERS_RE.search(t) or advisor.GATHER_RE.match(t):  # a direct order: do it now
             if advisor.MINERS_RE.search(t):
                 st = advisor.collect_step(self._call)

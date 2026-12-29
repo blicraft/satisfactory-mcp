@@ -430,6 +430,20 @@ class FakeWorld:
                        key=lambda t: math.dist(t.pos, c))
         if not boxes:
             return {"error": f"no storage container within {r:.0f} m"}
+        if a.get("take"):  # the other way: containers -> player
+            taken, short = {}, {}
+            for t in a["take"]:
+                item, want = str(t["item"]), int(t["count"])
+                for bx in boxes:
+                    k = min(want, int(bx.stored.get(item, 0)))
+                    if k > 0:
+                        bx.stored[item] -= k
+                        self.inventory[item] = self.inventory.get(item, 0) + k
+                        taken[item] = taken.get(item, 0) + k
+                        want -= k
+                if want > 0:
+                    short[item] = want
+            return {"taken": taken, "short": short, "storagesNear": len(boxes)}
         moved, left, used = {}, {}, set()
         for item, n in sorted(self.inventory.items()):
             if n <= 0 or item.lower() in keep:

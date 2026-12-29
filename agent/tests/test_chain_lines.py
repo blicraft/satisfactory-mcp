@@ -105,3 +105,20 @@ def test_improve_says_a_line_with_a_full_container_is_stopped_not_slow():
                "get_machine_status": {"machines": line}, "get_progress": {"unlockedBuildings": []}}
     plan = improve_plan(lambda tool, **a: answers.get(tool, {}), "Rusty")
     assert not plan.steps and "stopped, not slow" in plan.notes[0] and "12000 Screws" in plan.notes[0], plan.notes
+
+
+def test_a_last_stage_that_outruns_one_belt_gets_a_container_per_machine():
+    # Real game (Dec 29): 3 screw constructors make 120/min but their merged belt carries 60, so both screw lines at
+    # Steve's base ran at half speed. Now each screw constructor fills its own container (40/min a belt).
+    w, call = setup()
+    r = build_production_line(call, w.advance, {"product": "screw"})
+    assert r["machinesProducing"] == r["machines"] == 6, r
+    boxes = [t for t in w.things if t.kind.storage]
+    mergers = [t for t in w.things if t.kind.cls == "Build_ConveyorAttachmentMerger_C"]
+    assert len(boxes) == 3 and len(mergers) == 1  # one merger left: the rod stage (30/min fits one belt)
+    w.advance(120)
+    assert all(b.stored.get("Screw", 0) > 0 for b in boxes)
+    # Cable: 1 cable constructor, 30/min: one container as before.
+    w2, call2 = setup()
+    build_production_line(call2, w2.advance, {"product": "cable"})
+    assert len([t for t in w2.things if t.kind.storage]) == 1

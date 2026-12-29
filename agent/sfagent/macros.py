@@ -629,7 +629,14 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     #    close to a powered connection.
     here = where(call, bot)
     grid_hint = None if no_power else _grid(call, here["x"], here["y"])[0]
-    if args.get("node_x") is not None and args.get("node_y") is not None:
+    # feed: no miner of its own; the line takes its input from an output connector that's already there (a
+    # splitter's spare opening), laid out from origin at yaw. Used to add a second line beside a first one when one
+    # line can't use all a belt carries (Steve: "load balance the belts so that there are no bottle necks").
+    feed = args.get("feed")
+    if feed:
+        o = args["origin"]
+        node = {"resource": resource, "x": float(o["x"]), "y": float(o["y"]), "z": float(o["z"]), "purity": None}
+    elif args.get("node_x") is not None and args.get("node_y") is not None:
         node = {"resource": resource, "x": float(args["node_x"]), "y": float(args["node_y"]),
                 "z": float(args.get("node_z", here["z"])), "purity": None}
         # The nearest real node: a hand-mining deposit can share the spot (Steve's base iron node has one 0.8 m
@@ -647,6 +654,8 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # 2. How many machines per stage the node and one Mk.1 belt can feed. Fair play without Splitter or
     #    Merger unlocked: one machine a stage (a simple line) instead of blocking the whole job.
     supply = min(PURITY_RATE.get(node.get("purity"), 60.0), BELT_RATE["Build_ConveyorBeltMk1_C"])
+    if feed:
+        supply = float(feed.get("rate", 30.0))
     unlocked = set(prog.get("unlockedBuildings") or []) if prog.get("fairPlay") else set()
     lacking = [q for q in SPLIT_MERGE if unlocked and q not in unlocked]
     want_first = int(args["machines"]) if args.get("machines") else None
@@ -665,10 +674,19 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     x0, y0, z0 = node["x"], node["y"], node["z"]
     rows = []  # per stage: (u of splitter or None, u of machines, u of merger or None, side offsets)
     cursor = 8.0  # the miner's output port
-    for cls, k in zip(classes, counts):
+    # The last stage makes more than one Mk.1 belt carries (3 screw constructors: 120/min on a 60/min belt): each of
+    # its machines gets its own container instead of a merger (Steve: "load balance the belts so that there are no
+    # bottle necks"; both screw lines at his base ran at half speed behind their last belt).
+    split_end = counts[-1] > 1 and counts[-1] * RECIPES[chain[-1]][2][chain[-1]] > BELT_RATE["Build_ConveyorBeltMk1_C"]
+    for n_row, (cls, k) in enumerate(zip(classes, counts)):
         gap = ROW_GAP.get(cls, 10.0)
         vs = [0.0, gap, -gap][:k]
-        if k == 1:
+        if split_end and n_row == len(classes) - 1:
+            us = cursor + 5
+            um = us + 9 + PORT_IN.get(cls, 4.0)
+            rows.append((us, um, None, vs))
+            cursor = um + PORT_OUT.get(cls, 4.0)
+        elif k == 1:
             um = cursor + 5 + PORT_IN.get(cls, 4.0)
             rows.append((None, um, None, vs))
             cursor = um + PORT_OUT.get(cls, 4.0)
@@ -690,7 +708,10 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # Directions best first; if the placement check fails one way, the next is tried (like a player turning the
     # build around: a sloped node once refused the miner one way and took it another).
     keys: list = []
-    yaws = _ranked_yaws(call, x0, y0, sample_u, sorted({v for r in rows for v in r[3]}), others, keys)
+    if feed:
+        yaws = [float(args.get("yaw", 0.0)) % 360]  # laid out where it was asked; no slope or cliff handling
+    else:
+        yaws = _ranked_yaws(call, x0, y0, sample_u, sorted({v for r in rows for v in r[3]}), others, keys)
     # Too steep even the best way: short belts can't climb it. Try the next node (unless this one was asked for).
     if keys and keys[0][3] > STEEP_MAX and (args.get("node_x") is None or args.get("_auto_node")):
         tried = set(args.get("_tried", set())) | {(round(x0), round(y0))}
@@ -722,14 +743,15 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
 
     def lay_out(yaw: float) -> dict[str, Any]:
         at = lambda u, v=0.0: _along(lx0, ly0, yaw, u, v)
-        plan = [("Miner Mk.1", "Build_MinerMk1_C", x0, y0)]
+        plan = [] if feed else [("Miner Mk.1", "Build_MinerMk1_C", x0, y0)]
         for (us, um, uq, vs), cls in zip(rows, classes):
             if us is not None:
                 plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", *at(us)))
             plan += [(MACHINE_NAMES[cls], cls, *at(um, v)) for v in vs]
             if uq is not None:
                 plan.append(("Conveyor Merger", "Build_ConveyorAttachmentMerger_C", *at(uq)))
-        plan.append(("Storage Container", "Build_StorageContainerMk1_C", *at(uc)))
+        for v in (rows[-1][3] if split_end else [0.0]):
+            plan.append(("Storage Container", "Build_StorageContainerMk1_C", *at(uc, v)))
         # Power: a pole beside each row (poles chained), wired to the nearest powered connection with a free slot.
         powered_xy = [(x0, y0)] + [at(r[1], v) for r in rows for v in r[3]]  # miner, then every machine
         pole_spots: list[tuple[float, float]] = []
@@ -776,7 +798,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     walker = Walker(call, wait, bot)
 
     # 4. Fair play: unlocks, materials and power for the whole line before placing anything.
-    mw = MACHINE_MW.get("Build_MinerMk1_C", 0) + sum(k * MACHINE_MW.get(c, 0) for c, k in zip(classes, counts))
+    mw = (0 if feed else MACHINE_MW.get("Build_MinerMk1_C", 0)) + sum(k * MACHINE_MW.get(c, 0) for c, k in zip(classes, counts))
     plates = belt_plates(1) * n_belts // 2 if max(counts) == 1 else belt_plates(max(counts)) + belt_plates(1) * (len(chain) - 1)
     extra = {"Iron Plate": plates, **({"Cable": cable} if cable else {})}
     if pad:
@@ -874,13 +896,17 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     ms = st.get("machines", [])
     no_power = no_power or bool(st.get("noPower"))
     miner = _match(ms, "Build_MinerMk1_C", x0, y0)
-    storage = _match(ms, "Build_StorageContainerMk1_C", *at(uc))
+    if feed:  # the line's input comes from this connector instead of a miner
+        miner = {"class": "feed", "x": float(feed["x"]), "y": float(feed["y"]), "z": float(feed["z"]),
+                 "connections": [{"dir": "out", "cx": float(feed["x"]), "cy": float(feed["y"]), "cz": float(feed["z"])}]}
+    boxes = [_match(ms, "Build_StorageContainerMk1_C", *at(uc, v)) for v in (rows[-1][3] if split_end else [0.0])]
+    storage = boxes[0]
     stage_ms, splitters, mergers = [], [], []
     for (us, um, uq, vs), cls in zip(rows, classes):
         stage_ms.append([_match(ms, cls, *at(um, v)) for v in vs])
         splitters.append(_match(ms, "Build_ConveyorAttachmentSplitter_C", *at(us)) if us is not None else None)
         mergers.append(_match(ms, "Build_ConveyorAttachmentMerger_C", *at(uq)) if uq is not None else None)
-    missing = (not miner or not storage or any(None in row for row in stage_ms)
+    missing = (not miner or not storage or None in boxes or any(None in row for row in stage_ms)
                or any(us is not None and sp is None for (us, _, _, _), sp in zip(rows, splitters))
                or any(uq is not None and mg is None for (_, _, uq, _), mg in zip(rows, mergers)))
     if missing:
@@ -908,7 +934,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         walker.near((a["x"] + b["x"]) / 2, (a["y"] + b["y"]) / 2, z0)
         return _belt(call, a, b, a_out, b_in)
 
-    for row, sp, mg in zip(stage_ms, splitters, mergers):
+    for n_row, (row, sp, mg) in enumerate(zip(stage_ms, splitters, mergers)):
         if len(row) == 1:
             belts.append(belt(src, row[0]))
             src = row[0]
@@ -916,9 +942,13 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
             belts.append(belt(src, sp))
             for k, m in enumerate(row):
                 belts.append(belt(sp, m, a_out=k))
-                belts.append(belt(m, mg, b_in=k))
+                if split_end and n_row == len(stage_ms) - 1:
+                    belts.append(belt(m, boxes[k]))  # its own container
+                else:
+                    belts.append(belt(m, mg, b_in=k))
             src = mg
-    belts.append(belt(src, storage))
+    if not split_end:
+        belts.append(belt(src, storage))
     if src is not miner and lift and "lifted" in locals():
         # Only now: a new lift's two openings are both free, and a belt aimed at the bottom one snapped to the top
         # ("too long", "too steep"); with the top belted, the bottom is the only one left.

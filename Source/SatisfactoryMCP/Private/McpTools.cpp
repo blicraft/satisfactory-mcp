@@ -1780,6 +1780,9 @@ namespace
 		const bool bFlat = Args->TryGetNumberField(TEXT("flat_z"), FlatZ);
 		double TopZ = 0;  // conveyor lifts: the height click (meters, absolute)
 		const bool bTop = Args->TryGetNumberField(TEXT("top_z"), TopZ);
+		bool bSnapArg = true;  // snap:false places a splitter/merger on the floor instead of onto the nearest belt
+		Args->TryGetBoolField(TEXT("snap"), bSnapArg);
+		const bool bSnapToBelt = bSnapArg;
 		bool DryRun = false;
 		const bool bDry = Args->TryGetBoolField(TEXT("dry_run"), DryRun) && DryRun;
 		// grid: snap x,y to world-grid cell centers (cell size g, centers at k*g + g/2,
@@ -1799,7 +1802,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bYawGiven, bFlat, FlatZ, bTop, TopZ, bDry, DryRun, &Result]()
+		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bYawGiven, bFlat, FlatZ, bTop, TopZ, bSnapToBelt, bDry, DryRun, &Result]()
 		{
 			TSubclassOf<UFGRecipe> Recipe = nullptr;
 			FString ProductName;
@@ -2005,7 +2008,7 @@ namespace
 
 			// Conveyor/pipeline attachments (splitters, mergers) must snap onto an existing
 			// line: reproduce the build gun's snap so vanilla "must be built on ..." rules pass.
-			if (H->IsA(AFGConveyorAttachmentHologram::StaticClass()) || H->IsA(AFGPipelineAttachmentHologram::StaticClass()))
+			if (bSnapToBelt && (H->IsA(AFGConveyorAttachmentHologram::StaticClass()) || H->IsA(AFGPipelineAttachmentHologram::StaticClass())))
 			{
 				AFGBuildable* BestLine = nullptr;
 				double BestD = 1e9;
@@ -3565,6 +3568,21 @@ namespace
 			&& Args->TryGetNumberField(TEXT("near_z"), NZ);
 		Args->TryGetNumberField(TEXT("radius_m"), Radius);
 		Radius = FMath::Clamp(Radius, 1.0, 300.0);
+		// take: [{item, count}] moves the other way, from the containers into the player's inventory.
+		TArray<TPair<FString, int32>> Take;
+		const TArray<TSharedPtr<FJsonValue>>* TakeArr = nullptr;
+		if (Args->TryGetArrayField(TEXT("take"), TakeArr))
+		{
+			for (const TSharedPtr<FJsonValue>& V : *TakeArr)
+			{
+				const TSharedPtr<FJsonObject>* O = nullptr;
+				if (!V->TryGetObject(O) || !O) continue;
+				FString It; double N = 0;
+				(*O)->TryGetStringField(TEXT("item"), It);
+				(*O)->TryGetNumberField(TEXT("count"), N);
+				if (!It.IsEmpty() && N > 0) Take.Add(TPair<FString, int32>(It, (int32)N));
+			}
+		}
 		TSet<FString> Keep;
 		const TArray<TSharedPtr<FJsonValue>>* KeepArr = nullptr;
 		if (Args->TryGetArrayField(TEXT("keep"), KeepArr))
@@ -3609,6 +3627,37 @@ namespace
 				return;
 			}
 			Boxes.Sort([](const FStashBox& A, const FStashBox& B) { return A.D < B.D; });
+			if (Take.Num() > 0)
+			{
+				TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+				TSharedRef<FJsonObject> Got = MakeShared<FJsonObject>(), Short = MakeShared<FJsonObject>();
+				bool bFull = false;
+				for (const TPair<FString, int32>& T : Take)
+				{
+					TArray<FString> NearNames;
+					TSubclassOf<UFGItemDescriptor> Cls = FindItemDescriptor(T.Key, NearNames);
+					if (!Cls) { Short->SetNumberField(T.Key, T.Value); continue; }
+					int32 Want = T.Value, Have = 0;
+					for (FStashBox& B : Boxes)
+					{
+						if (Want <= 0) break;
+						const int32 InBox = B.I->GetNumItems(Cls);
+						if (InBox <= 0) continue;
+						const int32 Added = Inv->AddStack(FInventoryStack(FMath::Min(Want, InBox), Cls), true);
+						if (Added > 0) { B.I->Remove(Cls, Added); Want -= Added; Have += Added; }
+						if (Added < FMath::Min(Want + Added, InBox)) { bFull = true; break; }
+					}
+					const FString Name = ItemName(Cls);
+					if (Have > 0) Got->SetNumberField(Name, Have);
+					if (Want > 0) Short->SetNumberField(Name, Want);
+				}
+				J->SetObjectField(TEXT("taken"), Got);
+				J->SetObjectField(TEXT("short"), Short);
+				J->SetNumberField(TEXT("storagesNear"), Boxes.Num());
+				if (bFull) J->SetStringField(TEXT("note"), TEXT("the player's inventory is full"));
+				Result = FinishJson(J);
+				return;
+			}
 			TMap<FString, int32> Moved, Left;
 			TSet<AFGBuildableStorage*> Used;
 			for (int32 i = 0; i < Inv->GetSizeLinear(); ++i)
@@ -4766,7 +4815,7 @@ FString FMcpTools::GetToolsListJson()
 	static const TCHAR* ToolsJsonA2 = LR"json(
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
-	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's top, the build gun's second click), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"top_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
+	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's top, the build gun's second click), snap (bool, default true: splitters/mergers snap onto the nearest belt; false places one on the floor), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"top_z":{"type":"number"},"snap":{"type":"boolean"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
 	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
@@ -4782,7 +4831,7 @@ FString FMcpTools::GetToolsListJson()
 )json";
 	static const TCHAR* ToolsJsonB2 = LR"json(
 	{"name":"list_storages","description":"Storage containers (and other storages): class, location in meters, items held. Args: near_x/near_y/near_z + radius_m (default 200) to look near a point, include_empty (default false), limit (default 25, max 200).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"include_empty":{"type":"boolean"},"limit":{"type":"integer"}}}},
-	{"name":"stash","description":"Put the player's inventory (not equipment or hand slots) into storage containers within radius_m (default 30, max 300) of near_x/near_y/near_z (meters; default the player), like moving stacks across by hand: containers already holding an item first, then the nearest. keep: item names to keep. Returns moved and left (didn't fit) per item, storagesUsed.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"keep":{"type":"array","items":{"type":"string"}}}}},
+	{"name":"stash","description":"Put the player's inventory (not equipment or hand slots) into storage containers within radius_m (default 30, max 300) of near_x/near_y/near_z (meters; default the player), like moving stacks across by hand: containers already holding an item first, then the nearest. keep: item names to keep. Returns moved and left (didn't fit) per item, storagesUsed. take: [{item, count}] instead moves items the other way, from those containers (nearest first) into the player's inventory; returns taken and short.","inputSchema":{"type":"object","properties":{"take":{"type":"array","items":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"}}}},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"keep":{"type":"array","items":{"type":"string"}}}}},
 	{"name":"portable_miner","description":"Portable Miners near the player (within 300 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), list (default). Returns portableMiners: resource, x, y, holds, producing.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["place","collect","list"]},"resource":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
 	{"name":"load_game","description":"Open a save by its file name (without .sav), from the main menu or in game, like the game's Load. The world reloads right after; poll get_game_info until mapName is not the menu. Args: name.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
 	{"name":"save_game","description":"Save the running game to a named save file, like the game's own Save. Used before closing the game. Args: name (letters, digits, space, _ or -), or status=true to ask whether the save is still being written (pending).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"boolean"}}}},

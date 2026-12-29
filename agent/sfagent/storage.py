@@ -113,3 +113,31 @@ def _fill(call: Call, empty: list[tuple[float, float, float]], built: list[tuple
     if left:
         text += " Still with you (didn't fit): " + ", ".join(f"{k} {i}" for i, k in left.items()) + "."
     return {"report": text, "built": len(built), "moved": moved, "left": left}
+
+
+TAKE_RE = re.compile(r"^(?:please |can you |could you )?(?:collect|get|grab|bring|fetch|take)(?: me| out)? "
+                     r"(?:(\d+) |all (?:the |my )?|some |the |my )?([a-z][a-z .]*?)"
+                     r"(?: (?:from|out of) (?:the |my )?(?:storage|containers?|boxes|box))?[.!?]?$", re.I)
+
+
+def take_want(call: Call, text: str) -> dict[str, int] | None:
+    """'collect wire' / 'get me 50 screws': {item: count} if it names something in the containers near the player
+    (all of it when no count is given), else None so other orders ('collect from the miners') still work."""
+    m = TAKE_RE.match(text.strip())
+    if not m:
+        return None
+    from .advisor import STORE_M
+    me = call("get_player_state").get("positionMeters")
+    if not me:
+        return None
+    stored: dict[str, int] = {}
+    for b in call("list_storages", near_x=me["x"], near_y=me["y"], near_z=me["z"], radius_m=STORE_M, limit=200).get("storages", []):
+        if "StorageContainer" in b.get("class", ""):
+            for it in b.get("items", []):
+                stored[it["item"]] = stored.get(it["item"], 0) + int(it["count"])
+    said = m.group(2).lower().strip()
+    for item in stored:
+        names = {item.lower(), item.lower().rstrip("s"), item.lower() + "s"}
+        if said in names or said.rstrip("s") in names:
+            return {item: min(int(m.group(1)), stored[item]) if m.group(1) else stored[item]}
+    return None

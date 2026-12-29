@@ -135,6 +135,17 @@ starter project.
   refuses miners after a forced take-down (unexplained). Never confirm a rebuild plan unread: once a blind
   "do it" took down part of Steve's line (restored from a save). Log: devcycle/overnight_log.txt.
 
+- Dec 29 with Steve playing (No Power + No Build Cost): Rusty puts the inventory into containers ("put everything in
+  storage"; mod stash tool) and fetches from containers within 300 m ("collect wire"; stash take; the To Do plan
+  takes from storage first). Rusty watches milestones/research every 30 s (unlocks, tips, next-milestone lines).
+  Conveyor lifts: mod build top_z; a lift's bottom opening faces its local +x (turn it yaw-90 from the line), the
+  game moves it ~2 m, and with both openings free a belt snaps to the top, so belt the top first. A belt left loose
+  by rebuilding its machine keeps the other machine's opening "connected" (the mod now says what to). Splitter and
+  merger side openings are numbered the same at any yaw: pick by side, not number (side belts crossed). A Mk.1 belt
+  carries 60/min: a last stage making more gets a container per machine. Base screw setup: Pure iron node -> lift
+  up a 28 m cliff -> splitter -> two 1-2-3 lines (240 Screws/min at the Mk.1 belt limit). A hand-mining deposit
+  can share a node's spot (skip kind=deposit). Never dismantle by a broad filter: belts are found by their start point.
+
 ## Next stages, in order
 
 ### Stage A: models and benchmark (Steve chose "both, then benchmark")

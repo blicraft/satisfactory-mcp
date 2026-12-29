@@ -63,3 +63,21 @@ def test_empty_containers_near_the_player_are_used_before_building_more():
     text = " ".join(m["text"] for m in w.chat if m["sender"] == "Rusty")
     assert r.success and len(boxes(w)) == 1 and "Used 1 empty one already there" in text, text
     assert not any(w.inventory.values())
+
+
+def test_collect_an_item_takes_it_from_the_containers_and_the_to_do_list_uses_them_first():
+    # Real chat (Dec 29): "rusty collect wire" emptied the portable miners and hand-mined copper instead.
+    w, crew = setup()
+    w.fair_play = False
+    crew._call("build", query="Storage Container", x=15, y=0, z=10)
+    [b] = boxes(w)
+    b.stored.update({"Wire": 248, "Iron Plate": 49})
+    w.inventory.clear()
+    w.say("Steve", "rusty collect wire")
+    crew.poll()
+    [r] = crew.run_pending()
+    assert r.success and w.inventory.get("Wire") == 248 and b.stored["Wire"] == 0
+    from sfagent import advisor
+    plan = advisor.advise(crew._call, {"Iron Plate": 24})
+    assert plan.steps[0].tool == "stash" and plan.steps[0].args["take"] == [{"item": "Iron Plate", "count": 24}]
+    assert len(plan.steps) == 1  # nothing to craft: it's all in storage

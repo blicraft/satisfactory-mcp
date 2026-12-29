@@ -90,6 +90,9 @@ def _about(seconds: float) -> str:
     return f"about {round(seconds)} s" if seconds < 90 else f"about {round(seconds / 60)} min"
 
 
+STORE_M = 300.0  # how far the player's containers count (the same reach as collecting from portable miners)
+
+
 def look(call: Call) -> dict[str, Any]:
     """What the player has to work with near them."""
     prog = call("get_progress")
@@ -98,7 +101,15 @@ def look(call: Call) -> dict[str, Any]:
              if n.get("resource") in ORES and math.dist((n["x"], n["y"]), (me["x"], me["y"])) <= NEAR_M]
     pms = call("portable_miner", mode="list").get("portableMiners", [])
     taken = {(round(p["x"]), round(p["y"])) for p in pms}
-    return {"inventory": dict(prog.get("inventory") or {}), "me": me, "nodes": nodes, "portables": pms,
+    # What the player's storage containers near them hold (the stash tool can fetch it, within 300 m).
+    stored: dict[str, int] = {}
+    boxes = call("list_storages", near_x=me["x"], near_y=me["y"], near_z=me["z"], radius_m=STORE_M, limit=200)
+    for b in boxes.get("storages", []):
+        if "StorageContainer" not in b.get("class", ""):
+            continue  # the HUB's own storage and the like stay put
+        for it in b.get("items", []):
+            stored[it["item"]] = stored.get(it["item"], 0) + int(it["count"])
+    return {"inventory": dict(prog.get("inventory") or {}), "me": me, "nodes": nodes, "portables": pms, "stored": stored,
             "freeNodes": [n for n in nodes if (round(n["x"]), round(n["y"])) not in taken],
             "todo": call("todo", mode="list"), "fairPlay": prog.get("fairPlay")}
 
@@ -109,7 +120,9 @@ def advise(call: Call, want: dict[str, int] | None = None, goal: str | None = No
     inv = s["inventory"]
     if want is None:
         todo = s["todo"]
-        listed = ", ".join(f"{e['amount']} {e['name']}" for e in todo.get("list", []))
+        # The list counts recipe runs: "24 Iron Plate" is 24 crafts, 48 plates. Say what the player gets.
+        listed = ", ".join(f"{int(e['amount']) * (HAND[e['name']][1] if e['name'] in HAND else 1)} {e['name']}"
+                           for e in todo.get("list", []))
         want = {c["item"]: int(c["count"]) for c in todo.get("totalCost", [])}
         # A part on the list (Cable, Iron Plate for belts) shows up in totalCost as its ingredients; what is
         # wanted is the part itself.
@@ -140,6 +153,8 @@ def advise(call: Call, want: dict[str, int] | None = None, goal: str | None = No
         plan.steps.append(Step(f"Collect {got} from your portable miners", "portable_miner", {"mode": "collect"}))
         for r, n in held.items():
             avail[r] = avail.get(r, 0) + n
+    in_store = dict(s.get("stored") or {})
+    fetch: dict[str, int] = {}
     crafts: list[Step] = []
     mines: dict[str, int] = {}
     smelt: dict[str, int] = {}
@@ -153,6 +168,14 @@ def advise(call: Call, want: dict[str, int] | None = None, goal: str | None = No
         rem = qty - take
         if rem <= 0:
             return qty
+        got = min(in_store.get(item, 0), rem)  # already made and sitting in a container nearby
+        if got > 0:
+            in_store[item] -= got
+            fetch[item] = fetch.get(item, 0) + got
+            take += got
+            rem -= got
+            if rem <= 0:
+                return qty
         if item in HAND:
             ins, made, secs = HAND[item]
             n = math.ceil(rem / made)
@@ -177,6 +200,9 @@ def advise(call: Call, want: dict[str, int] | None = None, goal: str | None = No
 
     for item, n in want.items():
         make(item, n)
+    if fetch:  # first of all: what's already made, from the containers
+        plan.steps.append(Step("Take " + ", ".join(f"{n} {i}" for i, n in fetch.items()) + " from your storage containers",
+                               "stash", {"take": [{"item": i, "count": n} for i, n in fetch.items()], "radius_m": STORE_M}))
     if smelt:
         plan.notes.append(", ".join(f"{n} {i}" for i, n in smelt.items()) + " from a Smelter (can't be made by hand)")
     if nonode:
@@ -296,6 +322,9 @@ def carry_out(call: Call, wait: Callable[[float], None], steps: list[Step], repo
                 report(f"Step {k} stopped early: {h['stopped']} ({h.get('gained', 0)} {h.get('what', '')} so far)")
                 return {"done": done, "failed": st.text, "error": h["stopped"]}
             report(f"Done: {h.get('gained', 0)} {h.get('what', '')}.")
+        elif st.tool == "stash" and st.args.get("take"):
+            got = ", ".join(f"{n} {i}" for i, n in (r.get("taken") or {}).items()) or "nothing"
+            report(f"Took {got} from your storage." + (" Your inventory is full." if r.get("note") else ""))
         elif st.tool == "portable_miner":
             report("Placed the portable miner." if r.get("placed") else
                    "Collected: " + (", ".join(f"{n} {i}" for i, n in (r.get("collected") or {}).items()) or "nothing yet") + "."
