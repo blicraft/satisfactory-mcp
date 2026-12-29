@@ -3443,6 +3443,102 @@ namespace
 		return {Result.Contains(TEXT("\"error\"")), Result};
 	}
 
+	// Put the player's backpack into storage containers, like shift-clicking stacks across: containers that already
+	// hold the item first, then the nearest ones. Equipment and hand slots stay with the player.
+	FMcpToolResult ToolStash(const TSharedPtr<FJsonObject>& Args)
+	{
+		double NX = 0, NY = 0, NZ = 0, Radius = 30.0;
+		const bool bAt = Args->TryGetNumberField(TEXT("near_x"), NX) && Args->TryGetNumberField(TEXT("near_y"), NY)
+			&& Args->TryGetNumberField(TEXT("near_z"), NZ);
+		Args->TryGetNumberField(TEXT("radius_m"), Radius);
+		Radius = FMath::Clamp(Radius, 1.0, 300.0);
+		TSet<FString> Keep;
+		const TArray<TSharedPtr<FJsonValue>>* KeepArr = nullptr;
+		if (Args->TryGetArrayField(TEXT("keep"), KeepArr))
+		{
+			for (const TSharedPtr<FJsonValue>& V : *KeepArr) Keep.Add(V->AsString().ToLower());
+		}
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&]()
+		{
+			AFGCharacterPlayer* Char = PlayerChar(World);
+			UFGInventoryComponent* Inv = Char ? Char->GetInventory() : nullptr;
+			if (!Inv) { Result = TEXT("{\"error\":\"no player inventory\"}"); return; }
+			const FVector C = bAt ? FVector(NX * 100.0, NY * 100.0, NZ * 100.0) : Char->GetActorLocation();
+			struct FStashBox { AFGBuildableStorage* S; UFGInventoryComponent* I; double D; };
+			TArray<FStashBox> Boxes;
+			for (TActorIterator<AFGBuildableStorage> It(World); It; ++It)
+			{
+				if (!*It || !IsValid(*It)) continue;
+				const double D = FVector::Dist(It->GetActorLocation(), C);
+				if (D > Radius * 100.0) continue;
+				// The container's own storage, read by reflection (GetStorageInventory() AVs with drifted headers);
+				// else its biggest inventory (the first component found can be a 0-slot helper).
+				UFGInventoryComponent* Box = nullptr;
+				if (FObjectProperty* P = FindFProperty<FObjectProperty>((*It)->GetClass(), TEXT("mStorageInventory")))
+				{
+					Box = Cast<UFGInventoryComponent>(P->GetObjectPropertyValue_InContainer(*It));
+				}
+				if (!Box)
+				{
+					TArray<UFGInventoryComponent*> Invs;
+					(*It)->GetComponents<UFGInventoryComponent>(Invs);
+					for (UFGInventoryComponent* I : Invs)
+						if (I && I != Inv && (!Box || I->GetSizeLinear() > Box->GetSizeLinear())) Box = I;
+				}
+				if (Box && Box != Inv && Box->GetSizeLinear() > 0) Boxes.Add({*It, Box, D});
+			}
+			if (Boxes.Num() == 0)
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"no storage container within %.0f m\"}"), Radius);
+				return;
+			}
+			Boxes.Sort([](const FStashBox& A, const FStashBox& B) { return A.D < B.D; });
+			TMap<FString, int32> Moved, Left;
+			TSet<AFGBuildableStorage*> Used;
+			for (int32 i = 0; i < Inv->GetSizeLinear(); ++i)
+			{
+				FInventoryStack S;
+				if (!Inv->GetStackFromIndex(i, S) || !S.HasItems()) continue;
+				const FString Name = ItemName(S.Item.GetItemClass());
+				if (Keep.Contains(Name.ToLower())) continue;
+				int32 Rest = S.NumItems;
+				for (int32 Pass = 0; Pass < 2 && Rest > 0; ++Pass)  // pass 0: boxes already holding it
+				{
+					for (FStashBox& B : Boxes)
+					{
+						if (Rest <= 0) break;
+						if (Pass == 0 && B.I->GetNumItems(S.Item.GetItemClass()) == 0) continue;
+						FInventoryStack Part = S;
+						Part.NumItems = Rest;
+						const int32 Added = B.I->AddStack(Part, true);
+						if (Added > 0)
+						{
+							Inv->RemoveFromIndex(i, Added);
+							Rest -= Added;
+							Moved.FindOrAdd(Name) += Added;
+							Used.Add(B.S);
+						}
+					}
+				}
+				if (Rest > 0) Left.FindOrAdd(Name) += Rest;
+			}
+			TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+			TSharedRef<FJsonObject> M = MakeShared<FJsonObject>(), L = MakeShared<FJsonObject>();
+			for (const TPair<FString, int32>& KV : Moved) M->SetNumberField(KV.Key, KV.Value);
+			for (const TPair<FString, int32>& KV : Left) L->SetNumberField(KV.Key, KV.Value);
+			J->SetObjectField(TEXT("moved"), M);
+			J->SetObjectField(TEXT("left"), L);
+			J->SetNumberField(TEXT("storagesUsed"), Used.Num());
+			J->SetNumberField(TEXT("storagesNear"), Boxes.Num());
+			if (Left.Num() > 0) J->SetStringField(TEXT("note"), TEXT("the containers are full; the rest stayed with the player"));
+			Result = FinishJson(J);
+		});
+		return {Result.Contains(TEXT("\"error\"")), Result};
+	}
+
 	FMcpToolResult ToolPortableMiner(const TSharedPtr<FJsonObject>& Args)
 	{
 		FString Mode = TEXT("list"), Resource;
@@ -4570,6 +4666,10 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_chat_messages","description":"In-game chat after since_id, oldest first: id, sender, text, type (player, custom for bots, system, ada), worldTimeSeconds. Poll every few seconds. Args: since_id (default 0), limit (default 50).","inputSchema":{"type":"object","properties":{"since_id":{"type":"integer"},"limit":{"type":"integer"}}}},
 	{"name":"send_chat_message","description":"Post a chat message that every player sees. Args: sender (a bot name), text.","inputSchema":{"type":"object","properties":{"sender":{"type":"string"},"text":{"type":"string"}},"required":["sender","text"]}},
 	{"name":"hands","description":"Early game: the player's hands, working near the player (mining within 300 m) at the player's own pace, one job at a time. action: mine (hand-mine the nearest free solid node of resource, count actions, about 1 s each, ore goes to the player's inventory; near_x/near_y pick a node), craft (make item at a Crafting Bench or Equipment Workshop built within 100 m, count crafts, each takes the recipe's manual craft time and uses the player's ingredients), status, stop. Returns the job: done, total, gained, secondsLeft, stopped (why it ended early).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["mine","craft","status","stop"]},"item":{"type":"string"},"resource":{"type":"string"},"count":{"type":"integer"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
+)json";
+	static const TCHAR* ToolsJsonB2 = LR"json(
+	{"name":"list_storages","description":"Storage containers (and other storages): class, location in meters, items held. Args: near_x/near_y/near_z + radius_m (default 200) to look near a point, include_empty (default false), limit (default 25, max 200).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"include_empty":{"type":"boolean"},"limit":{"type":"integer"}}}},
+	{"name":"stash","description":"Put the player's inventory (not equipment or hand slots) into storage containers within radius_m (default 30, max 300) of near_x/near_y/near_z (meters; default the player), like moving stacks across by hand: containers already holding an item first, then the nearest. keep: item names to keep. Returns moved and left (didn't fit) per item, storagesUsed.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"keep":{"type":"array","items":{"type":"string"}}}}},
 	{"name":"portable_miner","description":"Portable Miners near the player (within 300 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), list (default). Returns portableMiners: resource, x, y, holds, producing.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["place","collect","list"]},"resource":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
 	{"name":"load_game","description":"Open a save by its file name (without .sav), from the main menu or in game, like the game's Load. The world reloads right after; poll get_game_info until mapName is not the menu. Args: name.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
 	{"name":"save_game","description":"Save the running game to a named save file, like the game's own Save. Used before closing the game. Args: name (letters, digits, space, _ or -), or status=true to ask whether the save is still being written (pending).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"boolean"}}}},
@@ -4582,7 +4682,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"set_train_timetable","description":"Configure timetable and self-driving status of a train. Target train by train_name or near locomotive coords. Stops: array of { station_name, near_x/y/z, rule ('once'|'full'), duration (seconds) }. Toggle self_driving (bool).","inputSchema":{"type":"object","properties":{"train_name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"self_driving":{"type":"boolean"},"stops":{"type":"array","items":{"type":"object","properties":{"station_name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"rule":{"type":"string","enum":["once","full"]},"duration":{"type":"number"}}}}}}},
 	{"name":"set_train_self_driving","description":"Enable or disable self-driving for a specific train by name. Args: train_name (string), enabled (bool, default true).","inputSchema":{"type":"object","properties":{"train_name":{"type":"string"},"enabled":{"type":"boolean"}},"required":["train_name"]}}
 )json";
-	FString BStr = FString(ToolsJsonB).TrimEnd();
+	FString BStr = (FString(ToolsJsonB) + FString(ToolsJsonB2)).TrimEnd();
 	if (BStr.EndsWith(TEXT("]"))) {
 		BStr.LeftChopInline(1);
 	}
@@ -4625,6 +4725,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("hands"))
 	{
 		return ToolHands(Args);
+	}
+	if (ToolName == TEXT("stash"))
+	{
+		return ToolStash(Args);
 	}
 	if (ToolName == TEXT("portable_miner"))
 	{

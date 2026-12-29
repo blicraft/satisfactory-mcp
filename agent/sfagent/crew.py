@@ -20,7 +20,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import advisor
+from . import advisor, storage
 from .gamedata import RAW_RESOURCES, RECIPES
 from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there
 from .macros import build_production_line, needs_short, where
@@ -371,6 +371,10 @@ class Crew:
             self.say(bot, "I don't have a plan waiting (I forget plans when I restart). Ask me "
                           f'"{bot}, what should I do next?" or "{bot}, rebuild that line" first.')
             return True
+        if storage.STASH_RE.search(t):  # "put everything in storage containers": no model, do it now
+            self._assign(Order(bot, "build storage containers and put your inventory in them", m["sender"], m["id"],
+                               steps=[advisor.Step("put your inventory into storage containers", "put_away", {})]))
+            return True
         if advisor.MINERS_RE.search(t) or advisor.GATHER_RE.match(t):  # a direct order: do it now
             if advisor.MINERS_RE.search(t):
                 st = advisor.collect_step(self._call)
@@ -427,7 +431,8 @@ class Crew:
                 r = advisor.carry_out(agent._game_json, agent._wait, order.steps,
                                       report=lambda t, n=w.name: self.say(n, t), should_stop=w.stop.is_set,
                                       jobs={"rebuild_line": self._rebuild_job(w.name, agent._wait, agent._game_json),
-                                            "build_line": self._line_job(w.name, agent._wait, agent._game_json)})
+                                            "build_line": self._line_job(w.name, agent._wait, agent._game_json),
+                                            "put_away": lambda args, c=agent._game_json: storage.put_away(c, args.get("keep"))})
                 ok = len(r["done"]) == len(order.steps)
                 summary = "All done." if ok else f"Did {len(r['done'])} of {len(order.steps)} steps."
                 result = AgentResult(True, ok, summary, 0, 0, {"advisor": 1})

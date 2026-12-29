@@ -24,7 +24,7 @@ COMPANION_FILE = Path(__file__).with_name("companion_tools.json")
 # Tools the pretend game implements. Everything else in mod_tools.json returns an error.
 IMPLEMENTED = {
     "get_game_info", "get_player_state", "list_buildables", "get_buildables_summary",
-    "find_buildables", "get_player_inventory", "set_recipe", "get_ground_z",
+    "find_buildables", "get_player_inventory", "list_storages", "set_recipe", "get_ground_z",
     "get_resource_nodes", "list_recipes", "teleport_player", "give_item", "build",
     "build_many", "build_belt", "wire", "wire_chain", "get_machine_status", "power_check", "dismantle",
     # companion API (proposed for the mod, see docs/COMPANIONS.md)
@@ -33,7 +33,7 @@ IMPLEMENTED = {
     "start_recording", "stop_recording", "get_recording",
     "lightweight_list", "lightweight_remove",
     # fair play (the mod's default): what the player can do, and in-game notices
-    "get_progress", "notify_player", "todo", "save_game", "load_game", "hands", "portable_miner",
+    "get_progress", "notify_player", "todo", "save_game", "load_game", "hands", "portable_miner", "stash",
 }
 # Tools the mod turns off in fair play.
 CHEAT_TOOLS = {"give_item", "spawn_buildable", "teleport_player", "set_phase", "move_buildable", "construct_test"}
@@ -403,7 +403,56 @@ class FakeWorld:
 
     def t_get_player_inventory(self, a):
         items = [{"item": k, "count": v} for k, v in sorted(self.inventory.items()) if v > 0]
-        return {"usedSlots": len(items), "items": items}
+        # Like the game: one slot per stack (the pretend game stacks everything by 100).
+        return {"usedSlots": sum(-(-i["count"] // self.STACK) for i in items), "items": items}
+
+    STORAGE_SLOTS = 24  # Storage Container; the pretend game stacks every item by 100
+    STACK = 100
+
+    def t_list_storages(self, a):
+        c = (float(a["near_x"]), float(a["near_y"]), float(a["near_z"])) if "near_x" in a else None
+        r = float(a.get("radius_m", 200))
+        out = []
+        for t in self.things:
+            if not t.kind.storage or (c and math.dist(t.pos, c) > r):
+                continue
+            items = [{"item": k, "count": int(v)} for k, v in t.stored.items() if int(v) > 0]
+            if items or a.get("include_empty"):
+                out.append({"class": t.kind.cls, "x": t.pos[0], "y": t.pos[1], "z": t.pos[2], "items": items})
+        return {"totalStorages": len(out), "storages": out[: int(a.get("limit", 25))]}
+
+    def t_stash(self, a):
+        """Like the mod: the player's inventory into containers near a spot, those holding the item first."""
+        c = (float(a["near_x"]), float(a["near_y"]), float(a["near_z"])) if "near_x" in a else self.player
+        r = min(300.0, max(1.0, float(a.get("radius_m", 30))))
+        keep = {str(k).lower() for k in a.get("keep", [])}
+        boxes = sorted((t for t in self.things if t.kind.storage and math.dist(t.pos, c) <= r),
+                       key=lambda t: math.dist(t.pos, c))
+        if not boxes:
+            return {"error": f"no storage container within {r:.0f} m"}
+        moved, left, used = {}, {}, set()
+        for item, n in sorted(self.inventory.items()):
+            if n <= 0 or item.lower() in keep:
+                continue
+            for first in (True, False):
+                for b in boxes:
+                    if n <= 0 or (first and not b.stored.get(item)):
+                        continue
+                    slots = sum(math.ceil(v / self.STACK) for v in b.stored.values() if v > 0)
+                    room = (self.STORAGE_SLOTS - slots) * self.STACK + (-int(b.stored.get(item, 0)) % self.STACK)
+                    k = min(n, room)
+                    if k > 0:
+                        b.stored[item] = b.stored.get(item, 0) + k
+                        n -= k
+                        moved[item] = moved.get(item, 0) + k
+                        used.add(b.id)
+            self.inventory[item] = n
+            if n:
+                left[item] = n
+        out = {"moved": moved, "left": left, "storagesUsed": len(used), "storagesNear": len(boxes)}
+        if left:
+            out["note"] = "the containers are full; the rest stayed with the player"
+        return out
 
     def t_teleport_player(self, a):
         self.player = self._pos(a)

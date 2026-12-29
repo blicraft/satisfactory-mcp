@@ -773,6 +773,60 @@
   }
  },
  {
+  "name": "list_storages",
+  "description": "Storage containers (and other storages): class, location in meters, items held. Args: near_x/near_y/near_z + radius_m (default 200) to look near a point, include_empty (default false), limit (default 25, max 200).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "near_x": {
+     "type": "number"
+    },
+    "near_y": {
+     "type": "number"
+    },
+    "near_z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    },
+    "include_empty": {
+     "type": "boolean"
+    },
+    "limit": {
+     "type": "integer"
+    }
+   }
+  }
+ },
+ {
+  "name": "stash",
+  "description": "Put the player's inventory (not equipment or hand slots) into storage containers within radius_m (default 30, max 300) of near_x/near_y/near_z (meters; default the player), like moving stacks across by hand: containers already holding an item first, then the nearest. keep: item names to keep. Returns moved and left (didn't fit) per item, storagesUsed.",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "near_x": {
+     "type": "number"
+    },
+    "near_y": {
+     "type": "number"
+    },
+    "near_z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    },
+    "keep": {
+     "type": "array",
+     "items": {
+      "type": "string"
+     }
+    }
+   }
+  }
+ },
+ {
   "name": "portable_miner",
   "description": "Portable Miners near the player (within 300 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), list (default). Returns portableMiners: resource, x, y, holds, producing.",
   "inputSchema": {
