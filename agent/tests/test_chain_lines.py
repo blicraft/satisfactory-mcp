@@ -90,3 +90,18 @@ def test_gentle_directions_are_compared_by_spread():
         return {"groundZ_m": [0.0, 1.4, 2.8, 1.0, 3.2][int(-y) // 12 % 5]}  # south: bumpy, several metres
     yaws = _ranked_yaws(lambda t, **a: ground(t, **a), 0, 0, [8, 16, 27, 33, 45, 55], [0], [])
     assert yaws[0] in (0.0, 90.0, 270.0) and yaws.index(0.0) < yaws.index(180.0)
+
+
+def test_improve_says_a_line_with_a_full_container_is_stopped_not_slow():
+    # Real chat (Dec 29): both screw lines at Steve's base sat at 12000 Screws, and the advice blamed the stages.
+    from sfagent.advisor import improve_plan
+
+    def mach(cls, x, item=None, stored=None):
+        return {"class": f"Build_{cls}_C", "x": x, "y": 0.0, "z": 0.0, "producing": False,
+                "recipeProducts": [{"item": item}] if item else [], "storedItems": stored or {}}
+    line = [mach("MinerMk1", 0), mach("SmelterMk1", 8, "Iron Ingot"), mach("ConstructorMk1", 16, "Iron Rod"),
+            mach("ConstructorMk1", 24, "Screws"), mach("StorageContainerMk1", 32, stored={"Screws": 12000})]
+    answers = {"get_player_state": {"positionMeters": {"x": 30, "y": 0, "z": 0}},
+               "get_machine_status": {"machines": line}, "get_progress": {"unlockedBuildings": []}}
+    plan = improve_plan(lambda tool, **a: answers.get(tool, {}), "Rusty")
+    assert not plan.steps and "stopped, not slow" in plan.notes[0] and "12000 Screws" in plan.notes[0], plan.notes

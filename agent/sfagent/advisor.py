@@ -370,6 +370,16 @@ def improve_plan(call: Call, bot: str) -> Plan | None:
     best = line_rate(chain, best_counts, supply)
     shape = lambda cs: " -> ".join(f"{k} {p}" for p, k in zip(chain, cs))
     plan = Plan(f"your {product} line")
+    # Stopped, not slow: nothing runs and the box at the end is holding the product (Dec 29: both screw lines at
+    # Steve's base sat at 12000 Screws while the advice blamed the rod and screw stages).
+    game_name = next((g for g, n in GAME_NAMES.items() if n == product), product)
+    ends = [m for m in ms if "StorageContainer" in m["class"] and (m.get("storedItems") or {}).get(game_name)]
+    working = [m for m in ms if ("Smelter" in m["class"] or "Constructor" in m["class"]) and m.get("producing")]
+    if ends and not working:
+        held = max((m.get("storedItems") or {}).get(game_name, 0) for m in ends)
+        plan.notes.append(f"it's stopped, not slow: the container at the end is full ({held} {game_name}), so everything "
+                          "backs up. Empty it or put another container after it and it runs again")
+        return plan
     if best <= now * 1.05:
         why = "" if split_ok else " (Splitter and Merger would let it do more)"
         plan.notes.append(f"it's already as good as I can make it with what you've unlocked{why}: "
