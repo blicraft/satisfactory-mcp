@@ -149,6 +149,16 @@ starter project.
   "A line here" = the node nearest the player (150 m), picking up Portable Miners on it (mod portable_miner pickup).
   Gentle slopes over 3.5 m: the line follows the ground (no pad); a too-steep last belt rebuilds the box level.
 
+- Steve (Dec 29): "I want you and rusty to feel comfortable in tearing down and rebuilding factories in the name of
+  efficiency" and "talk rusty through as much of it as you can": rebuild freely (backup save first: "MCP before
+  rebuild"), and give Rusty the orders in chat (scripts/overnight.py with IF guards) rather than calling macros.
+  Tier 2 automated near the base: Pure iron node (-1525,-458) plate line + Reinforced Iron Plate Assembler on a walled
+  floor; node (-1667,-266) rod line + Rotor Assembler (walled floor); concrete line at (-1290,-395); copper wire ->
+  cable at (-1480,-302); lifted screw lines at the base. Mod tool milestones lists tier costs.
+  Learned: a hand-mining rock on a node blocks the miner ("Invalid placement") until mined away; Basic Wall at yaw 0
+  runs north-south; foundations can float, so a node on a rock gets a floor at the miner's height; never put items in
+  a box whose output feeds something (an emptied Assembler input box got Limestone).
+
 ## Next stages, in order
 
 ### Stage A: models and benchmark (Steve chose "both, then benchmark")

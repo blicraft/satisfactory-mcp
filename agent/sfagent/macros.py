@@ -824,10 +824,15 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # A steady gentle slope more than a pad can level (it rises at most 3.5 m): follow the ground instead; each short
     # belt then climbs a little (Dec 29: a 10 m slope south of Steve's copper node got a pad 3.5 m up, the machines
     # stood on the ground above it and the first and last belts were too steep).
-    follow = bool(keys) and keys[0][2] > PAD_RISE_M and keys[0][3] <= STEEP_MAX
+    # The first machine's ground against the miner's height (a miner stands ~1 m above its node): a node on a rock
+    # above the ground around it (limestone nodes east of Steve's base, 2 and 10 m up) needs a floor level with the
+    # miner (foundations can stand in the air), or its first belt drops metres in 5 m.
+    g1 = None if lift or feed else call("get_ground_z", x=at(rows[0][1])[0], y=at(rows[0][1])[1]).get("groundZ_m")
+    off_level = g1 is not None and abs(float(g1) - (z0 + 1.0)) > 1.5
+    follow = bool(keys) and keys[0][2] > PAD_RISE_M and keys[0][3] <= STEEP_MAX and not off_level
     if follow:
         problems.append(f"followed the slope ({keys[0][2]:.0f} m along the line, too much for a level pad)")
-    if not lift and not follow and keys and (keys[0][3] > PAD_STEEP or keys[0][2] > PAD_SPREAD or args.get("floor")) and "Foundation (1 m)" in unlocked_all(prog):
+    if not lift and not follow and keys and (keys[0][3] > PAD_STEEP or keys[0][2] > PAD_SPREAD or args.get("floor") or off_level) and "Foundation (1 m)" in unlocked_all(prog):
         def pad_for(at_):
             cells = pad_cells([at_(u, v) for u in (12.0, uc + 5) for v in (min(min(r[3]) for r in rows) - 9,
                                                                             max(max(r[3]) for r in rows) + 9)], (x0, y0))

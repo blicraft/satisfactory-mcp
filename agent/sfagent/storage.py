@@ -56,8 +56,13 @@ def put_away(call: Call, keep: list[str] | None = None) -> dict[str, Any]:
     facing = float(st.get("yawDegrees", 0.0))
     # Empty containers already near the player are used first (a player wouldn't build new ones next to them).
     near = call("list_storages", near_x=me["x"], near_y=me["y"], near_z=me["z"], radius_m=60, include_empty=True, limit=50)
+    # ...but never one whose output feeds something: an emptied Assembler input box once got 213 Limestone.
+    fed = {(round(m["x"]), round(m["y"])) for m in call("get_machine_status", near_x=me["x"], near_y=me["y"], near_z=me["z"],
+                                                          radius_m=60, limit=80).get("machines", [])
+           if "StorageContainer" in m["class"] and any(c["dir"] == "out" and c["connected"] for c in m.get("connections", []))}
     empty = [(b["x"], b["y"], b["z"]) for b in near.get("storages", [])
-             if "StorageContainer" in b.get("class", "") and not b.get("items")][:n]
+             if "StorageContainer" in b.get("class", "") and not b.get("items")
+             and (round(b["x"]), round(b["y"])) not in fed][:n]
     n -= len(empty)
     if n == 0:
         return _fill(call, empty, [], keep)

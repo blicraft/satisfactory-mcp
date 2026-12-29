@@ -310,11 +310,14 @@ class Crew:
         """'tear down this screw line': the nearest line a bot built (within 150 m of the player), as a plan to agree
         to; its pieces and what they hold come back, and the items go into storage (Steve: "tearing down and
         rebuilding factories in the name of efficiency" is part of the game)."""
-        r = TEARDOWN_RE.match(text.strip())
+        spot = re.search(r"\s+at\s*\(?\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*\)?\s*$", text.strip())
+        r = TEARDOWN_RE.match(text.strip()[:spot.start()] if spot else text.strip())
         if not r or self.lines is None:
             return False
         product = line_product(r.group(1)) if r.group(1) else None
-        me = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
+        # "... at (-1667, -266)": that line; otherwise the one nearest the player.
+        me = ({"x": float(spot.group(1)), "y": float(spot.group(2))} if spot else
+              self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0}))
         line = self.lines.nearest(me["x"], me["y"], product=product, within_m=150)
         if not line:
             self.say(bot, "I only tear down lines I built, and none is within 150 m of you.")
@@ -422,8 +425,10 @@ class Crew:
             self.say(bot, research.status_text(self._call))
             return True
         if re.search(r"\b(?:add|build|put up|make)\b.*\bwalls?\b", t, re.I):  # "add walls around this floor"
+            at = re.search(r"at\s*\(?\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)", t)
             self._assign(Order(bot, "walls along the floor by you", m["sender"], m["id"],
-                               steps=[advisor.Step("walls along the long sides of the floor", "walls", {})]))
+                               steps=[advisor.Step("walls along the long sides of the floor", "walls",
+                                                   {"x": float(at.group(1)), "y": float(at.group(2))} if at else {})]))
             return True
         ex = extend.EXPAND_RE.search(t)
         target = (line_product(ex.group(1)) or assembly.product_for("build " + ex.group(1))) if ex else None
@@ -511,7 +516,8 @@ class Crew:
                                             "assembler_cell": lambda args, c=agent._game_json: assembly.build_cell(c, args["product"]),
                                             "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"]),
                                             "walls": lambda args, c=agent._game_json: extend.walls(
-                                                c, *(lambda p: (p["x"], p["y"]))(c("get_player_state").get("positionMeters") or {"x": 0, "y": 0}))})
+                                                c, *((args["x"], args["y"]) if "x" in args else (lambda p: (p["x"], p["y"]))(
+                                                    c("get_player_state").get("positionMeters") or {"x": 0, "y": 0})))})
                 ok = len(r["done"]) == len(order.steps)
                 summary = "All done." if ok else f"Did {len(r['done'])} of {len(order.steps)} steps."
                 result = AgentResult(True, ok, summary, 0, 0, {"advisor": 1})
