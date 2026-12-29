@@ -233,11 +233,11 @@ class Crew:
         name = re.sub(r"\s+(line|setup|one)$", "", r.group(1) or "", flags=re.I)
         product = line_product(name) if name else None
         me = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
-        # "that line": the latest within 1 km; a named one ("the iron rod line") anywhere within 5 km.
-        line = (self.lines.latest(me["x"], me["y"], product=product, within_m=5000 if product else 1000)
-                if self.lines is not None else None)
+        # "that line" is the one built last; "the iron rod line" the last of those. Lines can be far from the
+        # player (the best free node may be 1 km out), so anything within 5 km.
+        line = self.lines.latest(me["x"], me["y"], product=product, within_m=5000) if self.lines is not None else None
         if not line:
-            self.say(bot, "I only rebuild lines I built (I keep a list), and none is within 1 km of you. "
+            self.say(bot, "I only rebuild lines I built (I keep a list), and none is within 5 km of you. "
                           "Tell me what to build and I'll build it fresh.")
             return True
         standing = still_there(self._call, line)
@@ -447,9 +447,13 @@ class Crew:
                     extra = f" Problems: {'; '.join(r['problems'][:4])}." if r.get("problems") else ""
                     a = "an" if r["product"][0] in "AEIOU" else "a"
                     stages = " -> ".join(f"{st['machines']} {st['makes']}" for st in r.get("stages", []))
+                    working = f"{r['machinesProducing']} of {r['machines']} machines working"
+                    if r["machinesProducing"] < r["machines"] and not any("belt" in p or "power" in p or "recipe" in p
+                                                                          for p in r.get("problems", [])):
+                        working += " so far (the rest start as items reach them)"
                     summary = (f"Built {a} {r['product']} line on the {r['node'].get('purity') or ''} {r['node']['resource']} node "
-                               f"({stages}, about {r['expectedPerMin']:.0f}/min): {r['machinesProducing']} of {r['machines']} "
-                               f"machines working.{extra} Say \"{w.name}, rebuild that line\" any time.")
+                               f"({stages}, about {r['expectedPerMin']:.0f}/min): {working}.{extra} "
+                               f"Say \"{w.name}, rebuild that line\" any time.")
                     result = AgentResult(True, r["machinesProducing"] == r["machines"], summary, 0, 0, {"line": 1})
             elif slab:  # slab mode: deterministic, no model call
                 p = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})

@@ -68,3 +68,25 @@ def test_improve_a_players_screw_line_offers_the_better_layout():
     crew.poll()
     [res] = crew.run_pending()
     assert res.success, [m["text"] for m in w.chat if m["sender"] == "Rusty"][-3:]
+
+
+def test_a_foundation_pad_covers_the_line_and_leaves_the_miner_clear():
+    # Overnight: lines on uneven ground got "too steep" belts; a flat foundation pad keeps every port level.
+    import math
+    from sfagent.macros import pad_cells
+    line = [(0, 12), (0, 60), (-20, 12), (20, 60)]
+    cells = pad_cells(line, (0, 0))
+    assert all(math.dist(c, (0, 0)) > 14 for c in cells)  # the miner stands on the node
+    assert all((c[0] - 4) % 8 == 0 and (c[1] - 4) % 8 == 0 for c in cells)  # world-grid cells
+    assert any(abs(c[0]) <= 4 and abs(c[1] - 60) <= 4 for c in cells)  # reaches the far end
+
+
+def test_gentle_directions_are_compared_by_spread():
+    # The probe also hits buildings: a few bumps of 0.18/m beat a flatter 0.24/m step on 1.5 m of ground.
+    from sfagent.macros import _ranked_yaws
+    def ground(t, x, y):
+        if y > 0:  # north: one 1 m step, otherwise flat
+            return {"groundZ_m": 0.0 if y < 30 else 1.0}
+        return {"groundZ_m": [0.0, 1.4, 2.8, 1.0, 3.2][int(-y) // 12 % 5]}  # south: bumpy, several metres
+    yaws = _ranked_yaws(lambda t, **a: ground(t, **a), 0, 0, [8, 16, 27, 33, 45, 55], [0], [])
+    assert yaws[0] in (0.0, 90.0, 270.0) and yaws.index(0.0) < yaws.index(180.0)

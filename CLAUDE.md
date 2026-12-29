@@ -125,6 +125,16 @@ starter project.
 - Playtests reload the save at the end, so anything Steve does in game meanwhile is lost: ask Steve before
   running one while he is playing.
 
+- Overnight Dec 28-29 (Steve asleep, No Power + No Build Cost on): Rusty built 7 working lines in "MCP test_overnight"
+  (screw 1-2-3, cable, iron plate, copper ingot, concrete, iron rod on a foundation pad) and 3 foundation slabs.
+  Learned in the real game: the mod must ask the game about No Build Cost (it charged anyway); splitters/mergers
+  aren't factories (machine status missed them) and face 90 degrees off machines; constructor ports +-3 m;
+  hand-mining deposits are listed as nodes (now kind=deposit); Portable Miners block nodes; get_resource_nodes
+  needs limit=1000; forcing a yaw must keep pitch/roll (sloped nodes); a 1 m foundation's top is flat_z + 0.5;
+  ground probes hit buildings. Lines on uneven ground go on a foundation pad. One Pure iron node at (-2274,-1189)
+  refuses miners after a forced take-down (unexplained). Never confirm a rebuild plan unread: once a blind
+  "do it" took down part of Steve's line (restored from a save). Log: devcycle/overnight_log.txt.
+
 ## Next stages, in order
 
 ### Stage A: models and benchmark (Steve chose "both, then benchmark")
