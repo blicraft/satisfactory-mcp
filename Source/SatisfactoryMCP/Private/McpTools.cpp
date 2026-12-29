@@ -1,6 +1,8 @@
 #include "McpTools.h"
 
 #include "Async/Async.h"
+#include "UObject/UObjectGlobals.h"
+#include "Misc/CoreDelegates.h"
 #include "HAL/PlatformProcess.h"
 #include "Dom/JsonObject.h"
 #include "Serialization/JsonReader.h"
@@ -92,20 +94,45 @@ namespace
 		return nullptr;
 	}
 
+	// True while the game swaps worlds (loading a save, returning to the menu). Tool work then would touch a
+	// world being torn down (a crash Steve hit: get_chat_messages during load_game), so it is skipped.
+	std::atomic<bool> GMapChanging{false};
+
+	void WatchMapChanges()
+	{
+		static bool bBound = false;  // game thread only
+		if (bBound) return;
+		bBound = true;
+		FCoreUObjectDelegates::PreLoadMap.AddLambda([](const FString&) { GMapChanging.store(true); });
+		FCoreUObjectDelegates::PostLoadMapWithWorld.AddLambda([](UWorld*) { GMapChanging.store(false); });
+	}
+
+	// Runs Fn on the game thread and waits. Fn captures the caller's locals by reference, so it must never
+	// run after the caller gave up: a task still waiting at the timeout is cancelled, and one already
+	// running is waited for. 0 = waiting, 1 = running, 2 = done, 3 = cancelled.
 	bool RunOnGameThread(TFunction<void()> Fn, float TimeoutSec = 15.f)
 	{
-		auto Done = MakeShared<std::atomic<bool>>(false);
-		AsyncTask(ENamedThreads::GameThread, [Fn, Done]()
+		if (GMapChanging.load()) return false;
+		auto State = MakeShared<std::atomic<int32>>(0);
+		AsyncTask(ENamedThreads::GameThread, [Fn, State]()
 		{
-			Fn();
-			Done->store(true);
+			WatchMapChanges();
+			int32 Expected = 0;
+			if (!State->compare_exchange_strong(Expected, 1)) return;  // the caller already gave up
+			if (!GMapChanging.load() && !IsEngineExitRequested()) Fn();
+			State->store(2);
 		});
 		const double Start = FPlatformTime::Seconds();
-		while (!Done->load() && FPlatformTime::Seconds() - Start < TimeoutSec)
+		while (State->load() != 2)
 		{
+			if (FPlatformTime::Seconds() - Start >= TimeoutSec)
+			{
+				int32 Expected = 0;
+				if (State->compare_exchange_strong(Expected, 3)) return false;  // never started: safe to leave
+			}
 			FPlatformProcess::Sleep(0.002f);
 		}
-		return Done->load();
+		return true;
 	}
 
 	TSharedPtr<FJsonObject> ParseArgs(const FString& ArgsJson)

@@ -140,6 +140,15 @@ class Playtest:
         before = {ln["id"] for ln in self.crew.lines.all()}
         said = self.order("Rusty, build an iron ingot line")
         line = next((ln for ln in self.crew.lines.all() if ln["id"] not in before), None)
+        if not line and any("can't build it yet" in t for t in said):
+            # Like a player would: ask what to do, agree, and try again (the whole advise-then-help loop).
+            plan = self.order("Rusty, what should I do next?", max_replies=3)
+            if any("do it" in t for t in plan):
+                done = self.order("Rusty, do it", max_replies=12)
+                if not any("All done" in t for t in done):
+                    self.find("the advisor's plan did not finish: " + (done[-1][:160] if done else "no reply"))
+                said = self.order("Rusty, build an iron ingot line")
+                line = next((ln for ln in self.crew.lines.all() if ln["id"] not in before), None)
         if line:
             self.check_line("new iron ingot line", line)
             self.shot("built_line")
