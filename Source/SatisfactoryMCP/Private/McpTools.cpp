@@ -2952,8 +2952,9 @@ namespace
 	}
 
 	// Tell the player something in game: a pop-up (needs an OK click) and/or a chat line.
-	// ---- Early game help: the bot works near the player (Steve: about 100 m) and at the player's pace.
-	constexpr double kNearPlayerCm = 10000.0;   // 100 m
+	// ---- Early game help: the bot works near the player and at the player's pace.
+	constexpr double kNearPlayerCm = 10000.0;   // 100 m: a Crafting Bench or Equipment Workshop for hand crafting
+	constexpr double kCollectCm = 30000.0;      // 300 m (Steve): hand mining and portable miners
 	constexpr float kHandMineSeconds = 1.0f;    // one mining action, about the player's own pace
 
 	// One job for the player's "hands" at a time, like a player: mining or crafting.
@@ -3005,7 +3006,7 @@ namespace
 		return R ? ItemName(R) : FString(TEXT("?"));
 	}
 
-	// Nearest resource node to the player within 100 m, optionally of one resource, optionally near a spot.
+	// Nearest resource node to the player within 300 m, optionally of one resource, optionally near a spot.
 	AFGResourceNode* NodeNearPlayer(UWorld* World, const FString& Resource, const FVector* Spot, bool bFreeOnly,
 		bool bSolidOnly, FString& Err)
 	{
@@ -3019,7 +3020,7 @@ namespace
 		{
 			AFGResourceNode* N = *It;
 			if (!IsValid(N)) continue;
-			if (FVector::Dist2D(N->GetActorLocation(), P) > kNearPlayerCm) continue;
+			if (FVector::Dist2D(N->GetActorLocation(), P) > kCollectCm) continue;
 			TSubclassOf<UFGResourceDescriptor> R = N->GetResourceClass();
 			if (!R) continue;
 			if (bSolidOnly && UFGItemDescriptor::GetForm(R) != EResourceForm::RF_SOLID) continue;
@@ -3029,7 +3030,7 @@ namespace
 			if (D < BestD) { BestD = D; Best = N; }
 		}
 		if (!Best)
-			Err = FString::Printf(TEXT("no free %s node within 100 m of the player"), Resource.IsEmpty() ? TEXT("solid") : *Resource);
+			Err = FString::Printf(TEXT("no free %s node within 300 m of the player"), Resource.IsEmpty() ? TEXT("solid") : *Resource);
 		return Best;
 	}
 
@@ -3225,7 +3226,7 @@ namespace
 					AFGCharacterPlayer* C = WC.Get();
 					AFGResourceNode* Node = WN.Get();
 					if (!W || !C || !Node || !C->GetInventory()) { StopHands(W, TEXT("player or node gone")); return; }
-					if (FVector::Dist2D(Node->GetActorLocation(), C->GetActorLocation()) > kNearPlayerCm) { StopHands(W, TEXT("player moved more than 100 m away")); return; }
+					if (FVector::Dist2D(Node->GetActorLocation(), C->GetActorLocation()) > kCollectCm) { StopHands(W, TEXT("player moved more than 300 m away")); return; }
 					const int32 Before = C->GetInventory()->GetNumItems(Res);
 					Node->ExtractResourceAndGiveToPlayer(C, 1);  // the game's own hand mining
 					const int32 Got = C->GetInventory()->GetNumItems(Res) - Before;
@@ -3306,7 +3307,7 @@ namespace
 			for (TActorIterator<AFGPortableMiner> It(World); It; ++It)
 			{
 				if (It->mExtractResourceNode) Taken.Add(It->mExtractResourceNode);
-				if (FVector::Dist2D(It->GetActorLocation(), P) <= kNearPlayerCm) Near.Add(*It);
+				if (FVector::Dist2D(It->GetActorLocation(), P) <= kCollectCm) Near.Add(*It);
 			}
 
 			if (Mode == TEXT("place"))
@@ -3327,7 +3328,7 @@ namespace
 				{
 					AFGResourceNode* N = *It;
 					if (!IsValid(N) || N->IsOccupied() || Taken.Contains(N)) continue;
-					if (FVector::Dist2D(N->GetActorLocation(), P) > kNearPlayerCm) continue;
+					if (FVector::Dist2D(N->GetActorLocation(), P) > kCollectCm) continue;
 					TSubclassOf<UFGResourceDescriptor> R = N->GetResourceClass();
 					if (!R || UFGItemDescriptor::GetForm(R) != EResourceForm::RF_SOLID) continue;
 					if (!Resource.IsEmpty() && !ItemName(R).Contains(Resource, ESearchCase::IgnoreCase)) continue;
@@ -3336,7 +3337,7 @@ namespace
 				}
 				if (!Node)
 				{
-					Result = FString::Printf(TEXT("{\"error\":\"no free %s node within 100 m of the player without a portable miner\"}"),
+					Result = FString::Printf(TEXT("{\"error\":\"no free %s node within 300 m of the player without a portable miner\"}"),
 						Resource.IsEmpty() ? TEXT("solid") : *Resource);
 					return;
 				}
@@ -4397,8 +4398,8 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"todo","description":"The game's To Do list (the player's shopping list): put buildings on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["add","ensure","remove","list"]},"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"amount":{"type":"integer"}},"required":["query"]}}}}},
 	{"name":"get_chat_messages","description":"In-game chat after since_id, oldest first: id, sender, text, type (player, custom for bots, system, ada), worldTimeSeconds. Poll every few seconds. Args: since_id (default 0), limit (default 50).","inputSchema":{"type":"object","properties":{"since_id":{"type":"integer"},"limit":{"type":"integer"}}}},
 	{"name":"send_chat_message","description":"Post a chat message that every player sees. Args: sender (a bot name), text.","inputSchema":{"type":"object","properties":{"sender":{"type":"string"},"text":{"type":"string"}},"required":["sender","text"]}},
-	{"name":"hands","description":"Early game: the player's hands, working near the player (within 100 m) at the player's own pace, one job at a time. action: mine (hand-mine the nearest free solid node of resource, count actions, about 1 s each, ore goes to the player's inventory; near_x/near_y pick a node), craft (make item at a Crafting Bench or Equipment Workshop built within 100 m, count crafts, each takes the recipe's manual craft time and uses the player's ingredients), status, stop. Returns the job: done, total, gained, secondsLeft, stopped (why it ended early).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["mine","craft","status","stop"]},"item":{"type":"string"},"resource":{"type":"string"},"count":{"type":"integer"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
-	{"name":"portable_miner","description":"Portable Miners near the player (within 100 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), list (default). Returns portableMiners: resource, x, y, holds, producing.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["place","collect","list"]},"resource":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
+	{"name":"hands","description":"Early game: the player's hands, working near the player (mining within 300 m) at the player's own pace, one job at a time. action: mine (hand-mine the nearest free solid node of resource, count actions, about 1 s each, ore goes to the player's inventory; near_x/near_y pick a node), craft (make item at a Crafting Bench or Equipment Workshop built within 100 m, count crafts, each takes the recipe's manual craft time and uses the player's ingredients), status, stop. Returns the job: done, total, gained, secondsLeft, stopped (why it ended early).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["mine","craft","status","stop"]},"item":{"type":"string"},"resource":{"type":"string"},"count":{"type":"integer"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
+	{"name":"portable_miner","description":"Portable Miners near the player (within 300 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), list (default). Returns portableMiners: resource, x, y, holds, producing.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["place","collect","list"]},"resource":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
 	{"name":"load_game","description":"Open a save by its file name (without .sav), from the main menu or in game, like the game's Load. The world reloads right after; poll get_game_info until mapName is not the menu. Args: name.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
 	{"name":"save_game","description":"Save the running game to a named save file, like the game's own Save. Used before closing the game. Args: name (letters, digits, space, _ or -), or status=true to ask whether the save is still being written (pending).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"boolean"}}}},
 	{"name":"notify_player","description":"Tell the player something in game: a pop-up the player closes with OK, and/or a chat line. Use when a job is blocked and the player must act (unlock something, bring materials, add power). Args: message (required), title, sender (chat name), popup (default true), chat (default true).","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"title":{"type":"string"},"sender":{"type":"string"},"popup":{"type":"boolean"},"chat":{"type":"boolean"}},"required":["message"]}},

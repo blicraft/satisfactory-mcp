@@ -7,7 +7,7 @@
   you:    Rusty, do it
 
 The plan comes from the save itself (inventory, To Do list, nodes and portable miners near the player)
-with fixed rules for the early game, so advice costs no tokens. Everything stays within 100 m of the
+with fixed rules for the early game, so advice costs no tokens. Mining and portable miners stay within 300 m of the
 player and at the player's own pace (the mod's hands and portable_miner tools).
 """
 
@@ -22,7 +22,7 @@ from .macros import _build_cost
 
 Call = Callable[..., dict[str, Any]]
 
-NEAR_M = 100.0
+NEAR_M = 300.0  # Steve: collect within 300 m (crafting still needs a bench within 100 m)
 HAND_MINE_S = 1.0
 # What the player can make by hand early on: ingredients per craft, items made, about how long (s).
 # The game has the final say (the hands tool uses its real recipes); these are for planning.
@@ -168,7 +168,7 @@ def advise(call: Call, want: dict[str, int] | None = None, goal: str | None = No
     if smelt:
         plan.notes.append(", ".join(f"{n} {i}" for i, n in smelt.items()) + " from a Smelter (can't be made by hand)")
     if nonode:
-        plan.notes.append(", ".join(f"{n} {i}" for i, n in nonode.items()) + ": no node within 100 m of you")
+        plan.notes.append(", ".join(f"{n} {i}" for i, n in nonode.items()) + ": no node within 300 m of you")
     if cant:
         plan.notes.append(", ".join(f"{n} {i}" for i, n in cant.items()) + ": I can't make that by hand")
     for ore, n in mines.items():  # mining has to happen before the crafts that use it
@@ -215,7 +215,7 @@ def gather(call: Call) -> Plan:
             break  # one ore at a time keeps it at the player's pace
     out = Plan(plan.goal, steps=steps)
     if not steps:
-        out.notes.append("nothing to collect: your portable miners are empty and there's no ore node within 100 m of you")
+        out.notes.append("nothing to collect: your portable miners are empty and there's no ore node within 300 m of you")
     return out
 
 

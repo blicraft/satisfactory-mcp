@@ -202,7 +202,7 @@ class FakeWorld:
         self.rates: dict[int, dict[str, float]] = {}
         # Advanced Game Settings "No Power": machines run without a power network.
         self.no_power = False
-        # Early game help: hand jobs (one at a time) and portable miners, all within 100 m of the player.
+        # Early game help: hand jobs (one at a time) and portable miners; mining within 300 m of the player, benches within 100 m.
         self.has_bench = True
         self.hand: dict[str, Any] | None = None
         self.portables: list[dict[str, Any]] = []
@@ -822,10 +822,10 @@ class FakeWorld:
         "Wire": ({"Copper Ingot": 1}, 2, 4.0), "Cable": ({"Wire": 2}, 1, 4.0),
         "Concrete": ({"Limestone": 3}, 1, 4.0), "Screw": ({"Iron Rod": 1}, 4, 4.0),
     }
-    HAND_MINE_S, NEAR_M, PORTABLE_PER_MIN = 1.0, 100.0, 20.0
+    HAND_MINE_S, COLLECT_M, PORTABLE_PER_MIN = 1.0, 300.0, 20.0
 
     def _near_player(self, x, y):
-        return math.dist((x, y), self.player[:2]) <= self.NEAR_M
+        return math.dist((x, y), self.player[:2]) <= self.COLLECT_M
 
     def _settle_hands(self):
         h = self.hand
@@ -835,7 +835,7 @@ class FakeWorld:
         while h["done"] < due:
             if h["job"] == "mine":
                 if not self._near_player(h["x"], h["y"]):
-                    h.update(running=False, stopped="player moved more than 100 m away"); return
+                    h.update(running=False, stopped="player moved more than 300 m away"); return
                 self.inventory[h["what"]] = self.inventory.get(h["what"], 0) + h["yield"]
                 h["gained"] += h["yield"]
             else:
@@ -881,7 +881,7 @@ class FakeWorld:
             cands = [n for n in self.nodes if not n["occupied"] and self._near_player(n["x"], n["y"])
                      and res in n["resource"].lower()]
             if not cands:
-                return {"error": f"no free {res or 'solid'} node within 100 m of the player"}
+                return {"error": f"no free {res or 'solid'} node within 300 m of the player"}
             n = min(cands, key=lambda n: math.dist((n["x"], n["y"]), ref))
             self.hand = {"job": "mine", "what": n["resource"], "x": n["x"], "y": n["y"], "running": True,
                          "done": 0, "total": count, "gained": 0, "each": self.HAND_MINE_S, "start": self.now(),
@@ -917,7 +917,7 @@ class FakeWorld:
             cands = [n for n in self.nodes if not n["occupied"] and (n["x"], n["y"]) not in taken
                      and self._near_player(n["x"], n["y"]) and res in n["resource"].lower()]
             if not cands:
-                return {"error": f"no free {res or 'solid'} node within 100 m of the player without a portable miner"}
+                return {"error": f"no free {res or 'solid'} node within 300 m of the player without a portable miner"}
             n = min(cands, key=lambda n: math.dist((n["x"], n["y"]), ref))
             self.inventory["Portable Miner"] -= 1
             self.portables.append({"resource": n["resource"], "x": n["x"], "y": n["y"], "holds": 0, "since": now})

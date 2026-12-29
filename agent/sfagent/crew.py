@@ -212,7 +212,7 @@ class Crew:
             else:
                 steps = advisor.gather(self._call).steps
             if not steps:
-                self.say(bot, "Nothing to collect: your portable miners are empty and there's no ore node within 100 m of you.")
+                self.say(bot, "Nothing to collect: your portable miners are empty and there's no ore node within 300 m of you.")
             else:
                 self._assign(Order(bot, " then ".join(s.text for s in steps), m["sender"], m["id"], steps=steps))
             return True

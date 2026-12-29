@@ -42,8 +42,8 @@ def test_hand_crafting_uses_ingredients_and_stops_when_they_run_out():
 def test_far_nodes_and_missing_bench_are_refused():
     w, call = setup()
     w.player = (5000.0, 5000.0, 10.0)
-    assert "within 100 m" in call("hands", action="mine")["error"]
-    assert "within 100 m" in call("portable_miner", mode="place")["error"]
+    assert "within 300 m" in call("hands", action="mine")["error"]
+    assert "within 300 m" in call("portable_miner", mode="place")["error"]
     w.player = (100.0, 0.0, 10.0)
     w.has_bench = False
     assert "Crafting Bench" in call("hands", action="craft", item="Iron Rod")["error"]
