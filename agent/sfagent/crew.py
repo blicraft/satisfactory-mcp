@@ -22,7 +22,7 @@ from typing import Any, Callable
 
 from . import advisor
 from .gamedata import RAW_RESOURCES, RECIPES
-from .lines import LineBook, own_pieces, rebuild_line, refund_text, still_there
+from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there
 from .macros import build_production_line, needs_short, where
 from .llm import ChatModel
 from .loop import Agent, AgentResult
@@ -230,9 +230,10 @@ class Crew:
         r = REBUILD_RE.match(text.strip())
         if not r:
             return False
-        product = line_product(r.group(1)) if r.group(1) else None
+        name = re.sub(r"\s+(line|setup|one)$", "", r.group(1) or "", flags=re.I)
+        product = line_product(name) if name else None
         me = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
-        line = self.lines.nearest(me["x"], me["y"], product=product) if self.lines is not None else None
+        line = self.lines.latest(me["x"], me["y"], product=product) if self.lines is not None else None
         if not line:
             self.say(bot, "I only rebuild lines I built (I keep a list), and none is within 1 km of you. "
                           "Tell me what to build and I'll build it fresh.")
@@ -244,6 +245,11 @@ class Crew:
             return True
         # Only take apart a line that is still the way it was built: every machine, belt and box where it was
         # left (Steve's save once came back from an older save and a rebuild took a different line half apart).
+        if built_onto(self._call, line):
+            self.say(bot, f"You've built onto the {line['product']} line at ({round(line['node']['x'])}, "
+                          f"{round(line['node']['y'])}) (its container feeds something), so I won't take it apart. "
+                          f"Say \"{bot}, make this line more efficient\" near it and I'll suggest a better one beside it.")
+            return True
         solid = lambda ps: {(p["cls"], round(p["x"]), round(p["y"])) for p in ps if "PowerLine" not in p["cls"]}
         gone = solid(own_pieces(line)) - solid(standing)
         if gone:

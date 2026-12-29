@@ -211,3 +211,11 @@ def test_a_line_turns_away_from_buildings():
     flat = lambda t, **a: {"groundZ_m": 0.0}
     base = [(0.0, 20.0), (0.0, 40.0)]  # buildings to the north
     assert _flattest_yaw(flat, 0, 0, [0, 8, 16, 27], [0], base) != 0.0
+
+
+def test_no_build_cost_skips_the_material_check():
+    # Steve turned on No Build Cost for an overnight run; materials must not block lines then.
+    from sfagent.macros import check_can_build
+    prog = {"fairPlay": True, "gameSettings": {"noBuildCost": True, "noPower": True}, "inventory": {}, "unlockedBuildings": []}
+    w, call = setup()
+    assert "missing" not in check_can_build(call, ["Smelter", "Miner Mk.1"], 0, (0, 0, 0), prog=prog)

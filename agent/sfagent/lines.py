@@ -59,6 +59,13 @@ class LineBook:
     def remove(self, line_id: int) -> None:
         self._write([ln for ln in self.all() if ln["id"] != line_id])
 
+    def latest(self, x: float, y: float, product: str | None = None, within_m: float = 1000.0) -> dict[str, Any] | None:
+        """"That line": the one built most recently (within 1 km of the player), not merely the nearest
+        (the nearest was once a line the player had built onto)."""
+        cands = [ln for ln in self.all() if (not product or ln["product"].lower() == product.lower())
+                 and math.dist((ln["node"]["x"], ln["node"]["y"]), (x, y)) <= within_m]
+        return max(cands, key=lambda ln: ln["id"], default=None)
+
     def nearest(self, x: float, y: float, save: str = "", product: str | None = None,
                 within_m: float = 1000.0) -> dict[str, Any] | None:
         cands = [ln for ln in self.all() if (not save or not ln.get("save") or ln["save"] == save)
@@ -92,6 +99,19 @@ def still_there(call: Call, line: dict[str, Any]) -> list[dict[str, Any]]:
     here = snapshot(call, cx, cy, line["node"]["z"], reach)
     have = {(b["cls"], round(b["x"]), round(b["y"])) for b in here}
     return [p for p in own if (p["cls"], round(p["x"]), round(p["y"])) in have]
+
+
+def built_onto(call: Call, line: dict[str, Any]) -> bool:
+    """True when the player has built onto the line: its storage's output feeds something (Steve ran his screw
+    line off an iron line's container). Such a line is no longer the bot's alone to take apart."""
+    boxes = [p for p in line["pieces"] if "StorageContainer" in p["cls"]]
+    for b in boxes:
+        st = call("get_machine_status", near_x=b["x"], near_y=b["y"], near_z=b["z"], radius_m=2, limit=3,
+                  **{"class": "StorageContainer"})
+        for m in st.get("machines", []):
+            if any(c.get("dir") == "out" and c.get("connected") for c in m.get("connections", [])):
+                return True
+    return False
 
 
 def take_down(call: Call, pieces: list[dict[str, Any]], wait: Wait | None = None, bot: str | None = None) -> dict[str, Any]:

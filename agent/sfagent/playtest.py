@@ -98,7 +98,7 @@ class Playtest:
         if xs:
             short, long_ = sorted((max(xs) - min(xs), max(ys) - min(ys)))  # the line may run any of 4 ways
             stages = max(1, len(built.get("stages") or [1]))
-            if short > 22 + 2 * (stages - 1) or long_ > 20 + 25 * stages:  # ~45 m a stage-1 line, ~95 m for screws
+            if short > 22 + 2 * (stages - 1) or long_ > 20 + 30 * stages:  # ~47 m a stage-1 line, ~100 m for screws
                 self.find(f"{label}: spread over {long_:.0f} x {short:.0f} m (expected a tight line)")
         solid = [p for p in pieces if not any(k in p["cls"] for k in ("Belt", "PowerPole", "Attachment"))]
         for i, a in enumerate(solid):

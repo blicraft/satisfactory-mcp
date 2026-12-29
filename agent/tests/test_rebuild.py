@@ -91,3 +91,30 @@ def test_the_line_list_does_not_break_saved_patterns(tmp_path):
                             "pieces": [{"cls": "Build_MinerMk1_C", "x": 0, "y": 0, "z": 0}]})
     lib = PatternLibrary(tmp_path)
     assert lib.list() == [] and lib.get("lines") is None
+
+
+def test_rebuild_means_the_latest_line_and_never_one_the_player_built_onto(tmp_path):
+    # Overnight: "rebuild that line" picked the nearest line Rusty had built, which Steve had extended into his
+    # screw line (its container fed his rod constructor), and took 7 of its pieces down.
+    w, crew = setup(tmp_path)
+    w.say("Steve", "Rusty, build an iron ingot line")
+    crew.poll()
+    crew.run_pending()
+    first = crew.lines.all()[0]
+    w.say("Steve", "Rusty, build a copper ingot line")
+    crew.poll()
+    crew.run_pending()
+    w.say("Steve", "Rusty, rebuild that line")
+    crew.poll()
+    assert "Copper Ingot" in said(w)[-1]  # the latest, not the nearest
+    crew.pending.clear()
+    from sfagent import lines as lines_mod
+    orig = lines_mod.built_onto
+    import sfagent.crew as crew_mod
+    crew_mod.built_onto = lambda call, line: line["id"] == first["id"]
+    try:
+        w.say("Steve", "Rusty, rebuild the iron line")
+        crew.poll()
+        assert "built onto" in said(w)[-1] and crew.run_pending() == []
+    finally:
+        crew_mod.built_onto = orig

@@ -177,7 +177,7 @@ def check_can_build(call: Call, pieces: list[str], power_mw: float, at: tuple[fl
     for item, n in (extra_items or {}).items():
         total[item] = total.get(item, 0) + n
     missing = [{"item": i, "need": n, "have": int(inv.get(i, 0))} for i, n in total.items() if inv.get(i, 0) < n]
-    if missing:
+    if missing and not (prog.get("gameSettings") or {}).get("noBuildCost"):  # No Build Cost: building is free
         needs["missing"] = missing
     if not (prog.get("gameSettings") or {}).get("noPower"):
         pw = prog.get("power") or {}
@@ -433,9 +433,12 @@ def _wire_line(call: Call, targets: list[dict[str, Any]], pole_spots: list[tuple
 
 
 # Belt ports, metres from a machine's centre along the line (measured in Steve's save: smelter in -3 / out +2,
-# storage -4 / +4, miner out +8; the constructor's are a guess the playtest diagnostics will confirm).
-PORT_IN = {"Build_SmelterMk1_C": 3.0, "Build_ConstructorMk1_C": 5.0}
-PORT_OUT = {"Build_SmelterMk1_C": 2.0, "Build_ConstructorMk1_C": 5.0}
+# constructor -3 / +3, storage -4 / +4, miner out +8, splitter and merger +-1).
+PORT_IN = {"Build_SmelterMk1_C": 3.0, "Build_ConstructorMk1_C": 3.0}
+PORT_OUT = {"Build_SmelterMk1_C": 2.0, "Build_ConstructorMk1_C": 3.0}
+# Splitters and mergers face 90 degrees off machines: at yaw 0 their items flow +x, a machine's flow +y
+# (measured: at the line's yaw a splitter sent its ore sideways and every belt after it was "invalid shape").
+ATTACHMENT_YAW = 90.0
 ROW_GAP = {"Build_SmelterMk1_C": 10.0, "Build_ConstructorMk1_C": 11.0}  # side by side in a row
 
 
@@ -530,9 +533,11 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
             rows.append((None, um, None, vs))
             cursor = um + PORT_OUT.get(cls, 4.0)
         else:
+            # Side machines' belts turn 90 degrees into and out of the row: about 6 m was too tight for the
+            # merger side ("Invalid Conveyor Belt shape!"), so leave 9 m before the row and 11 m after it.
             us = cursor + 5
-            um = us + 6 + PORT_IN.get(cls, 4.0)
-            uq = um + PORT_OUT.get(cls, 4.0) + 6
+            um = us + 9 + PORT_IN.get(cls, 4.0)
+            uq = um + PORT_OUT.get(cls, 4.0) + 11
             rows.append((us, um, uq, vs))
             cursor = uq
     uc = cursor + 5 + 4  # storage (input port 4 m behind its centre)
@@ -596,7 +601,10 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
 
     # 5. Check placement, then build everything in one batch.
     #    (Under fair play a piece can still fail here for placement reasons, not cost.)
-    items = [{"query": q, "x": x, "y": y, "z": z0, **({"yaw": yaw} if yaw and "Pole" not in q else {})} for q, _, x, y in plan]
+    def yaw_for(q: str) -> float:
+        return (yaw + ATTACHMENT_YAW) % 360 if q in SPLIT_MERGE else yaw
+    items = [{"query": q, "x": x, "y": y, "z": z0, **({"yaw": yaw_for(q)} if yaw_for(q) and "Pole" not in q else {})}
+             for q, _, x, y in plan]
     # In reach-sized chunks along the line, so a bot with a body can walk it (one chunk without one).
     chunks: list[list[int]] = []
     for k in sorted(range(len(items)), key=lambda k: math.dist((items[k]["x"], items[k]["y"]), (x0, y0))):

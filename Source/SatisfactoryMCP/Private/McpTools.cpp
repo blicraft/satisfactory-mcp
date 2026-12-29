@@ -1221,6 +1221,14 @@ namespace
 		return Char ? Char->GetInventory() : nullptr;
 	}
 
+	// The game's No Build Cost (the session cheat or the player's Advanced Game Setting): building is free then.
+	// The mod checks and charges build costs itself, so it must ask (Steve turned it on; the mod kept charging).
+	bool FreeBuilds(UWorld* World)
+	{
+		UFGInventoryComponent* Inv = PlayerInventory(World);
+		return Inv && Inv->GetNoBuildCost();
+	}
+
 	// Ingredients (times Mult) the player's inventory lacks; empty when affordable.
 	TArray<TSharedPtr<FJsonValue>> MissingItems(UWorld* World, TSubclassOf<UFGRecipe> Recipe, int32 Mult)
 	{
@@ -1267,7 +1275,7 @@ namespace
 			if (!By.IsEmpty()) J->SetStringField(TEXT("unlockedBy"), By);
 			return FinishJson(J);
 		}
-		TArray<TSharedPtr<FJsonValue>> Miss = MissingItems(World, Recipe, Mult);
+		TArray<TSharedPtr<FJsonValue>> Miss = FreeBuilds(World) ? TArray<TSharedPtr<FJsonValue>>() : MissingItems(World, Recipe, Mult);
 		if (Miss.Num() > 0)
 		{
 			J->SetStringField(TEXT("error"), TEXT("not enough materials"));
@@ -1490,7 +1498,7 @@ namespace
 		}
 
 		int32 Deducted = 0;
-		if (Inv)
+		if (Inv && !FreeBuilds(World))
 		{
 			for (const FItemAmount& C : Cost)
 			{
@@ -2072,8 +2080,9 @@ namespace
 			if (UFunction* RF = Target->FindFunction(FName(TEXT("GetDismantleRefund"))))
 			{
 				AFGGameState* GS = World->GetGameState<AFGGameState>();
+				// With No Build Cost the game refunds only what the building holds, never its cost (no free items).
 				const bool bNoCost = ReadBoolProp(GS, TEXT("mCheatNoCost")) ||
-					ReadBoolProp(PC ? (UObject*)PC->PlayerState : nullptr, TEXT("NoBuildCost"));
+					ReadBoolProp(PC ? (UObject*)PC->PlayerState : nullptr, TEXT("NoBuildCost")) || FreeBuilds(World);
 				TArray<uint8> Buf;
 				Buf.SetNumZeroed(FMath::Max<int32>(RF->ParmsSize, 1));
 				for (TFieldIterator<FProperty> It(RF); It && It->HasAnyPropertyFlags(CPF_Parm); ++It) It->InitializeValue_InContainer(Buf.GetData());
@@ -2522,7 +2531,7 @@ namespace
 					bConn ? TEXT("true") : TEXT("false"), bSame ? TEXT("true") : TEXT("false"), *AInfo, *BInfo);
 				return;
 			}
-			ChargePlayer(World, LineRecipe, LineUnits);
+			if (!FreeBuilds(World)) ChargePlayer(World, LineRecipe, LineUnits);
 			Result = FString::Printf(TEXT("{\"built\":\"Build_PowerLine\",\"at\":{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f},\"sameCircuit\":true,\"a\":%s,\"b\":%s}"),
 				WL.X / 100.0, WL.Y / 100.0, WL.Z / 100.0, *AInfo, *BInfo);
 		});
@@ -2677,8 +2686,11 @@ namespace
 			}
 			if (!ConnectPair(Prev, CompB)) { Result = TEXT("{\"error\":\"final wire failed\"}"); return; }
 			Wires++;
-			ChargePlayer(World, PoleRecipe, Poles);
-			ChargePlayer(World, LineRecipe, WireUnits(Len));
+			if (!FreeBuilds(World))
+			{
+				ChargePlayer(World, PoleRecipe, Poles);
+				ChargePlayer(World, LineRecipe, WireUnits(Len));
+			}
 			const bool bSame = CircuitOf(CompA) && CircuitOf(CompA) == CircuitOf(CompB);
 			Result = FString::Printf(TEXT("{\"poles\":%d,\"wires\":%d,\"sameCircuit\":%s,\"poleClass\":\"%s\",\"a\":%s,\"b\":%s}"),
 				Poles, Wires, bSame ? TEXT("true") : TEXT("false"), *PoleCls->GetName(), *AInfo, *BInfo);
@@ -2839,14 +2851,17 @@ namespace
 			const FString F = LowerUnicode(ClassFilter);
 			TArray<TSharedPtr<FJsonValue>> Machines;
 			int32 Total = 0;
-			for (TActorIterator<AFGBuildableFactory> It(World); It; ++It)
+			// Factories, plus conveyor splitters and mergers (not factories in the game, but a line builder has
+			// to find them and their ports afterwards; without them every split line failed "not found").
+			for (TActorIterator<AFGBuildable> It(World); It; ++It)
 			{
 				if (!*It || !IsValid(*It) || (*It)->IsValidLowLevelFast(true) == false) continue;
-				AFGBuildableFactory* M = *It;
-				if (!M || !IsValid(M) || M->IsValidLowLevelFast(true) == false) continue;
-				const FVector Loc = M->GetActorLocation();
+				AFGBuildable* B = *It;
+				AFGBuildableFactory* M = Cast<AFGBuildableFactory>(B);
+				const FString Cls = B->GetClass()->GetName();
+				if (!M && !Cls.Contains(TEXT("ConveyorAttachment"))) continue;
+				const FVector Loc = B->GetActorLocation();
 				if (FVector::Dist(Loc, Center) > Radius * 100.0) continue;
-				const FString Cls = M->GetClass()->GetName();
 				if (!F.IsEmpty() && !LowerUnicode(Cls).Contains(F)) continue;
 				++Total;
 				if (Machines.Num() >= Limit) continue;
@@ -2857,10 +2872,13 @@ namespace
 				J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
 				J->SetNumberField(TEXT("z"), Loc.Z / 100.0);
 				// Whether it is actually working, so an agent can check its own builds.
-				J->SetBoolField(TEXT("producing"), M->IsProducing());
-				J->SetNumberField(TEXT("productivity"), FMath::RoundToDouble(M->GetProductivity() * 100.0) / 100.0);
-				J->SetBoolField(TEXT("hasPower"), M->HasPower());
-				if (AFGBuildableStorage* Store = Cast<AFGBuildableStorage>(M))
+				if (M)
+				{
+					J->SetBoolField(TEXT("producing"), M->IsProducing());
+					J->SetNumberField(TEXT("productivity"), FMath::RoundToDouble(M->GetProductivity() * 100.0) / 100.0);
+					J->SetBoolField(TEXT("hasPower"), M->HasPower());
+				}
+				if (AFGBuildableStorage* Store = Cast<AFGBuildableStorage>(B))
 				{
 					TSharedRef<FJsonObject> Held = MakeShared<FJsonObject>();
 					if (UFGInventoryComponent* Inv = Store->GetStorageInventory())
@@ -2877,7 +2895,7 @@ namespace
 					J->SetObjectField(TEXT("storedItems"), Held);
 				}
 
-				if (AFGBuildableManufacturer* Manu = Cast<AFGBuildableManufacturer>(M))
+				if (AFGBuildableManufacturer* Manu = Cast<AFGBuildableManufacturer>(B))
 				{
 					TSubclassOf<UFGRecipe> Recipe = Manu->GetCurrentRecipe();
 					const UFGRecipe* RCDO = Recipe ? Recipe.GetDefaultObject() : nullptr;
@@ -2901,7 +2919,7 @@ namespace
 
 				TArray<TSharedPtr<FJsonValue>> Conns;
 				TArray<UFGFactoryConnectionComponent*> CompArray;
-				M->GetComponents<UFGFactoryConnectionComponent>(CompArray);
+				B->GetComponents<UFGFactoryConnectionComponent>(CompArray);
 				for (UFGFactoryConnectionComponent* C : CompArray)
 				{
 					if (!C) continue;
@@ -2925,7 +2943,7 @@ namespace
 
 				TArray<TSharedPtr<FJsonValue>> Power;
 				TArray<UFGPowerConnectionComponent*> PComps;
-				M->GetComponents<UFGPowerConnectionComponent>(PComps);
+				B->GetComponents<UFGPowerConnectionComponent>(PComps);
 				for (UFGPowerConnectionComponent* PC : PComps)
 				{
 					if (!PC) continue;
@@ -2966,7 +2984,7 @@ namespace
 			APlayerController* PC = World->GetFirstPlayerController();
 			TSharedRef<FJsonObject> Settings = MakeShared<FJsonObject>();
 			Settings->SetBoolField(TEXT("noBuildCost"), ReadBoolProp(GS, TEXT("mCheatNoCost")) ||
-				ReadBoolProp(PC ? (UObject*)PC->PlayerState : nullptr, TEXT("NoBuildCost")));
+				ReadBoolProp(PC ? (UObject*)PC->PlayerState : nullptr, TEXT("NoBuildCost")) || FreeBuilds(World));
 			Settings->SetBoolField(TEXT("noPower"), ReadBoolProp(GS, TEXT("mCheatNoPower")));
 			Root->SetObjectField(TEXT("gameSettings"), Settings);
 

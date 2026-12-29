@@ -243,7 +243,9 @@ class FakeWorld:
         x, y, z = pos
         # Like the real game at yaw 0: inputs on the -y side, outputs on the +y side (items flow north);
         # a yaw turns them the way the game does (local +y points to (-sin, cos)).
-        c, s_ = math.cos(math.radians(yaw)), math.sin(math.radians(yaw))
+        # Splitters and mergers face 90 degrees off machines, as in the real game (their items flow +x at yaw 0).
+        native = -90.0 if "ConveyorAttachment" in kind.cls else 0.0
+        c, s_ = math.cos(math.radians(yaw + native)), math.sin(math.radians(yaw + native))
         turn = lambda dx, dy: (x + dx * c - dy * s_, y + dx * s_ + dy * c, z + 1.0)
         for i in range(kind.inputs):
             t.conns.append(Connector(t, "in", turn(2.0 * i, -4.0)))
