@@ -68,6 +68,7 @@ PAD_STEEP, PAD_SPREAD = 0.06, 1.5  # above either, the line goes on a flat found
 PAD_CONCRETE = 5  # about what a 1 m foundation costs
 STEEP_GENTLE = 0.25  # below this everywhere, directions are compared by total spread (the ground probe also hits
                      # buildings, so a few bumps are often an old machine, not the land)
+PAD_MAX_SPREAD = 8.0  # metres of ground height along a line that a pad (at most 3.5 m up) can still even out
 
 
 def pad_cells(points: list[tuple[float, float]], node: tuple[float, float]) -> list[tuple[float, float]]:
@@ -116,6 +117,13 @@ def _ranked_yaws(call: Call, x0: float, y0: float, us: list[float], vs: list[flo
     if keys is not None:
         keys.extend(k for k, _ in sorted(keyed))
     return [y for _, y in sorted(keyed)]
+
+
+def _remove_pad(call: Call, pad: list[tuple[float, float]], pad_top: float) -> None:
+    """Take up a foundation pad laid for a line that then couldn't be placed (foundations are lightweight
+    instances, so they go by position)."""
+    for px, py in pad:
+        call("lightweight_remove", x=px, y=py, z=pad_top - 0.5, radius_m=1.5)
 
 
 def belt_plates(n: int) -> int:
@@ -554,9 +562,12 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     if args.get("node_x") is not None and args.get("node_y") is not None:
         node = {"resource": resource, "x": float(args["node_x"]), "y": float(args["node_y"]),
                 "z": float(args.get("node_z", here["z"])), "purity": None}
-        for nd in call("get_resource_nodes", limit=1000).get("nodes", []):
-            if math.dist((nd["x"], nd["y"]), (node["x"], node["y"])) < 4:
-                node = nd
+        # The nearest real node: a hand-mining deposit can share the spot (Steve's base iron node has one 0.8 m
+        # off), and snapping to it gave "Must be placed on a Resource Node!" in every direction.
+        close = [nd for nd in call("get_resource_nodes", limit=1000).get("nodes", [])
+                 if nd.get("kind", "node") == "node" and math.dist((nd["x"], nd["y"]), (node["x"], node["y"])) < 4]
+        if close:
+            node = min(close, key=lambda nd: math.dist((nd["x"], nd["y"]), (node["x"], node["y"])))
     else:
         node = _free_node(call, resource, (here["x"], here["y"]),
                           grid=(grid_hint["px"], grid_hint["py"]) if grid_hint else None)
@@ -618,6 +629,11 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
             if nxt:
                 return build_production_line(call, wait, {**args, "_tried": tried, "node_x": nxt["x"], "node_y": nxt["y"],
                                                          "node_z": nxt["z"], "_auto_node": True}, bot)
+    # Still steep after that (a cliff, or every flat way blocked by buildings): a pad can rise only 3.5 m, so
+    # don't build (Dec 29: next to Steve's base the one clear way ran up a 33 m cliff; half the line ended on top).
+    if keys and keys[0][3] > STEEP_MAX and keys[0][2] > PAD_MAX_SPREAD:
+        return _err(f"no room for the line at this node: the clear way runs into a {keys[0][2]:.0f} m climb "
+                    f"and the flat ways are blocked by buildings", direction={"scores": keys})
     n = sum(counts)
     n_belts = 2 + sum((2 * k if k > 1 else 0) + (1 if k == 1 else 2) for k in counts) - 1
 
@@ -749,6 +765,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     else:
         if claim_id:
             call("release_area", claim_id=claim_id)
+        _remove_pad(call, pad, pad_top)  # a failed line leaves no pad behind (each retry once stacked another)
         return _err("can't place the line here (tried all four directions)", reasons=first_bad)
     # What stands near the site now, so the line's own pieces can be told apart afterwards (for rebuilds).
     reach = uc / 2 + 30.0 + (min(math.dist((grid["px"], grid["py"]), (cx, cy)), 110.0) if grid else 0.0)
