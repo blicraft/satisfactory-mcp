@@ -3088,6 +3088,25 @@ namespace
 		return Best;
 	}
 
+	// A part's recipe (Cable, Iron Plate, ...) for the To Do list: any unlocked recipe whose first product is
+	// the item, standard before alternates. Buildings go through RecipeFor instead.
+	TSubclassOf<UFGRecipe> ItemRecipeFor(UWorld* World, const FString& Query)
+	{
+		TSubclassOf<UFGRecipe> Best = nullptr;
+		for (TObjectIterator<UClass> It; It; ++It)
+		{
+			UClass* C = *It;
+			if (!C->IsChildOf(UFGRecipe::StaticClass()) || C->HasAnyClassFlags(CLASS_Abstract)) continue;
+			TSubclassOf<UFGRecipe> R = C;
+			if (UFGRecipe::GetProducedIn(R).IsEmpty()) continue;
+			const TArray<FItemAmount> Prods = UFGRecipe::GetProducts(R);
+			if (Prods.IsEmpty() || !Prods[0].ItemClass || !ItemName(Prods[0].ItemClass).Equals(Query, ESearchCase::IgnoreCase)) continue;
+			if (!IsRecipeUnlocked(World, R)) continue;
+			if (!Best || !C->GetName().Contains(TEXT("Alternate"))) Best = R;
+		}
+		return Best;
+	}
+
 	// ---- In-game chat, read and write (the crew takes orders from chat). The game's messages have no
 	// ids, so the mod numbers them as it first sees them (by server time stamp); poll every few seconds.
 	struct FSeenChat { int32 Id; float Ts; FString Sender, Text, Type; double WorldTime; };
@@ -3592,8 +3611,20 @@ namespace
 			{
 				TSharedRef<FJsonObject> E = MakeShared<FJsonObject>();
 				E->SetStringField(TEXT("query"), W.Key);
-				TSubclassOf<UFGRecipe> R = RecipeFor(*W.Key);
-				if (!R) { E->SetStringField(TEXT("error"), TEXT("no buildable recipe matched")); Done.Add(MakeShared<FJsonValueObject>(E)); continue; }
+				// An exact part name first (Cable: the building search would match a locked "...Cable..." building),
+				// then a building. The list counts recipe runs, so a part's item count becomes runs.
+				int32 Runs = W.Value;
+				TSubclassOf<UFGRecipe> R = ItemRecipeFor(World, W.Key);
+				const bool bPart = R && !UFGRecipe::GetProducedIn(R).ContainsByPredicate(
+					[](TSubclassOf<UObject> C) { return C && C->GetName().Contains(TEXT("BuildGun")); });
+				if (bPart)
+				{
+					const TArray<FItemAmount> Prods = UFGRecipe::GetProducts(R);
+					if (!Prods.IsEmpty() && Prods[0].Amount > 1) Runs = FMath::DivideAndRoundUp(Runs, Prods[0].Amount);
+					E->SetBoolField(TEXT("part"), true);
+				}
+				else R = RecipeFor(*W.Key);
+				if (!R) { E->SetStringField(TEXT("error"), TEXT("no building or part recipe matched")); Done.Add(MakeShared<FJsonValueObject>(E)); continue; }
 				if (Mode != TEXT("remove") && !IsRecipeUnlocked(World, R))
 				{
 					// The game's list only takes what this save can build.
@@ -3605,9 +3636,9 @@ namespace
 				UFGShoppingListObject* Obj = SL->GetShoppingListObjectFromClass(R.Get(), bFound);
 				const int32 Cur = (Obj && bFound) ? Obj->GetAmount() : 0;
 				int32 New = Cur;
-				if (Mode == TEXT("add")) New = Cur + W.Value;
-				else if (Mode == TEXT("ensure")) New = FMath::Max(Cur, W.Value);
-				else if (Mode == TEXT("remove")) New = FMath::Max(0, Cur - W.Value);
+				if (Mode == TEXT("add")) New = Cur + Runs;
+				else if (Mode == TEXT("ensure")) New = FMath::Max(Cur, Runs);
+				else if (Mode == TEXT("remove")) New = FMath::Max(0, Cur - Runs);
 				if (New != Cur)
 				{
 					if (Obj && bFound) Obj->SetAmount(New);
@@ -4395,7 +4426,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"wire_chain","description":"Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Fair play: no span longer than the game allows. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"},"spacing_m":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
 	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
-	{"name":"todo","description":"The game's To Do list (the player's shopping list): put buildings on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["add","ensure","remove","list"]},"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"amount":{"type":"integer"}},"required":["query"]}}}}},
+	{"name":"todo","description":"The game's To Do list (the player's shopping list): put buildings (or parts such as Cable) on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building or part name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["add","ensure","remove","list"]},"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"amount":{"type":"integer"}},"required":["query"]}}}}},
 	{"name":"get_chat_messages","description":"In-game chat after since_id, oldest first: id, sender, text, type (player, custom for bots, system, ada), worldTimeSeconds. Poll every few seconds. Args: since_id (default 0), limit (default 50).","inputSchema":{"type":"object","properties":{"since_id":{"type":"integer"},"limit":{"type":"integer"}}}},
 	{"name":"send_chat_message","description":"Post a chat message that every player sees. Args: sender (a bot name), text.","inputSchema":{"type":"object","properties":{"sender":{"type":"string"},"text":{"type":"string"}},"required":["sender","text"]}},
 	{"name":"hands","description":"Early game: the player's hands, working near the player (mining within 300 m) at the player's own pace, one job at a time. action: mine (hand-mine the nearest free solid node of resource, count actions, about 1 s each, ore goes to the player's inventory; near_x/near_y pick a node), craft (make item at a Crafting Bench or Equipment Workshop built within 100 m, count crafts, each takes the recipe's manual craft time and uses the player's ingredients), status, stop. Returns the job: done, total, gained, secondsLeft, stopped (why it ended early).","inputSchema":{"type":"object","properties":{"action":{"type":"string","enum":["mine","craft","status","stop"]},"item":{"type":"string"},"resource":{"type":"string"},"count":{"type":"integer"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},

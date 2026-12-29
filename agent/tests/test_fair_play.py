@@ -158,3 +158,16 @@ def test_locked_splitter_and_merger_fall_back_to_a_simple_line():
     assert r["machines"] == r["machinesProducing"] == 1, r
     assert any("simple line" in p for p in r["problems"]) and w.notices == []
     assert not any("Splitter" in t.kind.cls or "Merger" in t.kind.cls for t in w.things)
+
+
+def test_short_only_on_cable_puts_cable_on_the_to_do_list():
+    # Real log: the buildings were affordable but the power line was 2 Cable short, and nothing went on the list.
+    w, call = setup()
+    w.inventory["Cable"] = 0
+    r = build_production_line(call, w.advance, {"product": "iron ingot"})
+    if not any(m["item"] == "Cable" for m in r.get("needs", {}).get("missing", [])):
+        return  # this layout needs no Cable
+    assert w.todo.get("Cable", 0) >= 1 and "Cable" in w.notices[0]["message"]
+    w.inventory["Cable"] = 50
+    r = build_production_line(call, w.advance, {"product": "iron ingot"})
+    assert r.get("machinesProducing") and "Cable" not in w.todo  # built: Cable comes back off

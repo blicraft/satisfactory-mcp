@@ -154,8 +154,15 @@ def add_to_todo(call: Call, pieces: list[str], needs: dict[str, Any]) -> list[st
     if not needs.get("missing"):
         return []
     items = _todo_items(pieces, {lk["what"] for lk in needs.get("locked", [])})
-    r = call("todo", mode="ensure", items=items) if items else {}
-    return [f"{c['now']} {c['item']}" for c in r.get("changed", []) if "error" not in c and c.get("now")]
+    r = call("todo", mode="ensure", items=items) if items else call("todo", mode="list")
+    changed = list(r.get("changed", []))
+    # Parts the buildings don't cover (the Cable for power lines) go on as their own recipes.
+    covered = {c["item"]: int(c["count"]) for c in r.get("totalCost", [])}
+    extra = [{"query": m["item"], "amount": m["need"] - covered.get(m["item"], 0)} for m in needs["missing"]
+             if m["need"] > covered.get(m["item"], 0)]
+    if extra:
+        changed += call("todo", mode="ensure", items=extra).get("changed", [])
+    return [f"{c['now']} {c['item']}" for c in changed if "error" not in c and c.get("now")]
 
 
 def take_off_todo(call: Call, pieces: list[str]) -> None:
@@ -435,6 +442,8 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         problems += [why(r) for r in built.get("results", []) if "built" not in r]
     if prog.get("fairPlay"):
         take_off_todo(call, [items[k]["query"] for k, r in enumerate(built.get("results", [])) if "built" in r])
+        if cable and not built.get("failed"):  # the line's Cable came off the list with it (it's used when wiring)
+            call("todo", mode="remove", items=[{"query": "Cable", "amount": cable}])
 
     # 6. Find what we built and connect it.
     st = call("get_machine_status", near_x=cx, near_y=cy, near_z=z0, radius_m=35, limit=30)

@@ -672,7 +672,7 @@
  },
  {
   "name": "todo",
-  "description": "The game's To Do list (the player's shopping list): put buildings on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.",
+  "description": "The game's To Do list (the player's shopping list): put buildings (or parts such as Cable) on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building or part name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.",
   "inputSchema": {
    "type": "object",
    "properties": {

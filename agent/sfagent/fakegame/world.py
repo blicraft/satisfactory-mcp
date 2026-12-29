@@ -959,22 +959,27 @@ class FakeWorld:
         changed = []
         for it in items:
             k = _match_kind(str(it["query"]))
-            if not k:
-                changed.append({"query": it["query"], "error": "no buildable recipe matched"})
+            part = None if k else next((p for p in self.HAND_RECIPES if p.lower() == str(it["query"]).lower()), None)
+            if not k and not part:
+                changed.append({"query": it["query"], "error": "no building or part recipe matched"})
                 continue
-            if mode != "remove" and k.product in self.locked:
+            if k and mode != "remove" and k.product in self.locked:
                 changed.append({"query": it["query"], "error": "locked"})
                 continue
-            n, cur = max(0, int(it.get("amount", 1))), self.todo.get(k.product, 0)
+            name = k.product if k else part
+            n, cur = max(0, int(it.get("amount", 1))), self.todo.get(name, 0)
+            if part:  # the list counts recipe runs, like the game
+                n = -(-n // self.HAND_RECIPES[part][1])
             new = {"add": cur + n, "ensure": max(cur, n), "remove": max(0, cur - n)}[mode]
             if new:
-                self.todo[k.product] = new
+                self.todo[name] = new
             else:
-                self.todo.pop(k.product, None)
-            changed.append({"query": it["query"], "item": k.product, "was": cur, "now": new})
+                self.todo.pop(name, None)
+            changed.append({"query": it["query"], "item": name, "was": cur, "now": new, **({"part": True} if part else {})})
         cost: dict[str, int] = {}
         for name, n in self.todo.items():
-            for i, c in next(k for k in KINDS + [BELT_KIND] if k.product == name).cost.items():
+            kind = next((k for k in KINDS + [BELT_KIND] if k.product == name), None)
+            for i, c in (kind.cost if kind else self.HAND_RECIPES[name][0]).items():
                 cost[i] = cost.get(i, 0) + c * n
         out = {"list": [{"name": k, "amount": v} for k, v in self.todo.items()],
                "totalCost": [{"item": i, "count": c} for i, c in cost.items()]}
