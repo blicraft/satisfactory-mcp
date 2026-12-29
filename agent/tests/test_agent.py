@@ -133,7 +133,7 @@ def test_dismantle_refunds_and_frees_node():
     err, r = call(w, "dismantle", x=n["x"], y=n["y"], z=n["z"], apply=False)
     assert r["apply"] is False and n["occupied"]
     err, r = call(w, "dismantle", x=n["x"], y=n["y"], z=n["z"])
-    assert r == {"dismantled": "Build_MinerMk1_C", "gone": True} and not n["occupied"]
+    assert r["dismantled"] == "Build_MinerMk1_C" and r["gone"] and r["refunded"] and not n["occupied"]
 
 
 # ---------- MCP over HTTP, same shape as the mod ----------

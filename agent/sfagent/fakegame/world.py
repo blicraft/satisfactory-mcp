@@ -1049,7 +1049,7 @@ class FakeWorld:
         for i, c in t.kind.cost.items():
             inv[i] = inv.get(i, 0) + c
         self._event(a, "dismantle", id=t.id, cls=t.kind.cls)
-        return {"dismantled": t.kind.cls, "gone": True}
+        return {"dismantled": t.kind.cls, "gone": True, "refunded": dict(t.kind.cost)}
 
     def _remove_belt(self, belt: Thing) -> None:
         for c in (belt.src, belt.dst):

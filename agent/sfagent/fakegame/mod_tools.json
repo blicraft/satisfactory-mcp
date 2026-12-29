@@ -879,7 +879,7 @@
  },
  {
   "name": "dismantle",
-  "description": "Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).",
+  "description": "Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Refunds like the build gun: its cost and what it holds go into the player's inventory (refuses if they don't fit). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).",
   "inputSchema": {
    "type": "object",
    "properties": {

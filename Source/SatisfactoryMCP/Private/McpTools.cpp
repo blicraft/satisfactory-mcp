@@ -2007,16 +2007,77 @@ namespace
 				Result = FString::Printf(TEXT("{\"error\":\"dismantle function not found\",\"class\":\"%s\"}"), *Cls);
 				return;
 			}
+			// Respect the game's own "can this be dismantled" (the HUB and some story pieces can't).
+			if (UFunction* CF = Target->FindFunction(FName(TEXT("CanDismantle"))))
+			{
+				TArray<uint8> CB;
+				CB.SetNumZeroed(FMath::Max<int32>(CF->ParmsSize, 1));
+				Target->ProcessEvent(CF, CB.GetData());
+				FBoolProperty* RetP = CastField<FBoolProperty>(CF->GetReturnProperty());
+				if (RetP && !RetP->GetPropertyValue_InContainer(CB.GetData()))
+				{
+					Result = FString::Printf(TEXT("{\"error\":\"the game says this can't be dismantled\",\"class\":\"%s\"}"), *Cls);
+					return;
+				}
+			}
+			// Refund like the build gun: the game's own GetDismantleRefund (build cost, plus what the building
+			// holds) goes into the player's inventory. If it doesn't all fit, nothing is dismantled.
+			TArray<FInventoryStack> Refund;
+			bool bRefundRead = false;
+			APlayerController* PC = World->GetFirstPlayerController();
+			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+			UFGInventoryComponent* Inv = Char ? Char->GetInventory() : nullptr;
+			if (UFunction* RF = Target->FindFunction(FName(TEXT("GetDismantleRefund"))))
+			{
+				AFGGameState* GS = World->GetGameState<AFGGameState>();
+				const bool bNoCost = ReadBoolProp(GS, TEXT("mCheatNoCost")) ||
+					ReadBoolProp(PC ? (UObject*)PC->PlayerState : nullptr, TEXT("NoBuildCost"));
+				TArray<uint8> Buf;
+				Buf.SetNumZeroed(FMath::Max<int32>(RF->ParmsSize, 1));
+				for (TFieldIterator<FProperty> It(RF); It && It->HasAnyPropertyFlags(CPF_Parm); ++It) It->InitializeValue_InContainer(Buf.GetData());
+				FArrayProperty* OutP = nullptr;
+				for (TFieldIterator<FProperty> It(RF); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+				{
+					if (FArrayProperty* AP = CastField<FArrayProperty>(*It)) OutP = AP;
+					else if (FBoolProperty* BP = CastField<FBoolProperty>(*It)) BP->SetPropertyValue_InContainer(Buf.GetData(), bNoCost);
+				}
+				if (OutP)
+				{
+					Target->ProcessEvent(RF, Buf.GetData());
+					Refund = *OutP->ContainerPtrToValuePtr<TArray<FInventoryStack>>(Buf.GetData());
+					bRefundRead = true;
+				}
+				for (TFieldIterator<FProperty> It(RF); It && It->HasAnyPropertyFlags(CPF_Parm); ++It) It->DestroyValue_InContainer(Buf.GetData());
+			}
+			if (bRefundRead && Inv && !Refund.IsEmpty() && !Inv->HasEnoughSpaceForStacks(Refund) && !bForce)
+			{
+				int32 N = 0;
+				for (const FInventoryStack& S : Refund) N += S.NumItems;
+				Result = FString::Printf(TEXT("{\"error\":\"the player's inventory has no room for the refund (%d items), so nothing was dismantled\",\"class\":\"%s\"}"), N, *Cls);
+				return;
+			}
 			// Post-kill verification; optional force=true hard-destroys if the game's
 			// Dismantle event leaves the actor alive (skips refunds).
 			Target->ProcessEvent(DismantleFn, nullptr);
 			bool bDead = !IsValid(Target) || Target->IsValidLowLevelFast(true) == false;
-			if (!bDead && bForce)
+			// Some buildings (power poles) only schedule their removal; finish it now so the refund is paid once.
+			if (!bDead)  // CanDismantle said yes and the game's event ran
 			{
 				Target->K2_DestroyActor();
 				bDead = !IsValid(Target) || Target->IsValidLowLevelFast(true) == false;
 			}
-			Result = FString::Printf(TEXT("{\"dismantled\":\"%s\",\"gone\":%s}"), *Cls, bDead ? TEXT("true") : TEXT("false"));
+			FString Ref;
+			if (bDead && Inv)
+			{
+				for (const FInventoryStack& S : Refund)
+				{
+					if (S.NumItems <= 0 || !S.Item.GetItemClass()) continue;
+					const int32 Added = Inv->AddStack(S, true);
+					if (!Ref.IsEmpty()) Ref += TEXT(",");
+					Ref += FString::Printf(TEXT("\"%s\":%d"), *ItemName(S.Item.GetItemClass()).ReplaceCharWithEscapedChar(), Added);
+				}
+			}
+			Result = FString::Printf(TEXT("{\"dismantled\":\"%s\",\"gone\":%s,\"refunded\":{%s}}"), *Cls, bDead ? TEXT("true") : TEXT("false"), *Ref);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -4435,7 +4496,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"save_game","description":"Save the running game to a named save file, like the game's own Save. Used before closing the game. Args: name (letters, digits, space, _ or -), or status=true to ask whether the save is still being written (pending).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"status":{"type":"boolean"}}}},
 	{"name":"notify_player","description":"Tell the player something in game: a pop-up the player closes with OK, and/or a chat line. Use when a job is blocked and the player must act (unlock something, bring materials, add power). Args: message (required), title, sender (chat name), popup (default true), chat (default true).","inputSchema":{"type":"object","properties":{"message":{"type":"string"},"title":{"type":"string"},"sender":{"type":"string"},"popup":{"type":"boolean"},"chat":{"type":"boolean"}},"required":["message"]}},
 	{"name":"power_check","description":"Power diagnostics near point: generators (canStart, capacity MW) and consumers actual vs target consumption MW (0 actual = unpowered or idle), power poles nearby (powered = on a circuit with a running generator), each socket's free wire slots, and wireMaxM (longest power line allowed). Args: near_x,near_y,radius_m.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
-	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
+	{"name":"dismantle","description":"Dismantle nearest buildable to x,y,z within radius_m (optional name substring filter). Refunds like the build gun: its cost and what it holds go into the player's inventory (refuses if they don't fit). Args: x,y,z,radius_m,name,apply (default true; false = preview target only),force (hard-destroy if the game event leaves the actor alive).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"name":{"type":"string"},"apply":{"type":"boolean"},"force":{"type":"boolean"}},"required":["x","y","z"]}}
 ])json";
 	static const TCHAR* ToolsJsonRailroad = LR"json(
 	,{"name":"list_trains","description":"List all trains on the railroad network: train name, self-driving status, vehicles, current stop, and configured timetable stops with rules and wait durations. Args: limit (default 50).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
