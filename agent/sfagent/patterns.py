@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .macros import (BELT_QUERY, GRID_NEED, LINE_QUERY, MACHINE_MW, POLE_QUERY, SHORT, _grid, check_can_build,
+from .macros import (claim, BELT_QUERY, GRID_NEED, LINE_QUERY, MACHINE_MW, POLE_QUERY, SHORT, _grid, check_can_build,
                      connect_power, line_units, run_cost, summarize_area, tell_player, why)
 
 Call = Callable[..., dict[str, Any]]
@@ -170,10 +170,9 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
             pos[:] = [x, y, z]
 
     if bot:
-        c = call("claim_area", x=cx, y=cy, radius_m=min(radius, 80), purpose=f"pattern {pattern['name']}")
-        if "error" in c:
-            return {"error": f"site is taken: {c['error']}"}
-        claim_id = c["claimed"]["id"]
+        claim_id, taken = claim(call, x=cx, y=cy, radius_m=min(radius, 80), purpose=f"pattern {pattern['name']}")
+        if taken:
+            return {"error": f"site is taken: {taken}"}
 
     # Build pieces in recorded order, walking as needed.
     for p, (x, y, z) in zip(pattern["pieces"], spots):

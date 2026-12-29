@@ -17,6 +17,8 @@ from __future__ import annotations
 import math
 from typing import Any, Callable
 
+from .macros import claim
+
 Call = Callable[..., dict[str, Any]]
 Wait = Callable[[float], None]
 
@@ -136,10 +138,9 @@ def build_foundation_slab(call: Call, wait: Wait, args: dict[str, Any], bot: str
 
     claim_id = None
     if bot and total:
-        c = call("claim_area", x=cx, y=cy, radius_m=min(n * CELL * 0.72 + 4, 80), purpose="foundation slab")
-        if "error" in c:
-            return {"error": f"site is taken: {c['error']}"}
-        claim_id = c["claimed"]["id"]
+        claim_id, taken = claim(call, x=cx, y=cy, radius_m=min(n * CELL * 0.72 + 4, 80), purpose="foundation slab")
+        if taken:
+            return {"error": f"site is taken: {taken}"}
     pos = list(call("bot_state").get("positionMeters", {"x": cx, "y": cy, "z": 0}).values()) if bot else None
 
     built, problems = 0, []

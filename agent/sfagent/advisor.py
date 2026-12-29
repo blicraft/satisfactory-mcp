@@ -47,6 +47,13 @@ FOR_RE = re.compile(r"^(?:help (?:me )?(?:with|build|make|get)|what do i need fo
                     r"(?:a |an |the |some )?(?:(\d+)\s+)?(.+?)\??[.!]?$", re.I)
 PICK_RE = re.compile(r"^(?:just |only )?(?:do |steps? )?((?:\d+)(?:\s*(?:,|and|&)\s*\d+)*)(?: only| please)?[.!]?$", re.I)
 
+# Direct orders, done right away (no plan to agree to, no model):
+#   "collect resources from the miners" -> empty the portable miners;
+#   "collect all the nearby resources" / "help me collect these resources" -> miners + hand-mine what the To Do list needs.
+MINERS_RE = re.compile(r"\b(?:collect|grab|get|empty|pick up|take)\b.*\bminers?\b", re.I)
+GATHER_RE = re.compile(r"^(?:can you |please |could you )?(?:help (?:me )?)?(?:(?:collect|gather|harvest)\b"
+                       r"|(?:mine|grab|get)\b.*\b(?:res\w*|ores?|stuff|materials?|these|those|them|everything|it all)\b)", re.I)
+
 
 @dataclass
 class Step:
@@ -180,6 +187,36 @@ def advise(call: Call, want: dict[str, int] | None = None, goal: str | None = No
                                "portable_miner", {"mode": "place", "resource": node["resource"],
                                                   "near_x": node["x"], "near_y": node["y"]}))
     return plan
+
+
+def collect_step(call: Call) -> Step | None:
+    """Empty the portable miners near the player, if they hold anything."""
+    held: dict[str, int] = {}
+    for pm in look(call)["portables"]:
+        held[pm["resource"]] = held.get(pm["resource"], 0) + int(pm.get("holds", 0))
+    got = ", ".join(f"{n} {r}" for r, n in held.items() if n)
+    return Step(f"Collect {got} from your portable miners", "portable_miner", {"mode": "collect"}) if got else None
+
+
+def gather(call: Call) -> Plan:
+    """'collect the nearby resources': empty the portable miners, then hand-mine the ore the To Do list needs
+    (or, with nothing on it, a stack of each ore near the player)."""
+    plan = advise(call)
+    steps = [st for st in plan.steps if st.tool == "portable_miner" and st.args.get("mode") == "collect"
+             or st.tool == "hands" and st.args.get("action") == "mine"]
+    if not any(st.tool == "portable_miner" for st in steps):
+        st = collect_step(call)
+        if st:
+            steps.insert(0, st)
+    if not any(st.tool == "hands" for st in steps):
+        for ore in sorted({n["resource"] for n in look(call)["nodes"]}):
+            steps.append(Step(f"Hand-mine 50 {ore} ({_about(50 * HAND_MINE_S)})", "hands",
+                              {"action": "mine", "resource": ore, "count": 50}, 50 * HAND_MINE_S))
+            break  # one ore at a time keeps it at the player's pace
+    out = Plan(plan.goal, steps=steps)
+    if not steps:
+        out.notes.append("nothing to collect: your portable miners are empty and there's no ore node within 100 m of you")
+    return out
 
 
 def _dist_text(me: dict[str, float], n: dict[str, Any]) -> str:

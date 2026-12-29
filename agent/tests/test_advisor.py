@@ -59,3 +59,34 @@ def test_what_next_reads_the_to_do_list_and_says_what_it_cant_do_by_hand():
     w.inventory.update({"Iron Ingot": 0, "Iron Plate": 0})
     plan = advisor.advise(crew._call, {"Iron Plate": 4}, "4 Iron Plate")
     assert plan.steps == [] and plan.notes == ["6 Iron Ingot from a Smelter (can't be made by hand)"]
+
+
+def test_bot_lines_and_pop_up_echoes_are_never_orders():
+    # Real log: a pop-up echo "Rusty: I can't build..." (sender Bot) came back to Rusty as a new order.
+    w, crew = setup()
+    before = said(w)
+    w.say("Bot", "Rusty: I can't build the iron line", "custom")
+    w.say("Sparky", "Rusty, build an iron line", "custom")
+    assert crew.poll() == [] and said(w) == before
+
+
+def test_collect_orders_run_right_away_without_the_model():
+    # Real log: "rusty, collect resources from the miners" went to the model, which tried to build a line.
+    w, crew = setup()
+    node = min(w.nodes, key=lambda n: (n["x"] - w.player[0]) ** 2 + (n["y"] - w.player[1]) ** 2)
+    w.portables.append({"resource": node["resource"], "x": node["x"], "y": node["y"], "holds": 30, "since": w.now()})
+    w.say("Steve", "rusty, collect resources from the miners")
+    crew.poll()
+    [r] = crew.run_pending()
+    assert r.success and r.usage == {"advisor": 1} and "Collected" in said(w)
+    w.say("Steve", "rusty, collect all the neaby resrouces")  # Steve's spelling
+    crew.poll()
+    [r] = crew.run_pending()
+    assert r.usage == {"advisor": 1} and "Hand-mine" in said(w)
+
+
+def test_build_works_when_the_mod_has_no_area_claims():
+    # Real log: every build failed with "site is taken: unknown tool: claim_area" (the real mod has no claims yet).
+    from sfagent.macros import claim
+    assert claim(lambda t, **a: {"error": "unknown tool: claim_area"}, x=0, y=0, radius_m=5, purpose="x") == (None, None)
+    assert claim(lambda t, **a: {"error": "area held by Sparky"}, x=0, y=0, radius_m=5, purpose="x") == (None, "area held by Sparky")

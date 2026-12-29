@@ -129,8 +129,8 @@ class Crew:
         orders = []
         for m in data.get("messages", []):
             self.last_chat_id = max(self.last_chat_id, m["id"])
-            if m["sender"] in self.workers:
-                continue  # bots don't take orders from each other
+            if m["sender"] in self.workers or m.get("type", "player") != "player":
+                continue  # only players give orders: never bots, pop-up echoes or system lines
             parsed = parse_order(m["text"], list(self.workers))
             if not parsed:
                 continue
@@ -205,6 +205,17 @@ class Crew:
                     self._assign(Order(bot, f"the plan for {plan.goal}", m["sender"], m["id"], steps=steps))
                 return True
         t = text.strip()
+        if advisor.MINERS_RE.search(t) or advisor.GATHER_RE.match(t):  # a direct order: do it now
+            if advisor.MINERS_RE.search(t):
+                st = advisor.collect_step(self._call)
+                steps = [st] if st else []
+            else:
+                steps = advisor.gather(self._call).steps
+            if not steps:
+                self.say(bot, "Nothing to collect: your portable miners are empty and there's no ore node within 100 m of you.")
+            else:
+                self._assign(Order(bot, " then ".join(s.text for s in steps), m["sender"], m["id"], steps=steps))
+            return True
         want = advisor.want_from_text(self._call, t) if not advisor.ADVISE_RE.match(t) else None
         if not advisor.ADVISE_RE.match(t) and want is None:
             return False

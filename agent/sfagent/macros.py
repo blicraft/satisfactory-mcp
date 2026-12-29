@@ -47,6 +47,15 @@ SHORT = {"Build_MinerMk1_C": "miner", "Build_SmelterMk1_C": "smelter", "Build_Co
          "Build_GeneratorCoal_C": "coal generator"}
 
 
+def claim(call: Call, **args) -> tuple[str | None, str | None]:
+    """Claim a job site: (claim id, None), or (None, error) if someone else holds it.
+    The real mod has no bot bodies or area claims yet ("unknown tool"): then there's nothing to claim."""
+    c = call("claim_area", **args)
+    if "error" in c:
+        return (None, None) if "unknown tool" in str(c["error"]) else (None, str(c["error"]))
+    return c["claimed"]["id"], None
+
+
 def _err(msg: str, **extra) -> dict[str, Any]:
     return {"error": msg, **extra}
 
@@ -391,10 +400,9 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # 3. A bot claims the site and walks there.
     claim_id = None
     if bot:
-        c = call("claim_area", x=cx, y=cy, radius_m=28, purpose=f"{product} line")
-        if "error" in c:
-            return _err(f"site is taken: {c['error']}")
-        claim_id = c["claimed"]["id"]
+        claim_id, taken = claim(call, x=cx, y=cy, radius_m=28, purpose=f"{product} line")
+        if taken:
+            return _err(f"site is taken: {taken}")
         mv = call("bot_move", x=cx, y=cy, z=z0)
         wait(float(mv.get("etaSeconds", 0)) + 1)
 

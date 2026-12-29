@@ -108,6 +108,9 @@ starter project.
 - Steve's framing (Dec 28): the bot is an experienced player who listens, advises how to build, then helps
   carry it out. advisor.py + crew: plan in chat, "do it / do 1 / no". The real mod now reads and sends chat
   (get_chat_messages numbers messages as it first sees them; send_chat_message).
+- First real chat with Rusty (Dec 28) went badly: Rusty answered pop-up echoes as orders (loop), "collect ..."
+  went to the model, and builds failed on claim_area (not in the real mod). Fixed: only type=player lines are
+  orders; "collect from the miners" / "collect the nearby resources" run at once with no model; no claim tool = no claim.
 
 ## Next stages, in order
 

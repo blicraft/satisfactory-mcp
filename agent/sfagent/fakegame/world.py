@@ -302,8 +302,10 @@ class FakeWorld:
     def _conn_index(c: Connector) -> int:
         return [x for x in c.owner.conns if x.direction == c.direction].index(c)
 
-    def say(self, sender: str, text: str) -> dict[str, Any]:
-        msg = {"id": len(self.chat) + 1, "sender": sender, "text": text, "worldTimeSeconds": round(self.now(), 1)}
+    def say(self, sender: str, text: str, type: str = "player") -> dict[str, Any]:
+        """A chat line; type is player, or custom for bots and pop-up echoes (like the real mod)."""
+        msg = {"id": len(self.chat) + 1, "sender": sender, "text": text, "type": type,
+               "worldTimeSeconds": round(self.now(), 1)}
         self.chat.append(msg)
         return msg
 
@@ -986,7 +988,7 @@ class FakeWorld:
         if popup:
             self.notices.append({"title": str(a.get("title", "Bot")), "message": msg})
         if chat:
-            self.say(str(a.get("sender", "Bot"))[:40], " ".join(msg.splitlines()))
+            self.say(str(a.get("sender", "Bot"))[:40], " ".join(msg.splitlines()), "custom")
         return {"popup": popup, "chat": chat}
 
     def t_power_check(self, a):
@@ -1160,4 +1162,4 @@ class FakeWorld:
         text = str(a["text"]).strip()[:500]
         if not text:
             return {"error": "empty message"}
-        return {"sent": self.say(str(a.get("sender") or "bot")[:40], text)}
+        return {"sent": self.say(str(a.get("sender") or "bot")[:40], text, "custom")}
