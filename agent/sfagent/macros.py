@@ -63,9 +63,32 @@ def _flattest_yaw(call: Call, x0: float, y0: float, us: list[float], vs: list[fl
     return _ranked_yaws(call, x0, y0, us, vs, obstacles)[0]
 
 
+STEEP_MAX = 0.35  # rise per metre between neighbouring spots; short belts fail ("too steep") above about this
+PAD_STEEP, PAD_SPREAD = 0.06, 1.5  # above either, the line goes on a flat foundation pad (belts stay level)
+PAD_CONCRETE = 5  # about what a 1 m foundation costs
+STEEP_GENTLE = 0.25  # below this everywhere, directions are compared by total spread (the ground probe also hits
+                     # buildings, so a few bumps are often an old machine, not the land)
+
+
+def pad_cells(points: list[tuple[float, float]], node: tuple[float, float]) -> list[tuple[float, float]]:
+    """8 m world-grid foundation cells covering the points (the line, its poles), leaving the miner's node clear."""
+    xs, ys = [p[0] for p in points], [p[1] for p in points]
+    cells = []
+    gx = math.floor((min(xs) - 4) / 8) * 8
+    while gx <= max(xs) + 4:
+        gy = math.floor((min(ys) - 4) / 8) * 8
+        while gy <= max(ys) + 4:
+            c = (gx + 4.0, gy + 4.0)
+            if math.dist(c, node) > 14:  # the miner (about 14 m long) stands on the node itself
+                cells.append(c)
+            gy += 8
+        gx += 8
+    return cells
+
+
 def _ranked_yaws(call: Call, x0: float, y0: float, us: list[float], vs: list[float],
-                 obstacles: list[tuple[float, float]] | None = None) -> list[float]:
-    """All four directions, best first (clear of buildings, then flattest)."""
+                 obstacles: list[tuple[float, float]] | None = None, keys: list | None = None) -> list[float]:
+    """All four directions, best first (clear of buildings, then flattest). keys, if given, gets the sort keys."""
     z_none = -1e4
     keyed = []
     best, best_key = 0.0, None
@@ -84,10 +107,14 @@ def _ranked_yaws(call: Call, x0: float, y0: float, us: list[float], vs: list[flo
             rows.append(zs)
         steep = max(abs(zs[k + 1] - zs[k]) / max(1.0, us[k + 1] - us[k]) for zs in rows for k in range(len(zs) - 1))
         spread = max(max(zs) for zs in rows) - min(min(zs) for zs in rows)
-        key = (blocked, round(steep, 2), spread)
+        # Gentle enough everywhere: the total spread decides (a slightly steeper step on flatter ground beats
+        # bumps that add up to metres). Steep anywhere: steepness first.
+        key = (blocked, round(steep, 2) if steep > STEEP_GENTLE else 0.0, round(spread, 1), round(steep, 2))
         keyed.append((key, yaw))
         if best_key is None or key < best_key:
             best, best_key = yaw, key
+    if keys is not None:
+        keys.extend(k for k, _ in sorted(keyed))
     return [y for _, y in sorted(keyed)]
 
 
@@ -108,6 +135,12 @@ def snapshot(call: Call, x: float, y: float, z: float, radius: float) -> list[di
 def new_pieces(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> list[dict[str, Any]]:
     seen = {(b["cls"], round(b["x"]), round(b["y"])) for b in before}
     return [b for b in after if (b["cls"], round(b["x"]), round(b["y"])) not in seen]
+
+
+def unlocked_all(prog: dict[str, Any]) -> set[str]:
+    """Unlocked building names; everything counts as unlocked when the save doesn't say (Creative, older mod)."""
+    u = set(prog.get("unlockedBuildings") or [])
+    return u if u else {"Foundation (1 m)"}
 
 
 def where(call: Call, bot: str | None) -> dict[str, float]:
@@ -290,7 +323,7 @@ def _match(machines: list[dict[str, Any]], cls: str, x: float, y: float) -> dict
 
 
 def _free_node(call: Call, resource: str, near: tuple[float, float],
-               grid: tuple[float, float] | None = None) -> dict[str, Any] | None:
+               grid: tuple[float, float] | None = None, skip: set | None = None) -> dict[str, Any] | None:
     """The best node for its distance (walk, plus the power run when a grid point is known), weighted by purity."""
     # All nodes: the game lists 600+ in no order, and limit=200 once cut off the nearest copper node.
     nodes = [n for n in call("get_resource_nodes", limit=1000).get("nodes", [])
@@ -306,6 +339,8 @@ def _free_node(call: Call, resource: str, near: tuple[float, float],
     # sent overnight lines to Pure nodes ~1 km from Steve's base when Normal ones were a few hundred metres away).
     for n in sorted(nodes, key=lambda n: far(n) * 60.0 / PURITY_RATE.get(n.get("purity"), 30.0)):
         if any(math.dist(p, (n["x"], n["y"])) < 6 for p in portables):
+            continue
+        if skip and (round(n["x"]), round(n["y"])) in skip:
             continue
         taken = call("find_buildables", name="Miner", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4).get("totalMatches", 0)
         if taken:
@@ -565,13 +600,24 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
             rows.append((us, um, uq, vs))
             cursor = uq
     uc = cursor + 5 + 4  # storage (input port 4 m behind its centre)
-    sample_u = sorted({0.0, 8.0, uc - 4, uc} | {r[1] for r in rows} | {r[1] - 4 for r in rows})
+    # From the miner's output port on: the ground at the node itself is the top of the ore rock (55 m where the
+    # ground was 39 m), which made the flat direction look the steepest.
+    sample_u = sorted({8.0, uc - 4, uc} | {r[1] for r in rows} | {r[1] - 4 for r in rows})
     # Keep clear of what already stands there (Steve's base is next to a free iron node).
     others = [(b["x"], b["y"]) for b in snapshot(call, x0, y0, z0, uc + 15)
               if not any(k in b["cls"] for k in ("PowerLine", "ConveyorBelt")) and math.dist((b["x"], b["y"]), (x0, y0)) > 3]
     # Directions best first; if the placement check fails one way, the next is tried (like a player turning the
     # build around: a sloped node once refused the miner one way and took it another).
-    yaws = _ranked_yaws(call, x0, y0, sample_u, sorted({v for r in rows for v in r[3]}), others)
+    keys: list = []
+    yaws = _ranked_yaws(call, x0, y0, sample_u, sorted({v for r in rows for v in r[3]}), others, keys)
+    # Too steep even the best way: short belts can't climb it. Try the next node (unless this one was asked for).
+    if keys and keys[0][3] > STEEP_MAX and (args.get("node_x") is None or args.get("_auto_node")):
+        tried = set(args.get("_tried", set())) | {(round(x0), round(y0))}
+        if len(tried) < 4:
+            nxt = _free_node(call, resource, (here["x"], here["y"]), skip=tried)
+            if nxt:
+                return build_production_line(call, wait, {**args, "_tried": tried, "node_x": nxt["x"], "node_y": nxt["y"],
+                                                         "node_z": nxt["z"], "_auto_node": True}, bot)
     n = sum(counts)
     n_belts = 2 + sum((2 * k if k > 1 else 0) + (1 if k == 1 else 2) for k in counts) - 1
 
@@ -607,6 +653,20 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     L = lay_out(yaws[0])
     yaw, at, plan, (cx, cy), pole_spots = L["yaw"], L["at"], L["plan"], L["center"], L["pole_spots"]
     grid, max_m, run_poles, cable = L["grid"], L["max_m"], L["run_poles"], L["cable"]
+    # Sloped or bumpy ground: like a player, put the line on a flat foundation pad whose top is level with the
+    # miner's base, so every belt port is at the same height (a foundation's top is its flat_z + 0.5 m).
+    pad: list[tuple[float, float]] = []
+    pad_top = z0 + 0.1
+    if keys and (keys[0][3] > PAD_STEEP or keys[0][2] > PAD_SPREAD) and "Foundation (1 m)" in unlocked_all(prog):
+        pad = pad_cells([at(u, v) for u in (12.0, uc + 5) for v in (min(min(r[3]) for r in rows) - 9,
+                                                                      max(max(r[3]) for r in rows) + 9)],
+                        (x0, y0))
+        # The pad's top at the highest ground under it (a buried foundation is refused), at most 3.5 m above the
+        # miner's base so the first belt can still climb onto it.
+        highs = [call("get_ground_z", x=cx_, y=cy_).get("groundZ_m") for cx_, cy_ in pad]
+        highs = [h for h in highs if h is not None]
+        if highs:
+            pad_top = min(max(z0 + 0.1, max(highs)), z0 + 3.5)
 
     # 3. A bot claims the site and walks there.
     claim_id = None
@@ -619,9 +679,12 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # 4. Fair play: unlocks, materials and power for the whole line before placing anything.
     mw = MACHINE_MW.get("Build_MinerMk1_C", 0) + sum(k * MACHINE_MW.get(c, 0) for c, k in zip(classes, counts))
     plates = belt_plates(1) * n_belts // 2 if max(counts) == 1 else belt_plates(max(counts)) + belt_plates(1) * (len(chain) - 1)
+    extra = {"Iron Plate": plates, **({"Cable": cable} if cable else {})}
+    if pad:
+        extra["Concrete"] = extra.get("Concrete", 0) + PAD_CONCRETE * len(pad)
     needs = check_can_build(call, [q for q, _, _, _ in plan] + [POLE_QUERY] * run_poles, mw, (x0, y0, z0),
                             also_unlocked=(BELT_QUERY,) + (() if no_power else (POLE_QUERY, LINE_QUERY)),
-                            extra_items={"Iron Plate": plates, **({"Cable": cable} if cable else {})}, prog=prog)
+                            extra_items=extra, prog=prog)
     if not grid and not no_power and prog.get("fairPlay"):
         needs["grid"] = GRID_NEED
     if needs:
@@ -636,7 +699,8 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     def make_items(yaw: float, plan: list) -> tuple[list[dict[str, Any]], list[list[int]]]:
         def yaw_for(q: str) -> float:
             return (yaw + ATTACHMENT_YAW) % 360 if q in SPLIT_MERGE else yaw
-        items = [{"query": q, "x": x, "y": y, "z": z0, **({"yaw": yaw_for(q)} if yaw_for(q) and "Pole" not in q else {})}
+        zq = lambda q: z0 if q == "Miner Mk.1" or not pad else pad_top + 0.2  # on the pad
+        items = [{"query": q, "x": x, "y": y, "z": zq(q), **({"yaw": yaw_for(q)} if yaw_for(q) and "Pole" not in q else {})}
                  for q, _, x, y in plan]
         # In reach-sized chunks along the line, so a bot with a body can walk it (one chunk without one).
         chunks: list[list[int]] = []
@@ -661,6 +725,13 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
                 out[k] = res
         return out
 
+    if pad:  # the pad goes down first; the line is then placed on it (one direction: the pad is built for it)
+        walker.near(cx, cy, z0)
+        laid = call("build_many", items=[{"query": "Foundation", "x": px, "y": py, "z": pad_top - 0.5, "grid": 8,
+                                          "flat_z": pad_top - 0.5} for px, py in pad])
+        n_laid = sum(1 for r in laid.get("results", []) if "built" in r)
+        problems.append(f"put the line on a flat foundation pad ({n_laid} foundations; the ground there isn't level)")
+        yaws = yaws[:1]
     first_bad: list[str] = []
     for k_yaw, y_try in enumerate(yaws):
         if k_yaw:
@@ -765,6 +836,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         "storage": {"x": storage["x"], "y": storage["y"], "z": storage["z"], "holds": box.get("holds", {})},
         "claimStillHeld": claim_id, "problems": problems + check.get("problems", []),
         "pieces": new_pieces(before, snapshot(call, cx, cy, z0, reach)),
+        "direction": {"yaw": yaw, "ranked": yaws, "scores": [list(k) for k in keys], "pad": len(pad)},
     }
 
 

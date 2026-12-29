@@ -118,6 +118,7 @@ def take_down(call: Call, pieces: list[dict[str, Any]], wait: Wait | None = None
     """Dismantle the given pieces (refunds go to the player). Stops at the first piece that won't come down.
     A bot with a body walks to each piece first (the real mod has no bodies yet, so there it just works)."""
     refunded: dict[str, int] = {}
+    lost: list[str] = []
     done = 0
     for p in sorted(pieces, key=_rank):
         if bot and wait:
@@ -126,12 +127,24 @@ def take_down(call: Call, pieces: list[dict[str, Any]], wait: Wait | None = None
                 wait(float(mv.get("etaSeconds", 0)) + 0.5)
         name = p["cls"].removeprefix("Build_").removesuffix("_C")
         r = call("dismantle", x=p["x"], y=p["y"], z=p["z"], radius_m=1.5, name=name)
+        if "no room for the refund" in str(r.get("error", "")) and free_builds(call):
+            # No Build Cost: the refund is only what the machine holds (the line's own output). With the player's
+            # inventory full, take it down anyway; what doesn't fit is lost, and the report says so.
+            r = call("dismantle", x=p["x"], y=p["y"], z=p["z"], radius_m=1.5, name=name, force=True)
+            lost.append(name)
         if "error" in r or not r.get("gone"):
             return {"tookDown": done, "refunded": refunded, "error": f"{name}: {r.get('error', 'still standing')}"}
         for item, n in (r.get("refunded") or {}).items():
             refunded[item] = refunded.get(item, 0) + int(n)
         done += 1
-    return {"tookDown": done, "refunded": refunded}
+    out: dict[str, Any] = {"tookDown": done, "refunded": refunded}
+    if lost:
+        out["contentsLost"] = f"your inventory was full, so some of what the {', '.join(lost)} held didn't fit"
+    return out
+
+
+def free_builds(call: Call) -> bool:
+    return bool((call("get_progress").get("gameSettings") or {}).get("noBuildCost"))
 
 
 def rebuild_line(call: Call, wait: Wait, line: dict[str, Any], bot: str | None = None, machines: int | None = None,

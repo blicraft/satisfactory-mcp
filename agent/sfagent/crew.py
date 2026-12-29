@@ -233,7 +233,9 @@ class Crew:
         name = re.sub(r"\s+(line|setup|one)$", "", r.group(1) or "", flags=re.I)
         product = line_product(name) if name else None
         me = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
-        line = self.lines.latest(me["x"], me["y"], product=product) if self.lines is not None else None
+        # "that line": the latest within 1 km; a named one ("the iron rod line") anywhere within 5 km.
+        line = (self.lines.latest(me["x"], me["y"], product=product, within_m=5000 if product else 1000)
+                if self.lines is not None else None)
         if not line:
             self.say(bot, "I only rebuild lines I built (I keep a list), and none is within 1 km of you. "
                           "Tell me what to build and I'll build it fresh.")
@@ -306,6 +308,8 @@ class Crew:
                 return {"error": f"{r['error']} (took down {r.get('tookDown', 0)} pieces; refunded {refund_text(r.get('refunded', {}))})"}
             b = r["built"]
             got = f"took down {r['tookDown']} pieces (refunded {refund_text(r['refunded'])})"
+            if r.get("contentsLost"):
+                got += f"; {r['contentsLost']}"
             if "error" in b:
                 return {"error": f"{got}, but building it again failed: {b['error']}"}
             extra = f" Problems: {'; '.join(b['problems'][:4])}." if b.get("problems") else ""

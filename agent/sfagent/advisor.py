@@ -332,8 +332,22 @@ def improve_plan(call: Call, bot: str) -> Plan | None:
     if not me:
         return None
     st = call("get_machine_status", near_x=me["x"], near_y=me["y"], near_z=me["z"], radius_m=60, limit=60)
+    # Only the line nearest the player: machines linked to each other within 20 m (overnight the advice once
+    # counted Steve's screw line and Rusty's next to it as one line).
+    ms = [m for m in st.get("machines", []) if any(k in m["class"] for k in
+                                                     ("Miner", "Smelter", "Constructor", "StorageContainer", "Attachment"))]
+    if ms:
+        seed = min(ms, key=lambda m: math.dist((m["x"], m["y"]), (me["x"], me["y"])))
+        group, todo = [seed], [seed]
+        while todo:
+            cur = todo.pop()
+            for m in ms:
+                if m not in group and math.dist((m["x"], m["y"]), (cur["x"], cur["y"])) <= 20:
+                    group.append(m)
+                    todo.append(m)
+        ms = group
     made: dict[str, int] = {}
-    for m in st.get("machines", []):
+    for m in ms:
         prods = m.get("recipeProducts") or []
         if prods and ("Smelter" in m["class"] or "Constructor" in m["class"]):
             p = GAME_NAMES.get(prods[0]["item"], prods[0]["item"])
