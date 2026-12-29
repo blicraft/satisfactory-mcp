@@ -81,3 +81,13 @@ def test_rebuild_refuses_a_line_that_no_longer_matches(tmp_path):
     w.say("Steve", "Rusty, rebuild that line")
     crew.poll()
     assert "won't take it apart" in said(w)[-1] and crew.run_pending() == [] and len(w.things) == count
+
+
+def test_the_line_list_does_not_break_saved_patterns(tmp_path):
+    # Real chat: every model order failed with "list indices must be integers or slices, not str":
+    # lines.json sits in the patterns folder and was read as a pattern.
+    from sfagent.patterns import PatternLibrary
+    LineBook(tmp_path).add({"product": "Iron Ingot", "node": {"x": 0, "y": 0, "z": 0}, "machines": 1,
+                            "pieces": [{"cls": "Build_MinerMk1_C", "x": 0, "y": 0, "z": 0}]})
+    lib = PatternLibrary(tmp_path)
+    assert lib.list() == [] and lib.get("lines") is None

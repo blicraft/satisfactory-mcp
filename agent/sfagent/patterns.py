@@ -90,16 +90,27 @@ class PatternLibrary:
         path.write_text(json.dumps(pattern, indent=1), encoding="utf-8")
         return path
 
+    @staticmethod
+    def _load(path: Path) -> dict[str, Any] | None:
+        """A saved pattern, or None for anything else in the folder (the crew's lines.json lives here too:
+        reading it as a pattern crashed every model order with "list indices must be integers")."""
+        try:
+            d = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return None
+        return d if isinstance(d, dict) and "name" in d and "pieces" in d else None
+
     def get(self, name: str) -> dict[str, Any] | None:
         path = self.folder / f"{slug(name)}.json"
-        return json.loads(path.read_text(encoding="utf-8")) if path.exists() else None
+        return self._load(path) if path.exists() else None
 
     def list(self) -> list[dict[str, Any]]:
         out = []
         for p in sorted(self.folder.glob("*.json")):
-            d = json.loads(p.read_text(encoding="utf-8"))
-            out.append({"name": d["name"], "makes": d["makes"], "on": d.get("anchorResource"),
-                        "pieces": len(d["pieces"]), "note": d.get("note", "")})
+            d = self._load(p)
+            if d:
+                out.append({"name": d["name"], "makes": d.get("makes", []), "on": d.get("anchorResource"),
+                            "pieces": len(d["pieces"]), "note": d.get("note", "")})
         return out
 
 
