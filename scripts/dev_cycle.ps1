@@ -115,6 +115,10 @@ if (-not $loadName) {
         Sort-Object LastWriteTime -Descending | Select-Object -First 1
     if (-not $file) { Note "no save named '$Save*' found"; Finish $false }
     $loadName = $file.BaseName
+    $age = [int]((Get-Date) - $file.LastWriteTime).TotalMinutes
+    # The game was at the menu, so nothing was saved just now: say how old the save being loaded is
+    # (Dec 28: an older save came back this way and Steve lost a rebuilt line).
+    if ($age -gt 5) { Note "WARNING: loading '$loadName' from $($file.LastWriteTime.ToString('HH:mm')) ($age min old); anything played since then that wasn't saved is not in it" }
 }
 # Through Steam (starting the exe directly makes Steam restart it); the mod opens the save from the menu.
 Start-Process "steam://rungameid/526870"

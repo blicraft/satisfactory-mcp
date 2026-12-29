@@ -59,3 +59,25 @@ def test_rebuild_with_nothing_built_says_so(tmp_path):
     w.say("Steve", "Rusty, rebuild that line")
     crew.poll()
     assert "I only rebuild lines I built" in said(w)[-1]
+
+
+def test_do_it_with_no_plan_waiting_does_not_guess(tmp_path):
+    # Real chat: after a restart "rusty do it" went to the model, which guessed (it built a line).
+    w, crew = setup(tmp_path)
+    w.say("Steve", "rusty do it")
+    assert crew.poll() == [] and "I don't have a plan waiting" in said(w)[-1]
+
+
+def test_rebuild_refuses_a_line_that_no_longer_matches(tmp_path):
+    # Real chat: the save came back from an older one, and a rebuild took a different line half apart.
+    w, crew = setup(tmp_path)
+    w.say("Steve", "Rusty, build an iron ingot line")
+    crew.poll()
+    crew.run_pending()
+    line = crew.lines.all()[0]
+    smelter = next(p for p in line["pieces"] if "Smelter" in p["cls"])
+    crew._call("dismantle", x=smelter["x"], y=smelter["y"], z=smelter["z"], radius_m=1.5, name="Smelter")
+    count = len(w.things)
+    w.say("Steve", "Rusty, rebuild that line")
+    crew.poll()
+    assert "won't take it apart" in said(w)[-1] and crew.run_pending() == [] and len(w.things) == count

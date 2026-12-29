@@ -12,6 +12,7 @@ when they start and their finish summary when they're done.
 
 from __future__ import annotations
 
+import math
 import queue
 import re
 import threading
@@ -21,7 +22,7 @@ from typing import Any, Callable
 
 from . import advisor
 from .gamedata import RAW_RESOURCES, RECIPES
-from .lines import LineBook, rebuild_line, refund_text, still_there
+from .lines import LOCAL_M, LineBook, rebuild_line, refund_text, still_there
 from .macros import build_production_line, needs_short, where
 from .llm import ChatModel
 from .loop import Agent, AgentResult
@@ -235,6 +236,17 @@ class Crew:
             self.lines.remove(line["id"])
             self.say(bot, f"The {line['product']} line I built here isn't standing any more.")
             return True
+        # Only take apart a line that is still the way it was built: every machine, belt and box where it was
+        # left (Steve's save once came back from an older save and a rebuild took a different line half apart).
+        n0 = line["node"]
+        solid = lambda ps: {(p["cls"], round(p["x"]), round(p["y"])) for p in ps if "PowerLine" not in p["cls"]
+                            and math.dist((p["x"], p["y"]), (n0["x"], n0["y"])) <= LOCAL_M}
+        gone = solid(line["pieces"]) - solid(standing)
+        if gone:
+            self.say(bot, f"The {line['product']} line here doesn't match what I built ({len(gone)} of its pieces "
+                          f"aren't where I left them), so I won't take it apart. Say \"{bot}, build a "
+                          f"{line['product'].lower()} line\" for a fresh one.")
+            return True
         n = line["node"]
         more = int(r.group(2)) if r.group(2) else None
         step = advisor.Step(f"Take down the {line['product']} line at ({round(n['x'])}, {round(n['y'])}) "
@@ -312,6 +324,11 @@ class Crew:
                     self._assign(Order(bot, f"the plan for {plan.goal}", m["sender"], m["id"], steps=steps))
                 return True
         t = text.strip()
+        if plan is None and advisor.pick(t, advisor.Plan("")) is not None:
+            # "do it" / "yes" / "no" with nothing suggested: never let the model guess what "it" is.
+            self.say(bot, "I don't have a plan waiting (I forget plans when I restart). Ask me "
+                          f'"{bot}, what should I do next?" or "{bot}, rebuild that line" first.')
+            return True
         if advisor.MINERS_RE.search(t) or advisor.GATHER_RE.match(t):  # a direct order: do it now
             if advisor.MINERS_RE.search(t):
                 st = advisor.collect_step(self._call)
@@ -405,6 +422,8 @@ class Crew:
             else:
                 result = agent.run()
         except Exception as e:  # a model or network failure shouldn't kill the crew
+            import traceback
+            self.on_event({"event": "status", "text": "job error: " + traceback.format_exc()})
             result = AgentResult(False, False, f"I hit an error: {e}", 0, 0)
         w.results.append(result)
         report = result.summary or ("Done." if result.success else "I couldn't finish that.")
