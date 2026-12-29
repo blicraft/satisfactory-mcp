@@ -122,3 +122,29 @@ def test_a_last_stage_that_outruns_one_belt_gets_a_container_per_machine():
     w2, call2 = setup()
     build_production_line(call2, w2.advance, {"product": "cable"})
     assert len([t for t in w2.things if t.kind.storage]) == 1
+
+
+def test_expand_a_wire_line_into_a_cable_line():
+    # Real chat (Dec 29): "rusty expand this wire line into a cable line" went to the model, which gave up.
+    from sfagent.crew import Crew
+    from sfagent.lines import LineBook
+    from sfagent.llm import ScriptedChat
+    import tempfile
+    w, call = setup()
+    w.fair_play = False
+    r = build_production_line(call, w.advance, {"product": "wire"})
+    w.advance(120)
+    w.player = (r["storage"]["x"] + 10, r["storage"]["y"], 10.0)
+    router = ToolRouter([McpServer("game", InProcessTransport(w)).connect()])
+    crew = Crew(router, {"Rusty": ScriptedChat([])}, lines=LineBook(tempfile.mkdtemp()))
+    crew.ensure_bots()
+    w.bots["Rusty"].pos = (r["storage"]["x"] - 10, r["storage"]["y"], 10.0)  # within reach (the real mod has no bodies)
+    w.say("Steve", "rusty expand this wire line into a cable line")
+    crew.poll()
+    [res] = crew.run_pending()
+    text = " ".join(m["text"] for m in w.chat if m["sender"] == "Rusty")
+    assert res.success and res.usage == {"advisor": 1} and "making Cable" in text and "Problems" not in text, text
+    # The pretend game's boxes keep what they get, so check the new constructor and its belts instead of output.
+    st = call("get_machine_status", near_x=r["storage"]["x"], near_y=r["storage"]["y"], near_z=10, radius_m=40)
+    cable = [m for m in st["machines"] if m.get("recipe") == "Cable" or "Cable" in str(m.get("recipeProducts"))]
+    assert cable and all(c["connected"] for c in cable[0]["connections"]), [(m["class"], m["x"], m["y"], m.get("recipe"), m.get("recipeProducts"), m["connections"]) for m in cable]

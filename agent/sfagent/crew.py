@@ -21,7 +21,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import advisor, assembly, research, storage
+from . import advisor, assembly, extend, research, storage
 from .gamedata import RAW_RESOURCES, RECIPES
 from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there
 from .macros import build_production_line, needs_short, where
@@ -378,6 +378,13 @@ class Crew:
         if research.STATUS_RE.search(t) and not BUILD_LINE_RE.match(t):  # "how's the milestone going?"
             self.say(bot, research.status_text(self._call))
             return True
+        ex = extend.EXPAND_RE.search(t)
+        target = line_product(ex.group(1)) if ex else None
+        if target:  # "expand this wire line into a cable line": a machine after the line's box, no model
+            self._assign(Order(bot, f"add {target} after the line by you", m["sender"], m["id"],
+                               steps=[advisor.Step(f"add a machine making {target} after the line's box", "extend_line",
+                                                   {"product": target})]))
+            return True
         part = assembly.product_for(t)
         if part:  # "build reinforced plates here": an Assembler cell next to the player, no model
             self._assign(Order(bot, f"build an Assembler for {part} here", m["sender"], m["id"],
@@ -453,7 +460,8 @@ class Crew:
                                       jobs={"rebuild_line": self._rebuild_job(w.name, agent._wait, agent._game_json),
                                             "build_line": self._line_job(w.name, agent._wait, agent._game_json),
                                             "put_away": lambda args, c=agent._game_json: storage.put_away(c, args.get("keep")),
-                                            "assembler_cell": lambda args, c=agent._game_json: assembly.build_cell(c, args["product"])})
+                                            "assembler_cell": lambda args, c=agent._game_json: assembly.build_cell(c, args["product"]),
+                                            "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"])})
                 ok = len(r["done"]) == len(order.steps)
                 summary = "All done." if ok else f"Did {len(r['done'])} of {len(order.steps)} steps."
                 result = AgentResult(True, ok, summary, 0, 0, {"advisor": 1})
