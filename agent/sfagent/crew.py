@@ -71,14 +71,35 @@ class BotWorker:
     results: list[AgentResult] = field(default_factory=list)
 
 
+GREETINGS = {"", "hi", "hello", "hey", "yo", "hiya", "sup", "hi there", "hello there", "hey there", "you there",
+             "are you there", "you awake", "are you awake", "anyone there", "howdy", "good morning"}
+
+
+def _strip_punct(s: str) -> str:
+    return " ".join(s.strip().strip(",:;-!?. ").split())
+
+
 def parse_order(text: str, bot_names: list[str]) -> tuple[str | None, str] | None:
-    """Return (bot or None for team, order text), or None if the message isn't for the crew."""
+    """Return (bot or None for team, order text), or None if the message isn't for the crew.
+    The bot's name can be anywhere ("hi rusty", "what next, Rusty?"); a short form of 4+ letters ("rust")
+    counts as the first or last word. A bare name or a greeting gives a greeting (answered with help)."""
     t = text.strip()
     names = sorted(bot_names, key=len, reverse=True)
     for who in names:  # "Rusty, ...", "@Rusty ...", "rusty: ..."
         m = re.match(rf"^@?{re.escape(who)}\b\s*[,:\-]?\s*(.*)$", t, flags=re.I | re.S)
-        if m and m.group(1).strip():
+        if m:
             return who, m.group(1).strip()
+    for who in names:  # the full name anywhere else: "hi rusty", "what should we do, Rusty?"
+        m = re.search(rf"(?<![A-Za-z])@?{re.escape(who)}(?![A-Za-z])", t, flags=re.I)
+        if m:
+            return who, _strip_punct(t[:m.start()] + " " + t[m.end():])
+    for who in names:  # a short form as the first or last word: "rust what should we do?", "thanks rust"
+        for k in range(len(who) - 1, 3, -1):
+            short = re.escape(who[:k])
+            m = (re.match(rf"^@?{short}(?![A-Za-z])\s*[,:\-]?\s*(.*)$", t, flags=re.I | re.S)
+                 or re.match(rf"^(.*?)[\s,]+@?{short}\s*[?!.]*$", t, flags=re.I | re.S))
+            if m:
+                return who, m.group(1).strip()
     for who in TEAM_WORDS:  # team words need a comma or colon, so "all good" is just chat
         m = re.match(rf"^@?{who}\s*[,:]\s*(.*)$", t, flags=re.I | re.S)
         if m and m.group(1).strip():
@@ -168,6 +189,11 @@ class Crew:
         bot, text = parsed
         low = text.lower().strip()
         targets = [bot] if bot else list(self.workers)
+        if _strip_punct(low) in GREETINGS:
+            b = bot or targets[0]
+            self.say(b, f'Hi! Try: "{b}, what should I do next?", "{b}, build an iron ingot line", '
+                        f'"{b}, collect resources from the miners" or "{b}, rebuild that line".')
+            return None
         if low in STATUS_WORDS:
             for b in targets:
                 w = self.workers[b]

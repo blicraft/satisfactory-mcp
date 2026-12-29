@@ -30,7 +30,13 @@ def test_parse_order():
     assert parse_order("all good, thanks", bots) is None
     assert parse_order("all: grab coal", bots) == (None, "grab coal")
     assert parse_order("nice weather in the swamp", bots) is None
-    assert parse_order("Rusty", bots) is None
+    assert parse_order("Rusty", bots) == ("Rusty", "")  # a bare name gets a hello and some help
+    # Steve's real messages that got no answer:
+    assert parse_order("hi rusty", bots) == ("Rusty", "hi")
+    assert parse_order("rust?", bots) == ("Rusty", "?")
+    assert parse_order("rust what should we do?", bots) == ("Rusty", "what should we do?")
+    assert parse_order("what next, Sparky?", bots) == ("Sparky", "what next")
+    assert parse_order("the pipes rust in the rain", bots) is None  # a short form only at the start or end
 
 
 # ---------- pretend-game rules for bots ----------

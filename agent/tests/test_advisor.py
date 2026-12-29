@@ -100,3 +100,14 @@ def test_a_part_on_the_to_do_list_is_made_not_just_its_ingredients():
     plan = advisor.advise(crew._call)
     assert plan.short.get("Iron Plate") == 4  # 4 plates asked = 2 recipe runs on the list = 4 plates
     assert any("Hand-craft" in s.text and "Iron Plate" in s.text for s in plan.steps)
+
+
+def test_steves_first_messages_get_answers():
+    # Real chat after a restart: none of these got a reply.
+    w, crew = setup()
+    for text in ("hi rusty", "rust?", "rust what should we do?"):
+        before = len(said(w).split(" ")) if said(w) else 0
+        w.say("Steve", text)
+        crew.poll()
+        assert said(w) and len(said(w).split(" ")) > before, text
+    assert "Try:" in said(w) and "To Do list" in said(w)
