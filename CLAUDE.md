@@ -119,6 +119,12 @@ starter project.
   replies/lines/refunds, screenshots the game window only, then reloads the save. Lines turn to the flattest
   direction (mod now really applies yaw). A tool call during a world load crashed the game once; fixed in the mod.
 
+- Screw lines (Dec 28): build_production_line chains any single-input part back to its ore. Screws: 1 smelter
+  -> 2 rod -> 3 screw constructors = 120/min (Kibitz guide in the knowledge base, Modeler rates); without
+  Splitter/Merger (Tier 1 "Logistics") 1 -> 1 -> 1 = 40/min. "Rusty, I need a screw line" needs no model.
+- Playtests reload the save at the end, so anything Steve does in game meanwhile is lost: ask Steve before
+  running one while he is playing.
+
 ## Next stages, in order
 
 ### Stage A: models and benchmark (Steve chose "both, then benchmark")
