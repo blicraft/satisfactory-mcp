@@ -16,11 +16,12 @@ import math
 import queue
 import re
 import threading
+import time
 import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import advisor, storage
+from . import advisor, research, storage
 from .gamedata import RAW_RESOURCES, RECIPES
 from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there
 from .macros import build_production_line, needs_short, where
@@ -139,6 +140,7 @@ class Crew:
         self.pending: dict[str, advisor.Plan] = {}  # bot -> the plan it suggested, waiting for a yes
         self._threads: list[threading.Thread] = []
         self._shutdown = threading.Event()
+        self.progress = research.ProgressWatch()  # milestones and research: speaks up when something unlocks
 
     # ----- game helpers -----
 
@@ -372,6 +374,9 @@ class Crew:
             self.say(bot, "I don't have a plan waiting (I forget plans when I restart). Ask me "
                           f'"{bot}, what should I do next?" or "{bot}, rebuild that line" first.')
             return True
+        if research.STATUS_RE.search(t) and not BUILD_LINE_RE.match(t):  # "how's the milestone going?"
+            self.say(bot, research.status_text(self._call))
+            return True
         if storage.STASH_RE.search(t):  # "put everything in storage containers": no model, do it now
             self._assign(Order(bot, "build storage containers and put your inventory in them", m["sender"], m["id"],
                                steps=[advisor.Step("put your inventory into storage containers", "put_away", {})]))
@@ -505,15 +510,35 @@ class Crew:
                 out.append(self.run_job(w, w.jobs.get()))
         return out
 
-    def start(self, poll_seconds: float = 2.0) -> None:
+    def check_progress(self) -> None:
+        """Milestones and research: say what changed, and offer lines for the next milestone (waits for a yes)."""
+        if not self.workers:
+            return
+        bot = next(iter(self.workers))
+        msgs, plan = self.progress.check(self._call, bot, self.lines.all() if self.lines is not None else None)
+        for m in msgs:
+            self.say(bot, m)
+        if plan and bot not in self.pending:
+            self.pending[bot] = plan
+            msg = plan.message(bot)
+            while msg:
+                cut = msg if len(msg) <= 450 else msg[:msg.rfind(" ", 0, 450)]
+                self.say(bot, cut)
+                msg = msg[len(cut):].strip()
+
+    def start(self, poll_seconds: float = 2.0, progress_seconds: float = 30.0) -> None:
         """Run forever: one thread per bot working its queue, plus this thread polling chat."""
         for w in self.workers.values():
             t = threading.Thread(target=self._worker_loop, args=(w,), daemon=True, name=f"bot-{w.name}")
             t.start()
             self._threads.append(t)
+        next_progress = 0.0
         while not self._shutdown.is_set():
             try:
                 self.poll()
+                if time.monotonic() >= next_progress:
+                    next_progress = time.monotonic() + progress_seconds
+                    self.check_progress()
             except Exception as e:  # the game closed or is restarting: wait for it instead of dying
                 self.on_event({"event": "status", "text": f"lost the game ({type(e).__name__}); waiting for it to come back"})
                 self._wait_for_game()

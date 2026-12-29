@@ -663,7 +663,7 @@
  },
  {
   "name": "get_progress",
-  "description": "What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).",
+  "description": "What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, milestoneCost (item, need, paid at the HUB), unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).",
   "inputSchema": {
    "type": "object",
    "properties": {

@@ -1159,6 +1159,36 @@ namespace
 		for (TFieldIterator<FProperty> It(F); It && It->HasAnyPropertyFlags(CPF_Parm); ++It) It->DestroyValue_InContainer(Buf.GetData());
 	}
 
+	// Call a UFUNCTION that takes one class and returns item amounts (GetPaidOffCostFor, GetCost), by reflection.
+	TMap<FString, int32> CallItemAmounts(UObject* O, const TCHAR* Fn, UClass* Arg)
+	{
+		TMap<FString, int32> Out;
+		UFunction* F = O ? O->FindFunction(FName(Fn)) : nullptr;
+		if (!F || !Arg) return Out;
+		TArray<uint8> Buf;
+		Buf.SetNumZeroed(FMath::Max<int32>(F->ParmsSize, 1));
+		for (TFieldIterator<FProperty> It(F); It && It->HasAnyPropertyFlags(CPF_Parm); ++It) It->InitializeValue_InContainer(Buf.GetData());
+		for (TFieldIterator<FProperty> It(F); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+		{
+			if (FClassProperty* CP = CastField<FClassProperty>(*It)) CP->SetObjectPropertyValue_InContainer(Buf.GetData(), Arg);
+		}
+		O->ProcessEvent(F, Buf.GetData());
+		for (TFieldIterator<FProperty> It(F); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+		{
+			FArrayProperty* AP = CastField<FArrayProperty>(*It);
+			FStructProperty* SP = AP ? CastField<FStructProperty>(AP->Inner) : nullptr;
+			if (!SP || SP->Struct != FItemAmount::StaticStruct()) continue;
+			FScriptArrayHelper H(AP, AP->ContainerPtrToValuePtr<void>(Buf.GetData()));
+			for (int32 i = 0; i < H.Num(); ++i)
+			{
+				const FItemAmount* A = reinterpret_cast<const FItemAmount*>(H.GetRawPtr(i));
+				if (A && A->ItemClass) Out.FindOrAdd(ItemName(A->ItemClass)) += A->Amount;
+			}
+		}
+		for (TFieldIterator<FProperty> It(F); It && It->HasAnyPropertyFlags(CPF_Parm); ++It) It->DestroyValue_InContainer(Buf.GetData());
+		return Out;
+	}
+
 	bool IsRecipeUnlocked(UWorld* World, TSubclassOf<UFGRecipe> Recipe)
 	{
 		// Unknown (manager or function missing) counts as unlocked rather than blocking everything.
@@ -3066,6 +3096,19 @@ namespace
 				{
 					const FString N = ReadTextProp(Active->GetDefaultObject(), TEXT("mDisplayName"));
 					Root->SetStringField(TEXT("activeMilestone"), N.IsEmpty() ? Active->GetName() : N);
+					// What the milestone costs and what the player has handed in at the HUB so far.
+					const TMap<FString, int32> Cost = CallItemAmounts(Active->GetDefaultObject(), TEXT("GetCost"), Active);
+					const TMap<FString, int32> Paid = CallItemAmounts(SM, TEXT("GetPaidOffCostFor"), Active);
+					TArray<TSharedPtr<FJsonValue>> CostArr;
+					for (const TPair<FString, int32>& KV : Cost)
+					{
+						TSharedRef<FJsonObject> E = MakeShared<FJsonObject>();
+						E->SetStringField(TEXT("item"), KV.Key);
+						E->SetNumberField(TEXT("need"), KV.Value);
+						E->SetNumberField(TEXT("paid"), Paid.Contains(KV.Key) ? Paid[KV.Key] : 0);
+						CostArr.Add(MakeShared<FJsonValueObject>(E));
+					}
+					Root->SetArrayField(TEXT("milestoneCost"), CostArr);
 				}
 			}
 
@@ -4724,7 +4767,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Fair play: refuses a line longer than the game allows (wireMaxM in power_check) or to a connector with no free slot (a Power Pole Mk.1 takes 4 wires). Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"wire_chain","description":"Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Fair play: no span longer than the game allows. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"},"spacing_m":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
-	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
+	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, milestoneCost (item, need, paid at the HUB), unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
 	{"name":"todo","description":"The game's To Do list (the player's shopping list): put buildings (or parts such as Cable) on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building or part name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["add","ensure","remove","list"]},"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"amount":{"type":"integer"}},"required":["query"]}}}}},
 	{"name":"get_chat_messages","description":"In-game chat after since_id, oldest first: id, sender, text, type (player, custom for bots, system, ada), worldTimeSeconds. Poll every few seconds. Args: since_id (default 0), limit (default 50).","inputSchema":{"type":"object","properties":{"since_id":{"type":"integer"},"limit":{"type":"integer"}}}},
 	{"name":"send_chat_message","description":"Post a chat message that every player sees. Args: sender (a bot name), text.","inputSchema":{"type":"object","properties":{"sender":{"type":"string"},"text":{"type":"string"}},"required":["sender","text"]}},

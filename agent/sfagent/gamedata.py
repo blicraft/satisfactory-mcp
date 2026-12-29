@@ -18,6 +18,12 @@ RECIPES: dict[str, tuple[str, dict[str, float], dict[str, float]]] = {
     "Wire": ("Build_ConstructorMk1_C", {"Copper Ingot": 15}, {"Wire": 30}),
     "Cable": ("Build_ConstructorMk1_C", {"Wire": 60}, {"Cable": 30}),
     "Concrete": ("Build_ConstructorMk1_C", {"Limestone": 45}, {"Concrete": 15}),
+    # Later tiers and MAM research (single-input recipes the line builder can chain):
+    "Copper Sheet": ("Build_ConstructorMk1_C", {"Copper Ingot": 20}, {"Copper Sheet": 10}),
+    "Caterium Ingot": ("Build_SmelterMk1_C", {"Caterium Ore": 45}, {"Caterium Ingot": 15}),
+    "Quickwire": ("Build_ConstructorMk1_C", {"Caterium Ingot": 12}, {"Quickwire": 60}),
+    "Quartz Crystal": ("Build_ConstructorMk1_C", {"Raw Quartz": 37.5}, {"Quartz Crystal": 22.5}),
+    "Silica": ("Build_ConstructorMk1_C", {"Raw Quartz": 22.5}, {"Silica": 37.5}),
 }
 RAW_RESOURCES = {"Iron Ore", "Copper Ore", "Limestone", "Coal", "Caterium Ore", "Raw Quartz", "Sulfur"}
 MACHINE_NAMES = {"Build_SmelterMk1_C": "Smelter", "Build_ConstructorMk1_C": "Constructor"}
