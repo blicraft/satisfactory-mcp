@@ -112,6 +112,13 @@ starter project.
   went to the model, and builds failed on claim_area (not in the real mod). Fixed: only type=player lines are
   orders; "collect from the miners" / "collect the nearby resources" run at once with no model; no claim tool = no claim.
 
+- Rebuild + playtest (Dec 28, Steve: "rebuilding setups is a very integral part of the game"): lines a bot builds
+  are kept in patterns/lines.json; "Rusty, rebuild that line" (plan, then "do it") takes down only its own pieces
+  (dismantle refunds like the build gun) and builds again. "Rusty, build an iron ingot line" needs no model.
+  Playtest: `scripts\dev_cycle.ps1 -Playtest` (or agent/scripts/playtest.py) plays the player's side, checks
+  replies/lines/refunds, screenshots the game window only, then reloads the save. Lines turn to the flattest
+  direction (mod now really applies yaw). A tool call during a world load crashed the game once; fixed in the mod.
+
 ## Next stages, in order
 
 ### Stage A: models and benchmark (Steve chose "both, then benchmark")
