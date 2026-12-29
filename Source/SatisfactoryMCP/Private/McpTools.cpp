@@ -3212,30 +3212,41 @@ namespace
 
 	// ---- In-game chat, read and write (the crew takes orders from chat). The game's messages have no
 	// ids, so the mod numbers them as it first sees them (by server time stamp); poll every few seconds.
-	struct FSeenChat { int32 Id; float Ts; FString Sender, Text, Type; double WorldTime; };
+	// Epoch: a new one each time the world changes (a save is loaded). Timestamps start over then, so they are
+	// only compared within one epoch (after a reload Steve's messages were skipped as "older than seen").
+	struct FSeenChat { int32 Id; float Ts; FString Sender, Text, Type; double WorldTime; int32 Epoch; };
 	TArray<FSeenChat> GChatLog;
 	int32 GChatNextId = 1;
+	int32 GChatEpoch = 0;
+	TWeakObjectPtr<UWorld> GChatWorld;
 
 	void PollChat(UWorld* World)
 	{
 		AFGChatManager* CM = FirstActor<AFGChatManager>(World);
 		if (!CM) return;
+		if (GChatWorld.Get() != World)
+		{
+			GChatWorld = World;
+			++GChatEpoch;
+		}
 		TArray<FChatMessageStruct> Msgs;
 		CM->GetReceivedChatMessages(Msgs);
-		const float LastTs = GChatLog.Num() ? GChatLog.Last().Ts : -1.f;
+		float LastTs = -1.f;
+		for (int32 i = GChatLog.Num() - 1; i >= 0; --i)
+			if (GChatLog[i].Epoch == GChatEpoch) { LastTs = GChatLog[i].Ts; break; }
 		for (const FChatMessageStruct& M : Msgs)
 		{
 			if (M.ServerTimeStamp < LastTs) continue;
 			const FString Sender = M.MessageSender.ToString(), Text = M.MessageText.ToString();
 			bool bSeen = false;
-			for (int32 i = GChatLog.Num() - 1; i >= 0 && GChatLog[i].Ts >= M.ServerTimeStamp; --i)
+			for (int32 i = GChatLog.Num() - 1; i >= 0 && GChatLog[i].Epoch == GChatEpoch && GChatLog[i].Ts >= M.ServerTimeStamp; --i)
 				if (GChatLog[i].Ts == M.ServerTimeStamp && GChatLog[i].Text == Text && GChatLog[i].Sender == Sender) { bSeen = true; break; }
 			if (bSeen) continue;
 			FString Type = TEXT("system");
 			if (M.MessageType == EFGChatMessageType::CMT_PlayerMessage) Type = TEXT("player");
 			else if (M.MessageType == EFGChatMessageType::CMT_AdaMessage) Type = TEXT("ada");
 			else if (M.MessageType == EFGChatMessageType::CMT_CustomMessage) Type = TEXT("custom");
-			GChatLog.Add({GChatNextId++, M.ServerTimeStamp, Sender, Text, Type, World->GetTimeSeconds()});
+			GChatLog.Add({GChatNextId++, M.ServerTimeStamp, Sender, Text, Type, World->GetTimeSeconds(), GChatEpoch});
 		}
 		if (GChatLog.Num() > 500) GChatLog.RemoveAt(0, GChatLog.Num() - 500);
 	}
