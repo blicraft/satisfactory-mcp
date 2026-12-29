@@ -23,7 +23,7 @@ from typing import Any, Callable
 
 from . import advisor, assembly, extend, research, storage
 from .gamedata import RAW_RESOURCES, RECIPES
-from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there
+from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there, take_down
 from .macros import build_production_line, needs_short, where
 from .llm import ChatModel
 from .loop import Agent, AgentResult
@@ -44,6 +44,8 @@ BUILD_LINE_RE = re.compile(r"^(?:please |can you |could you |let'?s |lets )?(?:i
                            r"build|make|set up|put down|put|place|add|start|create|give me|get me)(?: me| us)? (?:an? |and |another |the |one |some )?"
                            r"([a-z]+(?: [a-z]+)?) (?:production )?(?:line|setup)(?: with (\d+) \w+)?"
                            r"(?: (?:over )?here| near me| nearby| close by| by me)?(?: please)?[.!?]?$", re.I)
+TEARDOWN_RE = re.compile(r"^(?:please |can you |could you )?(?:tear down|take down|dismantle|remove|scrap|demolish)"
+                         r"(?: this| that| the| my| your| our)?(?: ([a-z]+(?: [a-z]+)?))?(?: line| setup| factory)?[.!?]?$", re.I)
 REBUILD_RE = re.compile(r"^(?:please |can you |could you )?(?:re-?build|redo|rebuild)(?: that| the| my| this| your| our)?"
                         r"(?: ([a-z]+(?: [a-z]+)?))?(?: line| setup| one| it)?(?: with (\d+) \w+)?(?: please)?[.!?]?$", re.I)
 
@@ -216,6 +218,8 @@ class Crew:
             return None
         if self._advice(bot or targets[0], text, m):
             return None
+        if self._teardown(bot or targets[0], text, m):
+            return None
         if self._rebuild(bot or targets[0], text, m):
             return None
         if self._improve(bot or targets[0], text):
@@ -300,6 +304,45 @@ class Crew:
             extra = f" Problems: {'; '.join(r['problems'][:4])}." if r.get("problems") else ""
             return {"report": f"Built: {stages}, about {r['expectedPerMin']:.0f}/min; {r['machinesProducing']} of "
                               f"{r['machines']} machines working.{extra}"}
+        return job
+
+    def _teardown(self, bot: str, text: str, m: dict[str, Any]) -> bool:
+        """'tear down this screw line': the nearest line a bot built (within 150 m of the player), as a plan to agree
+        to; its pieces and what they hold come back, and the items go into storage (Steve: "tearing down and
+        rebuilding factories in the name of efficiency" is part of the game)."""
+        r = TEARDOWN_RE.match(text.strip())
+        if not r or self.lines is None:
+            return False
+        product = line_product(r.group(1)) if r.group(1) else None
+        me = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
+        line = self.lines.nearest(me["x"], me["y"], product=product, within_m=150)
+        if not line:
+            self.say(bot, "I only tear down lines I built, and none is within 150 m of you.")
+            return True
+        if built_onto(self._call, line):
+            self.say(bot, f"You've built onto the {line['product']} line here (its container feeds something), so "
+                          "I won't take it apart.")
+            return True
+        n = line["node"]
+        step = advisor.Step(f"Take down the {line['product']} line at ({round(n['x'])}, {round(n['y'])}) "
+                            f"({len(line['pieces'])} pieces) and put what it holds into storage", "teardown_line",
+                            {"line_id": line["id"]})
+        self.pending[bot] = advisor.Plan(f"the {line['product']} line", steps=[step])
+        self.say(bot, f"1) {step.text}. Say \"{bot}, do it\" or \"{bot}, no\".")
+        return True
+
+    def _teardown_job(self, call: Callable[..., dict[str, Any]]):
+        def job(args: dict[str, Any]) -> dict[str, Any]:
+            line = next((ln for ln in self.lines.all() if ln["id"] == args["line_id"]), None) if self.lines else None
+            if not line:
+                return {"error": "I lost track of that line"}
+            r = take_down(call, own_pieces(line))
+            if r.get("error") or r.get("failed"):
+                return {"error": f"took down {r.get('tookDown', 0)} pieces, then: {r.get('error') or r.get('failed')}"}
+            self.lines.remove(line["id"])
+            kept = storage.put_away(call)
+            return {"report": f"Took down {r['tookDown']} pieces of the {line['product']} line (refunded "
+                              f"{refund_text(r.get('refunded', {}))}). " + kept.get("report", kept.get("error", ""))}
         return job
 
     def _rebuild_job(self, bot: str, wait: Callable[[float], Any], call: Callable[..., dict[str, Any]]):
@@ -462,6 +505,7 @@ class Crew:
                 r = advisor.carry_out(agent._game_json, agent._wait, order.steps,
                                       report=lambda t, n=w.name: self.say(n, t), should_stop=w.stop.is_set,
                                       jobs={"rebuild_line": self._rebuild_job(w.name, agent._wait, agent._game_json),
+                                            "teardown_line": self._teardown_job(agent._game_json),
                                             "build_line": self._line_job(w.name, agent._wait, agent._game_json),
                                             "put_away": lambda args, c=agent._game_json: storage.put_away(c, args.get("keep")),
                                             "assembler_cell": lambda args, c=agent._game_json: assembly.build_cell(c, args["product"]),

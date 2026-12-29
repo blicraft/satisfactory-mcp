@@ -653,10 +653,13 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
                 and math.dist((n["x"], n["y"]), (me["x"], me["y"])) <= HERE_M]
         if not mine:
             return _err(f"no {resource} node within {HERE_M:.0f} m of you")
-        node = min(mine, key=lambda n: math.dist((n["x"], n["y"]), (me["x"], me["y"])))
-        taken = call("find_buildables", name="Miner", near_x=node["x"], near_y=node["y"], near_z=node["z"], radius_m=4)
-        if taken.get("totalMatches"):
-            return _err(f"the nearest {resource} node ({round(node['x'])}, {round(node['y'])}) already has a Miner")
+        # The nearest one without a Miner (Portable Miners are picked up below).
+        mine.sort(key=lambda n: math.dist((n["x"], n["y"]), (me["x"], me["y"])))
+        free = [n for n in mine if not call("find_buildables", name="MinerMk", near_x=n["x"], near_y=n["y"],
+                                                 near_z=n["z"], radius_m=4).get("totalMatches")]
+        if not free:
+            return _err(f"every {resource} node within {HERE_M:.0f} m of you already has a Miner")
+        node = free[0]
         pm = [p for p in call("portable_miner", mode="list").get("portableMiners", [])
               if math.dist((p["x"], p["y"]), (node["x"], node["y"])) < 6]
         if pm:

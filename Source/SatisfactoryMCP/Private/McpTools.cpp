@@ -3701,6 +3701,60 @@ namespace
 		return {Result.Contains(TEXT("\"error\"")), Result};
 	}
 
+	// Milestones (HUB tiers) with their costs and whether they're done, read by reflection like get_progress.
+	FMcpToolResult ToolMilestones(const TSharedPtr<FJsonObject>& Args)
+	{
+		int32 Tier = -1;
+		Args->TryGetNumberField(TEXT("tier"), Tier);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&]()
+		{
+			AFGSchematicManager* SM = FirstActor<AFGSchematicManager>(World);
+			if (!SM) { Result = TEXT("{\"error\":\"no schematic manager\"}"); return; }
+			TArray<UClass*> All;
+			CallGetClassArray(SM, TEXT("GetAllSchematics"), All);
+			TArray<TSharedPtr<FJsonValue>> Out;
+			for (UClass* S : All)
+			{
+				UObject* CDO = S ? S->GetDefaultObject() : nullptr;
+				if (!CDO) continue;
+				int64 Type = -1;
+				FProperty* TypeProp = FindProp(CDO, TEXT("mType"));
+				if (FByteProperty* TypeP = CastField<FByteProperty>(TypeProp)) Type = TypeP->GetPropertyValue_InContainer(CDO);
+				else if (FEnumProperty* TypeE = CastField<FEnumProperty>(TypeProp))
+					Type = TypeE->GetUnderlyingProperty()->GetSignedIntPropertyValue(TypeE->ContainerPtrToValuePtr<void>(CDO));
+				if (Type != (int64)ESchematicType::EST_Milestone) continue;
+				int32 T = -1;
+				if (FIntProperty* TP = CastField<FIntProperty>(FindProp(CDO, TEXT("mTechTier")))) T = TP->GetPropertyValue_InContainer(CDO);
+				if (Tier >= 0 && T != Tier) continue;
+				TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+				const FString N = ReadTextProp(CDO, TEXT("mDisplayName"));
+				J->SetStringField(TEXT("name"), N.IsEmpty() ? S->GetName() : N);
+				J->SetNumberField(TEXT("tier"), T);
+				J->SetBoolField(TEXT("done"), CallBoolWithClassArg(SM, TEXT("IsSchematicPurchased"), S, false));
+				const TMap<FString, int32> Cost = CallItemAmounts(CDO, TEXT("GetCost"), S);
+				const TMap<FString, int32> Paid = CallItemAmounts(SM, TEXT("GetPaidOffCostFor"), S);
+				TArray<TSharedPtr<FJsonValue>> CA;
+				for (const TPair<FString, int32>& KV : Cost)
+				{
+					TSharedRef<FJsonObject> E = MakeShared<FJsonObject>();
+					E->SetStringField(TEXT("item"), KV.Key);
+					E->SetNumberField(TEXT("need"), KV.Value);
+					E->SetNumberField(TEXT("paid"), Paid.Contains(KV.Key) ? Paid[KV.Key] : 0);
+					CA.Add(MakeShared<FJsonValueObject>(E));
+				}
+				J->SetArrayField(TEXT("cost"), CA);
+				Out.Add(MakeShared<FJsonValueObject>(J));
+			}
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			Root->SetArrayField(TEXT("milestones"), Out);
+			Result = FinishJson(Root);
+		});
+		return {Result.Contains(TEXT("\"error\"")), Result};
+	}
+
 	FMcpToolResult ToolPortableMiner(const TSharedPtr<FJsonObject>& Args)
 	{
 		FString Mode = TEXT("list"), Resource;
@@ -4867,6 +4921,7 @@ FString FMcpTools::GetToolsListJson()
 )json";
 	static const TCHAR* ToolsJsonB2 = LR"json(
 	{"name":"list_storages","description":"Storage containers (and other storages): class, location in meters, items held. Args: near_x/near_y/near_z + radius_m (default 200) to look near a point, include_empty (default false), limit (default 25, max 200).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"include_empty":{"type":"boolean"},"limit":{"type":"integer"}}}},
+	{"name":"milestones","description":"HUB milestones: name, tier, done, cost (item, need, paid). Args: tier (optional number).","inputSchema":{"type":"object","properties":{"tier":{"type":"integer"}}}},
 	{"name":"stash","description":"Put the player's inventory (not equipment or hand slots) into storage containers within radius_m (default 30, max 300) of near_x/near_y/near_z (meters; default the player), like moving stacks across by hand: containers already holding an item first, then the nearest. keep: item names to keep. Returns moved and left (didn't fit) per item, storagesUsed. take: [{item, count}] instead moves items the other way, from those containers (nearest first) into the player's inventory; returns taken and short.","inputSchema":{"type":"object","properties":{"take":{"type":"array","items":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"}}}},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"keep":{"type":"array","items":{"type":"string"}}}}},
 	{"name":"portable_miner","description":"Portable Miners near the player (within 300 m). mode: place (uses one Portable Miner from the player's inventory on the nearest free solid node of resource with no miner on it; near_x/near_y pick the spot), collect (move what the miners near the player hold into the player's inventory), pickup (pick up the portable miners within 6 m of near_x/near_y: their ore and the Portable Miner go to the player, freeing the node), list (default). Returns portableMiners: resource, x, y, holds, producing.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["place","collect","pickup","list"]},"resource":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"}}}},
 	{"name":"load_game","description":"Open a save by its file name (without .sav), from the main menu or in game, like the game's Load. The world reloads right after; poll get_game_info until mapName is not the menu. Args: name.","inputSchema":{"type":"object","properties":{"name":{"type":"string"}},"required":["name"]}},
@@ -4903,6 +4958,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 				return {true, FString::Printf(TEXT("{\"error\":\"%s is off in fair play (mcp.ini fair_play=false turns fair play off)\"}"), C)};
 			}
 		}
+	}
+	if (ToolName == TEXT("milestones"))
+	{
+		return ToolMilestones(Args);
 	}
 	if (ToolName == TEXT("get_progress"))
 	{

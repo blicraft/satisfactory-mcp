@@ -806,6 +806,18 @@
   }
  },
  {
+  "name": "milestones",
+  "description": "HUB milestones: name, tier, done, cost (item, need, paid). Args: tier (optional number).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "tier": {
+     "type": "integer"
+    }
+   }
+  }
+ },
+ {
   "name": "stash",
   "description": "Put the player's inventory (not equipment or hand slots) into storage containers within radius_m (default 30, max 300) of near_x/near_y/near_z (meters; default the player), like moving stacks across by hand: containers already holding an item first, then the nearest. keep: item names to keep. Returns moved and left (didn't fit) per item, storagesUsed. take: [{item, count}] instead moves items the other way, from those containers (nearest first) into the player's inventory; returns taken and short.",
   "inputSchema": {
