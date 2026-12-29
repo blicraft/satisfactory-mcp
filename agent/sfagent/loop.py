@@ -117,11 +117,13 @@ class Agent:
         patterns: "patterns_mod.PatternLibrary | None" = None,
         compact: bool = True,
         keep_recent_results: int = 8,
+        lines=None,
     ) -> None:
         if toolset not in ("full", "simple"):
             raise ValueError("toolset must be 'full' or 'simple'")
         self.toolset, self.compact, self.keep_recent_results = toolset, compact, keep_recent_results
         self.patterns = patterns
+        self.lines = lines  # a LineBook: lines this bot builds are kept, so they can be rebuilt
         self.bot = bot
         self.should_stop = should_stop or (lambda: False)
         self.router, self.model, self.goal = router, model, goal
@@ -233,6 +235,8 @@ class Agent:
             return ToolResult(json.dumps(self._wait(call.arguments.get("seconds", 0))), False)
         if call.name == "build_production_line":
             r = macros.build_production_line(self._game_json, self._wait, call.arguments, bot=self.bot)
+            if self.lines is not None and "error" not in r:
+                self.lines.add(r, bot=self.bot)
             return ToolResult(json.dumps(r), "error" in r)
         if call.name == "list_patterns" and self.patterns is not None:
             return ToolResult(json.dumps(self.patterns.list()), False)

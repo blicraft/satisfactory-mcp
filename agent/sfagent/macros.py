@@ -47,6 +47,18 @@ SHORT = {"Build_MinerMk1_C": "miner", "Build_SmelterMk1_C": "smelter", "Build_Co
          "Build_GeneratorCoal_C": "coal generator"}
 
 
+def snapshot(call: Call, x: float, y: float, z: float, radius: float) -> list[dict[str, Any]]:
+    """Every buildable near a spot (class and position), to tell afterwards what a job placed."""
+    r = call("find_buildables", near_x=x, near_y=y, near_z=z, radius_m=radius, limit=500)
+    return [{"cls": b["class"], "x": round(b["x"], 2), "y": round(b["y"], 2), "z": round(b["z"], 2)}
+            for b in r.get("items", [])]
+
+
+def new_pieces(before: list[dict[str, Any]], after: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    seen = {(b["cls"], round(b["x"]), round(b["y"])) for b in before}
+    return [b for b in after if (b["cls"], round(b["x"]), round(b["y"])) not in seen]
+
+
 def where(call: Call, bot: str | None) -> dict[str, float]:
     """Where a job starts: the bot's body, or the player when there is no bot or no body (the real mod
     has no bot bodies yet: bot_state is an unknown tool there, and (0, 0) is far from anyone's base)."""
@@ -147,6 +159,20 @@ def needs_message(job: str, needs: dict[str, Any]) -> str:
         lines.append(f"- {p['needMW'] - p['spareMW']:.0f} MW more power (spare {p['spareMW']:.0f} MW, this needs "
                      f"{p['needMW']:.0f} MW): fuel a generator or build one")
     return "\n".join(lines)
+
+
+def needs_short(needs: dict[str, Any]) -> str:
+    """One chat line: 'short 8 Iron Plate, 11 Concrete; 9 MW more power; unlock Conveyor Splitter'."""
+    parts = []
+    if needs.get("missing"):
+        parts.append("short " + ", ".join(f"{m['need'] - m['have']} {m['item']}" for m in needs["missing"]))
+    if needs.get("locked"):
+        parts.append("unlock " + ", ".join(lk["what"] for lk in needs["locked"]))
+    if p := needs.get("power"):
+        parts.append(f"{p['needMW'] - p['spareMW']:.0f} MW more power")
+    if needs.get("grid"):
+        parts.append("a powered pole with a free slot nearby")
+    return "; ".join(parts)
 
 
 def _todo_items(pieces: list[str], skip: set[str]) -> list[dict[str, Any]]:
@@ -448,6 +474,9 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         if claim_id:
             call("release_area", claim_id=claim_id)
         return _err("can't place the line here", reasons=bad)
+    # What stands near the site now, so the line's own pieces can be told apart afterwards (for rebuilds).
+    reach = 45.0 + (min(math.dist((grid["px"], grid["py"]), (cx, cy)), 110.0) if grid else 0.0)
+    before = snapshot(call, cx, cy, z0, reach)
     built = call("build_many", items=items)
     if built.get("failed"):
         problems += [why(r) for r in built.get("results", []) if "built" not in r]
@@ -509,6 +538,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         "machines": n, "expectedPerMin": n * rout[product], "machinesProducing": flowing,
         "storage": {"x": storage["x"], "y": storage["y"], "z": storage["z"], "holds": box.get("holds", {})},
         "claimStillHeld": claim_id, "problems": problems + check.get("problems", []),
+        "pieces": new_pieces(before, snapshot(call, cx, cy, z0, reach)),
     }
 
 

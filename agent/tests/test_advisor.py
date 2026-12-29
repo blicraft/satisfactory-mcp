@@ -55,7 +55,7 @@ def test_what_next_reads_the_to_do_list_and_says_what_it_cant_do_by_hand():
     w, crew = setup()
     w.say("Steve", "Rusty, what should I do next?")
     crew.poll()
-    assert "To Do list is empty" in said(w)
+    assert "To Do list: it's empty" in said(w)
     w.inventory.update({"Iron Ingot": 0, "Iron Plate": 0})
     plan = advisor.advise(crew._call, {"Iron Plate": 4}, "4 Iron Plate")
     assert plan.steps == [] and plan.notes == ["6 Iron Ingot from a Smelter (can't be made by hand)"]

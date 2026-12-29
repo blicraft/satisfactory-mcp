@@ -78,6 +78,8 @@ def _show(e):
         print(f"{who}[{e['step']}] {e['content'][:300]}")
     elif e["event"] == "chat":
         print(f"<{e['bot']}> {e['text']}")
+    elif e["event"] == "status":
+        print(f"[crew] {e['text']}")
 
 
 def _cmd_run(args) -> int:
@@ -121,6 +123,7 @@ def _cmd_crew(args) -> int:
     from .patterns import PatternLibrary
 
     crew = Crew(ToolRouter(_servers(args)), models, on_event=_show, patterns=PatternLibrary(args.patterns),
+                reconnect=lambda: ToolRouter(_servers(args)),
                 agent_kwargs={"creative": not args.survival, "allow": set(args.allow), "max_steps": args.max_steps,
                               "log_path": args.log, "toolset": args.tools})
     crew.ensure_bots()

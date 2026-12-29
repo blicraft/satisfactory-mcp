@@ -20,6 +20,9 @@ from dataclasses import dataclass, field
 from typing import Any, Callable
 
 from . import advisor
+from .gamedata import RAW_RESOURCES, RECIPES
+from .lines import LineBook, rebuild_line, refund_text, still_there
+from .macros import build_production_line, needs_short, where
 from .llm import ChatModel
 from .loop import Agent, AgentResult
 from .mcp_client import ToolRouter
@@ -34,6 +37,18 @@ SAVE_RE = re.compile(r"^(?:done[,.]?\s*)?(?:save (?:that|it|this) as|call (?:tha
 SLAB_RE = re.compile(r"^(?:slab mode|foundation mode|(?:lay|build) (?:some |a few )?(?:foundation )?slabs)"
                      r"(?:[,:]?\s*(\d+))?(?:\s*slabs)?[.!]?$", re.I)
 BUILD_PATTERN_RE = re.compile(r"^build (?:the |a |an |another )?(.+?)(?: again)?[.!]?$", re.I)
+# "build an iron ingot line", "make a concrete line with 2 machines": straight to the macro, no model.
+BUILD_LINE_RE = re.compile(r"^(?:please |can you |could you )?(?:build|make|set up|put down)(?: me| us)? (?:an? |another |the |one )?"
+                           r"([a-z]+(?: [a-z]+)?) (?:production )?(?:line|setup)(?: with (\d+) \w+)?(?: please)?[.!?]?$", re.I)
+REBUILD_RE = re.compile(r"^(?:please |can you |could you )?(?:re-?build|redo|rebuild)(?: that| the| my| this| your| our)?"
+                        r"(?: ([a-z]+(?: [a-z]+)?))?(?: line| setup| one| it)?(?: with (\d+) \w+)?(?: please)?[.!?]?$", re.I)
+
+
+def line_product(name: str) -> str | None:
+    """'iron ingot' / 'iron' / 'concrete' -> a product a line can make straight from a node."""
+    n = name.strip().title()
+    ok = [p for p, r in RECIPES.items() if set(r[1]) <= RAW_RESOURCES]
+    return n if n in ok else next((p for p in ok if p.split()[0] == n), None)
 
 
 @dataclass
@@ -43,6 +58,7 @@ class Order:
     sender: str
     message_id: int
     steps: list | None = None  # an agreed advisor plan: carried out without a model
+    line: dict | None = None  # build_production_line args: built straight away without a model
 
 
 @dataclass
@@ -80,8 +96,12 @@ class Crew:
         agent_kwargs: dict[str, Any] | None = None,
         on_event: Callable[[dict[str, Any]], None] | None = None,
         patterns: PatternLibrary | None = None,
+        lines: LineBook | None = None,
+        reconnect: Callable[[], ToolRouter] | None = None,
     ) -> None:
+        self.reconnect = reconnect  # rebuilds the connection after the game restarts (re-reads the token file)
         self.patterns = patterns
+        self.lines = lines if lines is not None else (LineBook(patterns.folder) if patterns is not None else None)
         self.recording: tuple[int, str] | None = None  # (recording id, bot who is watching)
         self.router = router
         self.workers = {name: BotWorker(name, m) for name, m in models.items()}
@@ -126,35 +146,95 @@ class Crew:
     def poll(self) -> list[Order]:
         """Read new chat and turn messages addressed to the crew into orders (or answer status/stop)."""
         data = self._call("get_chat_messages", since_id=self.last_chat_id, limit=100)
+        if "error" not in data and int(data.get("lastId", 0)) < self.last_chat_id:
+            # The world was reloaded: the mod numbers chat afresh. Start from what is there now.
+            self.last_chat_id = int(data.get("lastId", 0))
+            return []
         orders = []
         for m in data.get("messages", []):
             self.last_chat_id = max(self.last_chat_id, m["id"])
             if m["sender"] in self.workers or m.get("type", "player") != "player":
                 continue  # only players give orders: never bots, pop-up echoes or system lines
-            parsed = parse_order(m["text"], list(self.workers))
-            if not parsed:
-                continue
-            bot, text = parsed
-            low = text.lower().strip()
-            targets = [bot] if bot else list(self.workers)
-            if low in STATUS_WORDS:
-                for b in targets:
-                    w = self.workers[b]
-                    self.say(b, f"Working on: {w.current.text}" if w.current else "Free for a job.")
-                continue
-            if low in STOP_WORDS:
-                for b in targets:
-                    self.workers[b].stop.set()
-                    self.say(b, "Stopping.")
-                continue
-            if self._watch_command(bot or targets[0], text):
-                continue
-            if self._advice(bot or targets[0], text, m):
-                continue
-            order = Order(bot, text, m["sender"], m["id"])
-            orders.append(order)
-            self._assign(order)
+            order = self.handle(m)
+            if order:
+                orders.append(order)
         return orders
+
+    def handle(self, m: dict[str, Any]) -> Order | None:
+        """One player chat line: answer it, or turn it into a job (returned). The playtest calls this directly."""
+        parsed = parse_order(m["text"], list(self.workers))
+        if not parsed:
+            return None
+        bot, text = parsed
+        low = text.lower().strip()
+        targets = [bot] if bot else list(self.workers)
+        if low in STATUS_WORDS:
+            for b in targets:
+                w = self.workers[b]
+                self.say(b, f"Working on: {w.current.text}" if w.current else "Free for a job.")
+            return None
+        if low in STOP_WORDS:
+            for b in targets:
+                self.workers[b].stop.set()
+                self.say(b, "Stopping.")
+            return None
+        if self._watch_command(bot or targets[0], text):
+            return None
+        if self._advice(bot or targets[0], text, m):
+            return None
+        if self._rebuild(bot or targets[0], text, m):
+            return None
+        order = Order(bot, text, m["sender"], m["id"])
+        b = BUILD_LINE_RE.match(text.strip())
+        product = line_product(b.group(1)) if b else None
+        if product:
+            order.line = {"product": product, **({"machines": int(b.group(2))} if b.group(2) else {})}
+        self._assign(order)
+        return order
+
+    def _rebuild(self, bot: str, text: str, m: dict[str, Any]) -> bool:
+        """'rebuild that line': suggest taking down the nearest line a bot built and building it again; wait for a yes."""
+        r = REBUILD_RE.match(text.strip())
+        if not r:
+            return False
+        product = line_product(r.group(1)) if r.group(1) else None
+        me = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
+        line = self.lines.nearest(me["x"], me["y"], product=product) if self.lines is not None else None
+        if not line:
+            self.say(bot, "I only rebuild lines I built (I keep a list), and none is within 1 km of you. "
+                          "Tell me what to build and I'll build it fresh.")
+            return True
+        standing = still_there(self._call, line)
+        if not standing:
+            self.lines.remove(line["id"])
+            self.say(bot, f"The {line['product']} line I built here isn't standing any more.")
+            return True
+        n = line["node"]
+        more = int(r.group(2)) if r.group(2) else None
+        step = advisor.Step(f"Take down the {line['product']} line at ({round(n['x'])}, {round(n['y'])}) "
+                            f"({len(standing)} pieces, the refund goes to you) and build it again"
+                            + (f" with {more} machines" if more else " with my current layout"),
+                            "rebuild_line", {"line_id": line["id"], "machines": more})
+        plan = advisor.Plan(f"the {line['product']} line", steps=[step])
+        self.pending[bot] = plan
+        self.say(bot, f"1) {step.text}. Say \"{bot}, do it\" or \"{bot}, no\".")
+        return True
+
+    def _rebuild_job(self, bot: str, wait: Callable[[float], Any], call: Callable[..., dict[str, Any]]):
+        def job(args: dict[str, Any]) -> dict[str, Any]:
+            line = next((ln for ln in self.lines.all() if ln["id"] == args["line_id"]), None) if self.lines else None
+            if not line:
+                return {"error": "I lost track of that line"}
+            r = rebuild_line(call, wait, line, bot=bot, machines=args.get("machines"), book=self.lines)
+            if "error" in r:
+                return {"error": f"{r['error']} (took down {r.get('tookDown', 0)} pieces; refunded {refund_text(r.get('refunded', {}))})"}
+            b = r["built"]
+            got = f"took down {r['tookDown']} pieces (refunded {refund_text(r['refunded'])})"
+            if "error" in b:
+                return {"error": f"{got}, but building it again failed: {b['error']}"}
+            return {"report": f"Rebuilt: {got}; the new {b['product']} line has {b['machinesProducing']} of "
+                              f"{b['machines']} machines producing."}
+        return job
 
     def _watch_command(self, bot: str, text: str) -> bool:
         """'watch me' starts recording the player's builds; 'save that as NAME' turns them into a pattern."""
@@ -252,17 +332,36 @@ class Crew:
         w.current, w.stop = order, threading.Event()
         self.say(w.name, f"On it: {order.text}")
         self._call("bot_set_task", bot=w.name, task=order.text[:100])
-        agent = Agent(self.router, w.model, order.text, bot=w.name, should_stop=w.stop.is_set, patterns=self.patterns,
+        agent = Agent(self.router, w.model, order.text, bot=w.name, should_stop=w.stop.is_set, patterns=self.patterns, lines=self.lines,
                       on_event=lambda e, n=w.name: self.on_event({**e, "bot": n}), **self.agent_kwargs)
         try:
             pat = self._pattern_for(order.text)
             slab = SLAB_RE.match(order.text.strip())
             if order.steps:  # an agreed advisor plan: no model call, no tokens
                 r = advisor.carry_out(agent._game_json, agent._wait, order.steps,
-                                      report=lambda t, n=w.name: self.say(n, t), should_stop=w.stop.is_set)
+                                      report=lambda t, n=w.name: self.say(n, t), should_stop=w.stop.is_set,
+                                      jobs={"rebuild_line": self._rebuild_job(w.name, agent._wait, agent._game_json)})
                 ok = len(r["done"]) == len(order.steps)
                 summary = "All done." if ok else f"Did {len(r['done'])} of {len(order.steps)} steps."
                 result = AgentResult(True, ok, summary, 0, 0, {"advisor": 1})
+            elif order.line:  # "build an iron ingot line": the whole-line macro, no model call
+                r = build_production_line(agent._game_json, agent._wait, order.line, bot=w.name)
+                if "error" in r:
+                    if r["error"].startswith("blocked"):
+                        summary = (f"I can't build it yet: {needs_short(r.get('needs', {}))}."
+                                   + (" The parts are on your To Do list." if r.get("needs", {}).get("missing") else ""))
+                    else:
+                        summary = f"I couldn't build it: {r['error']}"
+                    result = AgentResult(True, False, summary, 0, 0, {"line": 1})
+                else:
+                    if self.lines is not None:
+                        self.lines.add(r, bot=w.name)
+                    extra = f" ({r['problems'][0]})" if r.get("problems") else ""
+                    a = "an" if r["product"][0] in "AEIOU" else "a"
+                    summary = (f"Built {a} {r['product']} line on the {r['node'].get('purity') or ''} {r['node']['resource']} node: "
+                               f"{r['machinesProducing']} of {r['machines']} machines producing{extra}. "
+                               f"Say \"{w.name}, rebuild that line\" any time.")
+                    result = AgentResult(True, r["machinesProducing"] == r["machines"], summary, 0, 0, {"line": 1})
             elif slab:  # slab mode: deterministic, no model call
                 p = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
                 r = slab_mode(agent._game_json, agent._wait, (p["x"], p["y"]), count=int(slab.group(1) or 3),
@@ -304,8 +403,25 @@ class Crew:
             t.start()
             self._threads.append(t)
         while not self._shutdown.is_set():
-            self.poll()
+            try:
+                self.poll()
+            except Exception as e:  # the game closed or is restarting: wait for it instead of dying
+                self.on_event({"event": "status", "text": f"lost the game ({type(e).__name__}); waiting for it to come back"})
+                self._wait_for_game()
+                continue
             self._shutdown.wait(poll_seconds)
+
+    def _wait_for_game(self) -> None:
+        while not self._shutdown.is_set():
+            self._shutdown.wait(10)
+            try:
+                if self.reconnect is not None:
+                    self.router = self.reconnect()
+                self.last_chat_id = self._call("get_chat_messages", since_id=0, limit=1000).get("lastId", 0)
+                self.on_event({"event": "status", "text": "the game is back; listening again"})
+                return
+            except Exception:
+                continue
 
     def _worker_loop(self, w: BotWorker) -> None:
         while not self._shutdown.is_set():

@@ -7,7 +7,10 @@
   3. Repackages SatisfactoryMCP exactly as Alpakit does (Windows, Shipping) into the Steam game's Mods.
   4. Starts the game through Steam and has the mod load the newest "<Save>" save (or the one just saved).
   5. Read-only checks, then the no-model iron ingot line job (skip with -SkipJob).
-  6. Pushes the branch only with -Push, and only when everything passed.
+  6. With -Playtest: plays the player's side with Rusty (orders in chat, a line built and rebuilt), checks
+     replies, lines, refunds and the To Do list, takes screenshots, then reloads the save so nothing stays.
+     Report: devcycle\playtest\playtest_report.txt.
+  7. Pushes the branch only with -Push, and only when everything passed.
   Writes devcycle\last_report.txt and prints a summary block.
 
   Steve's answers: saving and closing the game, loading the "MCP test" save and the test job may run
@@ -17,6 +20,7 @@
   .\scripts\dev_cycle.ps1
   .\scripts\dev_cycle.ps1 -SkipPackage -SkipJob
   .\scripts\dev_cycle.ps1 -Push
+  .\scripts\dev_cycle.ps1 -SkipPackage -SkipJob -Playtest
 #>
 param(
     [string]$Save = "MCP test",
@@ -24,6 +28,7 @@ param(
     [switch]$SkipPackage,
     [switch]$SkipJob,
     [switch]$Push,
+    [switch]$Playtest,
     [int]$LoadTimeoutSec = 600
 )
 $ErrorActionPreference = "Continue"  # native tools write progress to stderr
@@ -131,7 +136,19 @@ if (-not $SkipJob) {
     $allOk = $allOk -and [bool]$j.ok
 }
 
-# 6. Push only when asked and everything passed
+# 6. Playtest: Rusty and a pretend player in the loaded save; the save is loaded again afterwards
+if ($Playtest) {
+    $ptDir = Join-Path $ReportDir "playtest"
+    Push-Location $Agent
+    try { $raw = & $Py (Join-Path $Agent "scripts\playtest.py") $TokenFile $ptDir $loadName | Select-Object -Last 1 } finally { Pop-Location }
+    try { $pt = $raw | ConvertFrom-Json } catch { $pt = [pscustomobject]@{ ok = $false; findings = @("playtest crashed: $raw") } }
+    if ($pt.ok) { Note "playtest: clean ($(@($pt.screenshots).Count) screenshots)" }
+    else { Note "playtest: $(@($pt.findings).Count) findings"; foreach ($f in @($pt.findings) | Select-Object -First 8) { Note "  $f" } }
+    Note "  report: $(Join-Path $ptDir 'playtest_report.txt')"
+    $allOk = $allOk -and [bool]$pt.ok
+}
+
+# 7. Push only when asked and everything passed
 if ($Push) {
     if (-not $allOk) { Note "push skipped: something failed" }
     elseif (git -C $Repo status --porcelain) { Note "push skipped: uncommitted changes" }

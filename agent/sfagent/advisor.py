@@ -111,7 +111,7 @@ def advise(call: Call, want: dict[str, int] | None = None, goal: str | None = No
         goal = goal or (f"your To Do list ({listed})" if listed else "your To Do list")
         if not want:
             p = Plan(goal)
-            p.notes.append('your To Do list is empty: tell me what you want to build ("help me build a Miner Mk.1")')
+            p.notes.append("it's empty, so tell me what you want to build (\"help me build a Miner Mk.1\")")
             return p
     plan = Plan(goal or ", ".join(f"{n} {i}" for i, n in want.items()))
     plan.short = {i: n - inv.get(i, 0) for i, n in want.items() if inv.get(i, 0) < n}
@@ -253,12 +253,22 @@ def pick(text: str, plan: Plan) -> list[Step] | None:
 
 
 def carry_out(call: Call, wait: Callable[[float], None], steps: list[Step], report: Callable[[str], None],
-              should_stop: Callable[[], bool] = lambda: False) -> dict[str, Any]:
-    """Do the agreed steps in order, waiting for each hand job; stop at the first that fails."""
+              should_stop: Callable[[], bool] = lambda: False,
+              jobs: dict[str, Callable[[dict[str, Any]], dict[str, Any]]] | None = None) -> dict[str, Any]:
+    """Do the agreed steps in order, waiting for each hand job; stop at the first that fails.
+    jobs: whole-job steps run here instead of as mod tools (e.g. rebuild_line); each returns {"report": text}."""
     done = []
     for k, st in enumerate(steps, 1):
         if should_stop():
             return {"done": done, "stopped": "asked to stop"}
+        if jobs and st.tool in jobs:
+            r = jobs[st.tool](st.args)
+            if "error" in r:
+                report(f"Step {k} ({st.text}) didn't work: {r['error']}")
+                return {"done": done, "failed": st.text, "error": r["error"]}
+            report(r.get("report") or "Done.")
+            done.append(st.text)
+            continue
         r = call(st.tool, **st.args)
         if "error" in r:
             report(f"Step {k} ({st.text}) didn't work: {r['error']}")
@@ -276,6 +286,7 @@ def carry_out(call: Call, wait: Callable[[float], None], steps: list[Step], repo
             report(f"Done: {h.get('gained', 0)} {h.get('what', '')}.")
         elif st.tool == "portable_miner":
             report("Placed the portable miner." if r.get("placed") else
-                   "Collected: " + (", ".join(f"{n} {i}" for i, n in (r.get("collected") or {}).items()) or "nothing yet") + ".")
+                   "Collected: " + (", ".join(f"{n} {i}" for i, n in (r.get("collected") or {}).items()) or "nothing yet") + "."
+                   + (" Your inventory is full, so the rest is still in the miners." if r.get("note") else ""))
         done.append(st.text)
     return {"done": done}

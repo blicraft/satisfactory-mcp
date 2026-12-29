@@ -192,7 +192,8 @@ def test_crew_takes_chat_orders_and_works_side_by_side():
     texts = [(m["sender"], m["text"]) for m in w.chat]
     assert ("Rusty", "On it: build an iron ingot line on the normal iron node") in texts
     assert ("Rusty", "Iron Ingot line is running.") in texts
-    assert ("Sparky", "Copper Ingot line is running.") in texts
+    # "build a copper ingot line" is plain enough for the no-model fast path (no tokens)
+    assert any(s == "Sparky" and t.startswith("Built a Copper Ingot line") for s, t in texts), texts
     assert w.claims == []  # both released their areas
     assert {b.task for b in w.bots.values()} == {"idle"}
     stored = sorted(next(iter(t.stored)) for t in w.things if t.kind.storage and t.stored)
