@@ -37,8 +37,151 @@ def _place(call: Call, query: str, x: float, y: float, port_z: float, yaw: float
     return {"error": f"no room for a {query} there"}
 
 
+FLOOR_Q = "Foundation (1\u202fm)"
+WALL_Q = "Basic Wall (4\u202fm)"
+
+
+def _floor_under(call: Call, x: float, y: float, z: float) -> float | None:
+    """The flat_z of the foundation floor a building at x,y,z stands on, if any (foundations are lightweight)."""
+    near = [i for i in call("lightweight_list", x=x, y=y, radius_m=12).get("items", [])
+            if "Foundation" in i.get("cls", "") and abs(i["z"] + 0.5 - z) < 1.0]
+    return near[0]["z"] if near else None
+
+
+def _extend_floor(call: Call, pts: list[tuple[float, float]], fz: float) -> int:
+    """Foundations (8 m grid) under the given spots, level with an existing floor."""
+    cells = {(math.floor(px / 8) * 8 + 4, math.floor(py / 8) * 8 + 4) for px, py in pts}
+    have = {(i["x"], i["y"]) for px, py in pts
+            for i in call("lightweight_list", x=px, y=py, radius_m=10).get("items", []) if "Foundation" in i.get("cls", "")}
+    items = [{"query": "Foundation", "x": cx, "y": cy, "z": fz, "grid": 8, "flat_z": fz} for cx, cy in cells - have]
+    r = call("build_many", items=items) if items else {"results": []}
+    return sum(1 for x in r.get("results", []) if "built" in x)
+
+
+def _box_at(call: Call, x: float, y: float, z: float) -> dict[str, Any] | None:
+    boxes = [m for m in _status(call, x, y, z, 4) if "StorageContainer" in m["class"]]
+    return min(boxes, key=lambda m: math.dist((m["x"], m["y"]), (x, y)), default=None)
+
+
+def _fill(call: Call, box: dict[str, Any], item: str, count: int) -> int:
+    """Put up to count of item into box: what the player carries, topped up from their storage (300 m)."""
+    moved = 0
+    for _ in range(4):
+        inv = call("get_progress").get("inventory") or {}
+        if inv.get(item, 0) < count - moved:
+            call("stash", take=[{"item": item, "count": count - moved - inv.get(item, 0)}], radius_m=300)
+            inv = call("get_progress").get("inventory") or {}
+        if not inv.get(item):
+            break
+        r = call("stash", near_x=box["x"], near_y=box["y"], near_z=box["z"], radius_m=2, keep=[i for i in inv if i != item])
+        got = int((r.get("moved") or {}).get(item, 0))
+        moved += got
+        if not got or moved >= count or r.get("left"):
+            break
+    return moved
+
+
+def extend_assembler(call: Call, target: str, box: dict[str, Any], dx: float, dy: float, yaw: float) -> dict[str, Any]:
+    """An Assembler after a line's box (Steve's plate line -> Reinforced Iron Plate, Dec 29): the box feeds one input,
+    a second box beside it (filled from the player's storage) feeds the other, and a box takes the output. The
+    floor the line stands on is extended under it."""
+    from .assembly import ASSEMBLER
+    ins, out_rate = ASSEMBLER[target]
+    have = next((i for i in ins if (box.get("storedItems") or {}).get(i)), None)
+    other = next((i for i in ins if i != have), None)
+    if not have or not other:
+        return {"error": f"the box by you doesn't hold any of {', '.join(ins)}"}
+    o = next(c for c in box["connections"] if c["dir"] == "out")
+    z = float(o["cz"]) - 1.0
+    at = lambda u, v=0.0: (o["cx"] + dx * u - dy * v, o["cy"] + dy * u + dx * v)
+    fz = _floor_under(call, box["x"], box["y"], box["z"])
+    if fz is not None:  # the floor grows under the Assembler and its boxes
+        _extend_floor(call, [at(u, v) for u in (4, 12, 20, 28, 34) for v in (-8, 0, 8)], fz)
+    ax, ay = at(16.0)
+    a = call("build", query="Assembler", x=ax, y=ay, z=z, yaw=yaw, **({"flat_z": z} if fz is not None else {}))
+    if "error" in a:
+        return {"error": f"no room for an Assembler after the box: {a.get('reasons') or a['error']}"}
+    call("set_recipe", x=ax, y=ay, z=z, product=target, radius_m=3)
+    asm = next(m for m in _status(call, ax, ay, z, 6) if "Assembler" in m["class"])
+    a_in = sorted((c for c in asm["connections"] if c["dir"] == "in"), key=lambda c: math.dist((c["cx"], c["cy"]), (o["cx"], o["cy"])))
+    a_out = next(c for c in asm["connections"] if c["dir"] == "out")
+    problems = []
+    # Second input box beside the first (whichever side is free), its output facing the same way.
+    side_box = None
+    for v in (8.0, -8.0):
+        sx, sy = box["x"] - dy * v, box["y"] + dx * v
+        if call("build", query="Storage Container", x=sx, y=sy, z=box["z"], yaw=yaw, flat_z=box["z"], dry_run=True).get("valid"):
+            call("build", query="Storage Container", x=sx, y=sy, z=box["z"], yaw=yaw, flat_z=box["z"])
+            side_box = _box_at(call, sx, sy, box["z"])
+            break
+    ox, oy = at(16.0 + 14.0)
+    call("build", query="Storage Container", x=ox, y=oy, z=z, yaw=yaw, **({"flat_z": z} if fz is not None else {}))
+    out_box = _box_at(call, ox, oy, z)
+
+    def belt(frm, to, what):
+        b = call("build_belt", from_x=frm["cx"], from_y=frm["cy"], from_z=frm["cz"], to_x=to["cx"], to_y=to["cy"], to_z=to["cz"], radius_m=1)
+        if "built" not in b:
+            problems.append(f"{what} belt: {b.get('reasons') or b.get('error')}")
+    belt(o, a_in[0], have)
+    if side_box:
+        so = next(c for c in side_box["connections"] if c["dir"] == "out")
+        belt(so, a_in[1], other)
+    else:
+        problems.append(f"no room for the {other} box")
+    if out_box:
+        belt(a_out, next(c for c in out_box["connections"] if c["dir"] == "in"), "output")
+    filled = _fill(call, side_box, other, 12000) if side_box else 0
+    text = (f"Added an Assembler making {target} ({out_rate:g}/min) after the {have} box, with a {other} box beside it "
+            f"(filled {filled} from your storage) and an output box.")
+    if problems:
+        text += " Problems: " + "; ".join(problems) + "."
+    return {"report": text, "problems": problems}
+
+
+def walls(call: Call, x: float, y: float, radius_m: float = 80.0) -> dict[str, Any]:
+    """Basic Walls (4 m) along the long sides of the foundation floor nearest x,y; the short ends stay open for the
+    belts in and out. At yaw 0 a wall runs north-south (+-y); at 90 east-west."""
+    cells = [i for i in call("lightweight_list", x=x, y=y, radius_m=radius_m).get("items", []) if "Foundation" in i.get("cls", "")]
+    if not cells:
+        return {"error": "there's no foundation floor here"}
+    near = min(cells, key=lambda c: math.dist((c["x"], c["y"]), (x, y)))
+    level = [c for c in cells if abs(c["z"] - near["z"]) < 0.3]
+    xs, ys = {c["x"] for c in level}, {c["y"] for c in level}
+    along_y = (max(ys) - min(ys)) >= (max(xs) - min(xs))  # the floor is longer north-south: walls on east and west
+    items = []
+    lines: dict[float, list[float]] = {}
+    for c in level:
+        lines.setdefault(c["y"] if along_y else c["x"], []).append(c["x"] if along_y else c["y"])
+    top = near["z"] + 0.5
+    for k, vals in lines.items():
+        for e in (min(vals) - 4.0 + 0.5, max(vals) + 4.0 - 0.5):
+            items.append({"query": WALL_Q, "x": e if along_y else k, "y": k if along_y else e, "z": top,
+                          "yaw": 0 if along_y else 90, "flat_z": top})
+    r = call("build_many", items=items)
+    n = sum(1 for i in r.get("results", []) if "built" in i)
+    return {"report": f"Built {n} walls along the long sides of the floor ({len(level)} foundations); the ends stay open for the belts."}
+
+
 def extend(call: Call, target: str) -> dict[str, Any]:
     """Returns {"report": text} or {"error": text}."""
+    from .assembly import ASSEMBLER
+    if target in ASSEMBLER:
+        me = call("get_player_state").get("positionMeters")
+        if not me:
+            return {"error": "I can't see where you are"}
+        ins, _ = ASSEMBLER[target]
+        boxes = [m for m in _status(call, me["x"], me["y"], me["z"], 120)
+                 if "StorageContainer" in m["class"] and any((m.get("storedItems") or {}).get(i) for i in ins)
+                 and any(c["dir"] == "out" and not c["connected"] for c in m["connections"])
+                 and any(c["dir"] == "in" and c["connected"] for c in m["connections"])]  # a line's box: fed by a belt
+        if not boxes:
+            return {"error": f"I don't see a line's box with {' or '.join(ins)} near you to build onto"}
+        box = min(boxes, key=lambda m: math.dist((m["x"], m["y"]), (me["x"], me["y"])))
+        o = next(c for c in box["connections"] if c["dir"] == "out")
+        i = next(c for c in box["connections"] if c["dir"] == "in")
+        dx, dy = o["cx"] - i["cx"], o["cy"] - i["cy"]
+        n = math.hypot(dx, dy) or 1.0
+        return extend_assembler(call, target, box, dx / n, dy / n, math.degrees(math.atan2(-dx / n, dy / n)) % 360)
     if target not in RECIPES:
         return {"error": f"I don't know how to make {target}"}
     cls, ins, outs = RECIPES[target]

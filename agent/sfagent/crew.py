@@ -378,8 +378,12 @@ class Crew:
         if research.STATUS_RE.search(t) and not BUILD_LINE_RE.match(t):  # "how's the milestone going?"
             self.say(bot, research.status_text(self._call))
             return True
+        if re.search(r"\b(?:add|build|put up|make)\b.*\bwalls?\b", t, re.I):  # "add walls around this floor"
+            self._assign(Order(bot, "walls along the floor by you", m["sender"], m["id"],
+                               steps=[advisor.Step("walls along the long sides of the floor", "walls", {})]))
+            return True
         ex = extend.EXPAND_RE.search(t)
-        target = line_product(ex.group(1)) if ex else None
+        target = (line_product(ex.group(1)) or assembly.product_for("build " + ex.group(1))) if ex else None
         if target:  # "expand this wire line into a cable line": a machine after the line's box, no model
             self._assign(Order(bot, f"add {target} after the line by you", m["sender"], m["id"],
                                steps=[advisor.Step(f"add a machine making {target} after the line's box", "extend_line",
@@ -461,7 +465,9 @@ class Crew:
                                             "build_line": self._line_job(w.name, agent._wait, agent._game_json),
                                             "put_away": lambda args, c=agent._game_json: storage.put_away(c, args.get("keep")),
                                             "assembler_cell": lambda args, c=agent._game_json: assembly.build_cell(c, args["product"]),
-                                            "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"])})
+                                            "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"]),
+                                            "walls": lambda args, c=agent._game_json: extend.walls(
+                                                c, *(lambda p: (p["x"], p["y"]))(c("get_player_state").get("positionMeters") or {"x": 0, "y": 0}))})
                 ok = len(r["done"]) == len(order.steps)
                 summary = "All done." if ok else f"Did {len(r['done'])} of {len(order.steps)} steps."
                 result = AgentResult(True, ok, summary, 0, 0, {"advisor": 1})

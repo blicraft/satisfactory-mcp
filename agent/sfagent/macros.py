@@ -91,6 +91,11 @@ def pad_cells(points: list[tuple[float, float]], node: tuple[float, float]) -> l
     return cells
 
 
+def _rank(key: tuple) -> tuple:
+    """Sort key for a direction's (blocked, steep, spread, steep): clear first, then ones a floor can level."""
+    return (key[0], key[2] > PAD_MAX_SPREAD, key)
+
+
 def _ranked_yaws(call: Call, x0: float, y0: float, us: list[float], vs: list[float],
                  obstacles: list[tuple[float, float]] | None = None, keys: list | None = None) -> list[float]:
     """All four directions, best first (clear of buildings, then flattest). keys, if given, gets the sort keys."""
@@ -736,6 +741,17 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         yaws = [float(args.get("yaw", 0.0)) % 360]  # laid out where it was asked; no slope or cliff handling
     else:
         yaws = _ranked_yaws(call, x0, y0, sample_u, sorted({v for r in rows for v in r[3]}), others, keys)
+        # A stage of two has its second machine on one side; the other side may be the flat one (Dec 29: south of
+        # an iron node by Steve's base, the west half ran into a rock wall and the east half was flat).
+        if any(len(r[3]) == 2 for r in rows):
+            m_rows = [(a_, b_, c_, [-v for v in vs] if len(vs) == 2 else vs) for a_, b_, c_, vs in rows]
+            m_keys: list = []
+            m_yaws = _ranked_yaws(call, x0, y0, sample_u, sorted({v for r in m_rows for v in r[3]}), others, m_keys)
+            if m_keys and keys and _rank(m_keys[0]) < _rank(keys[0]):
+                rows, yaws, keys[:] = m_rows, m_yaws, m_keys
+        # A direction a floor can level beats one that climbs a cliff, even when both look as steep somewhere.
+        order = sorted(range(len(yaws)), key=lambda k: _rank(keys[k]))
+        yaws, keys[:] = [yaws[k] for k in order], [keys[k] for k in order]
     # Too steep even the best way: short belts can't climb it. Try the next node (unless this one was asked for).
     if keys and keys[0][3] > STEEP_MAX and (args.get("node_x") is None or args.get("_auto_node")):
         tried = set(args.get("_tried", set())) | {(round(x0), round(y0))}
@@ -808,7 +824,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     follow = bool(keys) and keys[0][2] > PAD_RISE_M and keys[0][3] <= STEEP_MAX
     if follow:
         problems.append(f"followed the slope ({keys[0][2]:.0f} m along the line, too much for a level pad)")
-    if not lift and not follow and keys and (keys[0][3] > PAD_STEEP or keys[0][2] > PAD_SPREAD)             and "Foundation (1 m)" in unlocked_all(prog):
+    if not lift and not follow and keys and (keys[0][3] > PAD_STEEP or keys[0][2] > PAD_SPREAD or args.get("floor")) and "Foundation (1 m)" in unlocked_all(prog):
         def pad_for(at_):
             cells = pad_cells([at_(u, v) for u in (12.0, uc + 5) for v in (min(min(r[3]) for r in rows) - 9,
                                                                             max(max(r[3]) for r in rows) + 9)], (x0, y0))
@@ -893,7 +909,8 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         laid = call("build_many", items=[{"query": "Foundation", "x": px, "y": py, "z": pad_top - 0.5, "grid": 8,
                                           "flat_z": pad_top - 0.5} for px, py in pad])
         n_laid = sum(1 for r in laid.get("results", []) if "built" in r)
-        problems.append(f"put the line on a flat foundation pad ({n_laid} foundations; the ground there isn't level)")
+        problems.append(f"put the line on a foundation floor ({n_laid} foundations)" if args.get("floor") else
+                        f"put the line on a flat foundation pad ({n_laid} foundations; the ground there isn't level)")
         yaws = yaws[:1]
     first_bad: list[str] = []
     for k_yaw, y_try in enumerate(yaws):
