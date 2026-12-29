@@ -241,12 +241,13 @@ class FakeWorld:
         t = Thing(self._next_id, kind, pos, yaw)
         self._next_id += 1
         x, y, z = pos
+        # Like the real game at yaw 0: inputs on the -y side, outputs on the +y side (items flow north).
         for i in range(kind.inputs):
-            t.conns.append(Connector(t, "in", (x - 4.0, y + 2.0 * i, z + 1.0)))
+            t.conns.append(Connector(t, "in", (x + 2.0 * i, y - 4.0, z + 1.0)))
         for i in range(kind.outputs):
-            t.conns.append(Connector(t, "out", (x + 4.0, y + 2.0 * i, z + 1.0)))
+            t.conns.append(Connector(t, "out", (x + 2.0 * i, y + 4.0, z + 1.0)))
         if kind.socket:
-            t.socket = (x, y - 2.0, z + 2.0)
+            t.socket = (x + 2.0, y, z + 2.0)
         self.things.append(t)
         return t
 

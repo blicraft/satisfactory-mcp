@@ -380,27 +380,31 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
                         f"{MACHINE_NAMES[machine_cls]} instead of {n}")
         n = 1
 
+    # The line runs the way the belt ports face (at yaw 0 in the real game items flow north, +y: outputs
+    # on the +y side, inputs on the -y side), packed close so belts are short and straight
+    # (Steve: the first real line ran east-west with 20 m gaps, so every belt looped round a machine).
     x0, y0, z0 = node["x"], node["y"], node["z"]
+    ym, yc = (y0 + 22, y0 + 38) if n > 1 else (y0 + 16, y0 + 27)  # machines, storage
     plan = [("Miner Mk.1", "Build_MinerMk1_C", x0, y0)]
     if n > 1:
-        plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", x0 + 10, y0))
+        plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", x0, y0 + 13))
     offsets = [0, 10, -10][:n]
     machine_query = MACHINE_NAMES[machine_cls]
-    plan += [(machine_query, machine_cls, x0 + 20, y0 + dy) for dy in offsets]
+    plan += [(machine_query, machine_cls, x0 + dx, ym) for dx in offsets]
     if n > 1:
-        plan.append(("Conveyor Merger", "Build_ConveyorAttachmentMerger_C", x0 + 30, y0))
-    plan.append(("Storage Container", "Build_StorageContainerMk1_C", x0 + 40, y0))
-    cx, cy = x0 + 20, y0
+        plan.append(("Conveyor Merger", "Build_ConveyorAttachmentMerger_C", x0, y0 + 30))
+    plan.append(("Storage Container", "Build_StorageContainerMk1_C", x0, yc))
+    cx, cy = x0, ym
 
     # Power: a local pole beside the machines (a second one when one pole runs out of slots), wired to
     # the nearest powered connection with a free slot, with poles in between when it is far.
-    powered_xy = [(x0, y0)] + [(x0 + 20, y0 + dy) for dy in offsets]  # miner, then the machines
+    powered_xy = [(x0, y0)] + [(x0 + dx, ym) for dx in offsets]  # miner, then the machines
     pole_spots: list[tuple[float, float]] = []
     grid, max_m, run_poles, cable = None, 100.0, 0, 0
     if not no_power:
-        pole_spots = [(x0 + 20, y0 + min(offsets) - 9)]
+        pole_spots = [(x0 + min(offsets) - 8, ym)]
         if len(powered_xy) > POLE_SLOTS - 1:
-            pole_spots.append((x0 + 20, y0 + max(offsets) + 9))
+            pole_spots.append((x0 + max(offsets) + 8, ym))
         plan += [(POLE_QUERY, "Build_PowerPoleMk1_C", px, py) for px, py in pole_spots]
         grid, max_m = _grid(call, *pole_spots[0])
         groups = local_poles(powered_xy, pole_spots)
@@ -457,10 +461,10 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     ms = st.get("machines", [])
     no_power = no_power or bool(st.get("noPower"))
     miner = _match(ms, "Build_MinerMk1_C", x0, y0)
-    machines = [_match(ms, machine_cls, x0 + 20, y0 + dy) for dy in offsets]
-    storage = _match(ms, "Build_StorageContainerMk1_C", x0 + 40, y0)
-    splitter = _match(ms, "Build_ConveyorAttachmentSplitter_C", x0 + 10, y0) if n > 1 else None
-    merger = _match(ms, "Build_ConveyorAttachmentMerger_C", x0 + 30, y0) if n > 1 else None
+    machines = [_match(ms, machine_cls, x0 + dx, ym) for dx in offsets]
+    storage = _match(ms, "Build_StorageContainerMk1_C", x0, yc)
+    splitter = _match(ms, "Build_ConveyorAttachmentSplitter_C", x0, y0 + 13) if n > 1 else None
+    merger = _match(ms, "Build_ConveyorAttachmentMerger_C", x0, y0 + 30) if n > 1 else None
     if not miner or not storage or None in machines or (n > 1 and (not splitter or not merger)):
         return _err("built pieces not found afterwards", problems=problems)
 

@@ -181,3 +181,14 @@ def test_a_bot_without_a_body_builds_near_the_player():
     w.player = (-150.0, -40.0, 10.0)
     bodiless = lambda t, **a: {"error": f"unknown tool: {t}"} if t.startswith("bot_") else call(t, **a)
     assert where(bodiless, "Rusty") == {"x": -150.0, "y": -40.0, "z": 10.0}
+
+
+def test_the_line_runs_the_way_the_belt_ports_face():
+    # Steve: the first real line ran east-west with 20 m gaps while every port faced north, so belts looped.
+    w, call = setup()
+    w.locked["Conveyor Splitter"] = w.locked["Conveyor Merger"] = "Tier 1 milestone 'Logistics'"
+    r = build_production_line(call, w.advance, {"product": "iron ingot"})
+    assert r["machinesProducing"] == 1
+    by = {t.kind.cls: t.pos for t in w.things}
+    miner, smelter, box = by["Build_MinerMk1_C"], by["Build_SmelterMk1_C"], by["Build_StorageContainerMk1_C"]
+    assert miner[0] == smelter[0] == box[0] and miner[1] < smelter[1] < box[1] and box[1] - miner[1] < 30
