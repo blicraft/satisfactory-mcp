@@ -21,7 +21,7 @@ import time
 from pathlib import Path
 from typing import Any, Callable
 
-from .macros import (claim, BELT_QUERY, GRID_NEED, LINE_QUERY, MACHINE_MW, POLE_QUERY, SHORT, _grid, check_can_build,
+from .macros import (claim, where, BELT_QUERY, GRID_NEED, LINE_QUERY, MACHINE_MW, POLE_QUERY, SHORT, _grid, check_can_build,
                      connect_power, line_units, run_cost, summarize_area, tell_player, why)
 
 Call = Callable[..., dict[str, Any]]
@@ -113,7 +113,7 @@ def _free_node_for(call: Call, resource: str, near: tuple[float, float]) -> dict
 
 def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[str, Any], bot: str | None = None) -> dict[str, Any]:
     problems: list[str] = []
-    here = (call("bot_state") if bot else call("get_player_state")).get("positionMeters", {"x": 0, "y": 0, "z": 0})
+    here = where(call, bot)
     if args.get("node_x") is not None and args.get("node_y") is not None:
         ax, ay = float(args["node_x"]), float(args["node_y"])
         az = float(args.get("node_z", here["z"]))

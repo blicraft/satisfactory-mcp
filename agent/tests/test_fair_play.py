@@ -171,3 +171,13 @@ def test_short_only_on_cable_puts_cable_on_the_to_do_list():
     w.inventory["Cable"] = 50
     r = build_production_line(call, w.advance, {"product": "iron ingot"})
     assert r.get("machinesProducing") and "Cable" not in w.todo  # built: Cable comes back off
+
+
+def test_a_bot_without_a_body_builds_near_the_player():
+    # Real log: the real mod has no bot bodies, so bot_state failed and the site was picked near (0, 0),
+    # 1.7 km from Steve's base, where no powered pole was in reach.
+    from sfagent.macros import where
+    w, call = setup()
+    w.player = (-150.0, -40.0, 10.0)
+    bodiless = lambda t, **a: {"error": f"unknown tool: {t}"} if t.startswith("bot_") else call(t, **a)
+    assert where(bodiless, "Rusty") == {"x": -150.0, "y": -40.0, "z": 10.0}

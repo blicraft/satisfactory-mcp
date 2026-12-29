@@ -47,6 +47,16 @@ SHORT = {"Build_MinerMk1_C": "miner", "Build_SmelterMk1_C": "smelter", "Build_Co
          "Build_GeneratorCoal_C": "coal generator"}
 
 
+def where(call: Call, bot: str | None) -> dict[str, float]:
+    """Where a job starts: the bot's body, or the player when there is no bot or no body (the real mod
+    has no bot bodies yet: bot_state is an unknown tool there, and (0, 0) is far from anyone's base)."""
+    if bot:
+        pos = call("bot_state").get("positionMeters")
+        if pos:
+            return pos
+    return call("get_player_state").get("positionMeters", {"x": 0, "y": 0, "z": 0})
+
+
 def claim(call: Call, **args) -> tuple[str | None, str | None]:
     """Claim a job site: (claim id, None), or (None, error) if someone else holds it.
     The real mod has no bot bodies or area claims yet ("unknown tool"): then there's nothing to claim."""
@@ -341,10 +351,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
 
     # 1. Where: the given node, or the best free node near the bot (or player), preferring nodes
     #    close to a powered connection.
-    if bot:
-        here = call("bot_state").get("positionMeters", {"x": 0, "y": 0, "z": 0})
-    else:
-        here = call("get_player_state").get("positionMeters", {"x": 0, "y": 0, "z": 0})
+    here = where(call, bot)
     grid_hint = None if no_power else _grid(call, here["x"], here["y"])[0]
     if args.get("node_x") is not None and args.get("node_y") is not None:
         node = {"resource": resource, "x": float(args["node_x"]), "y": float(args["node_y"]),
