@@ -191,4 +191,16 @@ def test_the_line_runs_the_way_the_belt_ports_face():
     assert r["machinesProducing"] == 1
     by = {t.kind.cls: t.pos for t in w.things}
     miner, smelter, box = by["Build_MinerMk1_C"], by["Build_SmelterMk1_C"], by["Build_StorageContainerMk1_C"]
-    assert miner[0] == smelter[0] == box[0] and miner[1] < smelter[1] < box[1] and box[1] - miner[1] < 30
+    import math
+    d1, d2, d = math.dist(miner[:2], smelter[:2]), math.dist(smelter[:2], box[:2]), math.dist(miner[:2], box[:2])
+    assert abs(d1 + d2 - d) < 0.5 and d < 30  # in a straight line, whichever way the ground let it run
+
+
+def test_a_line_turns_away_from_a_slope():
+    # Playtest in Steve's save: north of the second iron node the ground climbs 5 m in 15 m, then a cliff;
+    # short belts there failed with "Conveyor Belt is too steep!".
+    from sfagent.macros import _along, _flattest_yaw
+    ground = lambda t, x, y: {"groundZ_m": max(0.0, (y - 5) * 0.4)}  # flat to the south, climbing north
+    yaw = _flattest_yaw(lambda t, **a: ground(t, **a), 0, 0, [0, 8, 12, 16, 23, 27], [0])
+    assert yaw != 0.0 and _along(0, 0, yaw, 27)[1] <= 0.5  # it runs anywhere but up the slope
+    assert [round(c, 6) for c in _along(0, 0, 90, 10)] == [-10, 0]  # yaw 90: items flow west, like the game

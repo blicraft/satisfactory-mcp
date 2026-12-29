@@ -90,3 +90,13 @@ def test_build_works_when_the_mod_has_no_area_claims():
     from sfagent.macros import claim
     assert claim(lambda t, **a: {"error": "unknown tool: claim_area"}, x=0, y=0, radius_m=5, purpose="x") == (None, None)
     assert claim(lambda t, **a: {"error": "area held by Sparky"}, x=0, y=0, radius_m=5, purpose="x") == (None, "area held by Sparky")
+
+
+def test_a_part_on_the_to_do_list_is_made_not_just_its_ingredients():
+    # Playtest: "Iron Plate x1 run" on the list showed up as 3 Iron Ingot in totalCost, so plates were never crafted.
+    w, crew = setup()
+    w.inventory.update({"Iron Plate": 0, "Iron Ingot": 30})
+    crew._call("todo", mode="ensure", items=[{"query": "Iron Plate", "amount": 4}])
+    plan = advisor.advise(crew._call)
+    assert plan.short.get("Iron Plate") == 4  # 4 plates asked = 2 recipe runs on the list = 4 plates
+    assert any("Hand-craft" in s.text and "Iron Plate" in s.text for s in plan.steps)

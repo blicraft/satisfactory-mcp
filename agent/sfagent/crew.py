@@ -232,8 +232,9 @@ class Crew:
             got = f"took down {r['tookDown']} pieces (refunded {refund_text(r['refunded'])})"
             if "error" in b:
                 return {"error": f"{got}, but building it again failed: {b['error']}"}
+            extra = f" Problems: {'; '.join(b['problems'][:4])}." if b.get("problems") else ""
             return {"report": f"Rebuilt: {got}; the new {b['product']} line has {b['machinesProducing']} of "
-                              f"{b['machines']} machines producing."}
+                              f"{b['machines']} machines producing.{extra}"}
         return job
 
     def _watch_command(self, bot: str, text: str) -> bool:
@@ -356,10 +357,10 @@ class Crew:
                 else:
                     if self.lines is not None:
                         self.lines.add(r, bot=w.name)
-                    extra = f" ({r['problems'][0]})" if r.get("problems") else ""
+                    extra = f" Problems: {'; '.join(r['problems'][:4])}." if r.get("problems") else ""
                     a = "an" if r["product"][0] in "AEIOU" else "a"
                     summary = (f"Built {a} {r['product']} line on the {r['node'].get('purity') or ''} {r['node']['resource']} node: "
-                               f"{r['machinesProducing']} of {r['machines']} machines producing{extra}. "
+                               f"{r['machinesProducing']} of {r['machines']} machines producing.{extra} "
                                f"Say \"{w.name}, rebuild that line\" any time.")
                     result = AgentResult(True, r["machinesProducing"] == r["machines"], summary, 0, 0, {"line": 1})
             elif slab:  # slab mode: deterministic, no model call

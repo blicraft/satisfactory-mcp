@@ -62,7 +62,8 @@ class LineBook:
                 within_m: float = 1000.0) -> dict[str, Any] | None:
         cands = [ln for ln in self.all() if (not save or not ln.get("save") or ln["save"] == save)
                  and (not product or ln["product"].lower() == product.lower())]
-        best = min(cands, key=lambda ln: math.dist((ln["node"]["x"], ln["node"]["y"]), (x, y)), default=None)
+        # Nearest node; on the same node the newest record wins (older ones may predate a reload or rebuild).
+        best = min(cands, key=lambda ln: (round(math.dist((ln["node"]["x"], ln["node"]["y"]), (x, y))), -ln["id"]), default=None)
         if best and math.dist((best["node"]["x"], best["node"]["y"]), (x, y)) <= within_m:
             return best
         return None

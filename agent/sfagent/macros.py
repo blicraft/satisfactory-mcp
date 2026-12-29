@@ -47,6 +47,42 @@ SHORT = {"Build_MinerMk1_C": "miner", "Build_SmelterMk1_C": "smelter", "Build_Co
          "Build_GeneratorCoal_C": "coal generator"}
 
 
+def _along(x0: float, y0: float, yaw: float, u: float, v: float = 0.0) -> tuple[float, float]:
+    """A spot u metres along a line of machines at this yaw (and v to the side). At yaw 0 items flow +y and
+    the side is +x; a yaw turns both like the game does (local +y points to (-sin, cos))."""
+    r = math.radians(yaw)
+    return x0 + v * math.cos(r) - u * math.sin(r), y0 + v * math.sin(r) + u * math.cos(r)
+
+
+def _flattest_yaw(call: Call, x0: float, y0: float, us: list[float], vs: list[float]) -> float:
+    """The direction (0, 90, 180 or 270) where the line's ground is flattest: least rise between neighbouring
+    spots along it, then least total spread. Without ground heights (an older mod), 0."""
+    best, best_key = 0.0, None
+    for yaw in (0.0, 90.0, 180.0, 270.0):
+        rows = []
+        for v in vs:
+            zs = []
+            for u in us:
+                g = call("get_ground_z", x=_along(x0, y0, yaw, u, v)[0], y=_along(x0, y0, yaw, u, v)[1])
+                if "groundZ_m" not in g:
+                    return 0.0
+                zs.append(float(g["groundZ_m"]))
+            rows.append(zs)
+        steep = max(abs(zs[k + 1] - zs[k]) / max(1.0, us[k + 1] - us[k]) for zs in rows for k in range(len(zs) - 1))
+        spread = max(max(zs) for zs in rows) - min(min(zs) for zs in rows)
+        key = (round(steep, 2), spread)
+        if best_key is None or key < best_key:
+            best, best_key = yaw, key
+    return best
+
+
+def belt_plates(n: int) -> int:
+    """Iron Plate for the line's Mk.1 belts, priced up front (a belt's cost grows with its length; refunds in
+    Steve's save came to about 1 plate per 1.4 m of belt). Lengths follow the line layout below."""
+    runs = [5.0, 5.0] if n == 1 else [3.0] + [5.0 + abs(dx) for dx in [0, 10, -10][:n]] * 2 + [4.0]
+    return sum(math.ceil(m / 1.4) + 2 for m in runs)  # +2 a belt: the playtest came up 1 plate short with +1
+
+
 def snapshot(call: Call, x: float, y: float, z: float, radius: float) -> list[dict[str, Any]]:
     """Every buildable near a spot (class and position), to tell afterwards what a job placed."""
     r = call("find_buildables", near_x=x, near_y=y, near_z=z, radius_m=radius, limit=500)
@@ -409,28 +445,32 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # The line runs the way the belt ports face (at yaw 0 in the real game items flow north, +y: outputs
     # on the +y side, inputs on the -y side), packed close so belts are short and straight
     # (Steve: the first real line ran east-west with 20 m gaps, so every belt looped round a machine).
+    # Short belts can't climb much (the playtest hit "Conveyor Belt is too steep!" on a slope), so the line
+    # turns to whichever of the four directions has the flattest ground; every piece gets that yaw.
     x0, y0, z0 = node["x"], node["y"], node["z"]
-    ym, yc = (y0 + 22, y0 + 38) if n > 1 else (y0 + 16, y0 + 27)  # machines, storage
-    plan = [("Miner Mk.1", "Build_MinerMk1_C", x0, y0)]
-    if n > 1:
-        plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", x0, y0 + 13))
+    um, uc = (22, 38) if n > 1 else (16, 27)  # machines and storage, metres along the line from the miner
     offsets = [0, 10, -10][:n]
+    yaw = _flattest_yaw(call, x0, y0, [0, 8, um - 4, um, uc - 4, uc], offsets)
+    at = lambda u, v=0.0: _along(x0, y0, yaw, u, v)
     machine_query = MACHINE_NAMES[machine_cls]
-    plan += [(machine_query, machine_cls, x0 + dx, ym) for dx in offsets]
+    plan = [("Miner Mk.1", "Build_MinerMk1_C", *at(0))]
     if n > 1:
-        plan.append(("Conveyor Merger", "Build_ConveyorAttachmentMerger_C", x0, y0 + 30))
-    plan.append(("Storage Container", "Build_StorageContainerMk1_C", x0, yc))
-    cx, cy = x0, ym
+        plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", *at(13)))
+    plan += [(machine_query, machine_cls, *at(um, dx)) for dx in offsets]
+    if n > 1:
+        plan.append(("Conveyor Merger", "Build_ConveyorAttachmentMerger_C", *at(30)))
+    plan.append(("Storage Container", "Build_StorageContainerMk1_C", *at(uc)))
+    cx, cy = at(um)
 
     # Power: a local pole beside the machines (a second one when one pole runs out of slots), wired to
     # the nearest powered connection with a free slot, with poles in between when it is far.
-    powered_xy = [(x0, y0)] + [(x0 + dx, ym) for dx in offsets]  # miner, then the machines
+    powered_xy = [(x0, y0)] + [at(um, dx) for dx in offsets]  # miner, then the machines
     pole_spots: list[tuple[float, float]] = []
     grid, max_m, run_poles, cable = None, 100.0, 0, 0
     if not no_power:
-        pole_spots = [(x0 + min(offsets) - 8, ym)]
+        pole_spots = [at(um, min(offsets) - 8)]
         if len(powered_xy) > POLE_SLOTS - 1:
-            pole_spots.append((x0 + max(offsets) + 8, ym))
+            pole_spots.append(at(um, max(offsets) + 8))
         plan += [(POLE_QUERY, "Build_PowerPoleMk1_C", px, py) for px, py in pole_spots]
         grid, max_m = _grid(call, *pole_spots[0])
         groups = local_poles(powered_xy, pole_spots)
@@ -454,7 +494,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     needs = check_can_build(call, [q for q, _, _, _ in plan] + [POLE_QUERY] * run_poles,
                             MACHINE_MW.get("Build_MinerMk1_C", 0) + n * MACHINE_MW.get(machine_cls, 0), (x0, y0, z0),
                             also_unlocked=(BELT_QUERY,) + (() if no_power else (POLE_QUERY, LINE_QUERY)),
-                            extra_items={"Cable": cable} if cable else None, prog=prog)
+                            extra_items={"Iron Plate": belt_plates(n), **({"Cable": cable} if cable else {})}, prog=prog)
     if not grid and not no_power and prog.get("fairPlay"):
         needs["grid"] = GRID_NEED
     if needs:
@@ -466,7 +506,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
 
     # 5. Check placement, then build everything in one batch.
     #    (Under fair play a piece can still fail here for placement reasons, not cost.)
-    items = [{"query": q, "x": x, "y": y, "z": z0} for q, _, x, y in plan]
+    items = [{"query": q, "x": x, "y": y, "z": z0, **({"yaw": yaw} if yaw and "Pole" not in q else {})} for q, _, x, y in plan]
     dry = call("build_many", items=[{**i, "dry_run": True} for i in items])
     bad = [f"{items[k]['query']}: {why(r)}" for k, r in enumerate(dry.get("results", []))
            if not r.get("valid")]
@@ -490,10 +530,10 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     ms = st.get("machines", [])
     no_power = no_power or bool(st.get("noPower"))
     miner = _match(ms, "Build_MinerMk1_C", x0, y0)
-    machines = [_match(ms, machine_cls, x0 + dx, ym) for dx in offsets]
-    storage = _match(ms, "Build_StorageContainerMk1_C", x0, yc)
-    splitter = _match(ms, "Build_ConveyorAttachmentSplitter_C", x0, y0 + 13) if n > 1 else None
-    merger = _match(ms, "Build_ConveyorAttachmentMerger_C", x0, y0 + 30) if n > 1 else None
+    machines = [_match(ms, machine_cls, *at(um, dx)) for dx in offsets]
+    storage = _match(ms, "Build_StorageContainerMk1_C", *at(uc))
+    splitter = _match(ms, "Build_ConveyorAttachmentSplitter_C", *at(13)) if n > 1 else None
+    merger = _match(ms, "Build_ConveyorAttachmentMerger_C", *at(30)) if n > 1 else None
     if not miner or not storage or None in machines or (n > 1 and (not splitter or not merger)):
         return _err("built pieces not found afterwards", problems=problems)
 
@@ -527,7 +567,10 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     wait(20)
     check = summarize_area(call, {"x": cx, "y": cy, "z": z0, "radius_m": 30})
     kind = SHORT[machine_cls]
-    flowing = sum(1 for m in check.get("machines", []) if m.get("what") == kind and m.get("making") == product)
+    # Working = making the product with its output belted (a machine with nowhere to send it soon stops).
+    stuck = {p.split(":")[0] for p in check.get("problems", []) if "output not belted" in p}
+    flowing = sum(1 for m in check.get("machines", []) if m.get("what") == kind and m.get("making") == product
+                  and f"{kind} at {m['at'][0]},{m['at'][1]}" not in stuck)
     box = min((m for m in check.get("machines", []) if m.get("what") == "storage"),
               key=lambda m: math.dist(m["at"], (storage["x"], storage["y"])), default={})
     if bot and claim_id and flowing == n:

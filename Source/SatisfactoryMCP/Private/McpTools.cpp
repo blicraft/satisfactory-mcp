@@ -1733,7 +1733,7 @@ namespace
 		{
 			return {true, TEXT("{\"error\":\"arguments x,y,z (meters) required\"}")};
 		}
-		Args->TryGetNumberField(TEXT("yaw"), Yaw);
+		const bool bYawGiven = Args->TryGetNumberField(TEXT("yaw"), Yaw);
 		double FlatZ = 0;
 		const bool bFlat = Args->TryGetNumberField(TEXT("flat_z"), FlatZ);
 		bool DryRun = false;
@@ -1755,7 +1755,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bFlat, FlatZ, bDry, DryRun, &Result]()
+		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bYawGiven, bFlat, FlatZ, bDry, DryRun, &Result]()
 		{
 			TSubclassOf<UFGRecipe> Recipe = nullptr;
 			FString ProductName;
@@ -1830,6 +1830,14 @@ namespace
 					H->SetHologramLocationAndRotation(NodeHit);
 					H->UpdateHologramPlacement(NodeHit);
 					H->UpdateHologramPlacement(NodeHit);
+					// A miner turns on its node like the rest of the line (its output must face the next machine).
+					if (bYawGiven)
+					{
+						const int32 MinerYawDiff = FMath::RoundToInt(FMath::UnwindDegrees(Yaw - H->GetActorRotation().Yaw));
+						if (MinerYawDiff != 0) H->ScrollRotate(MinerYawDiff, 1);
+						if (FMath::Abs(FMath::UnwindDegrees(Yaw - H->GetActorRotation().Yaw)) > 1.0)
+							H->SetActorRotation(FRotator(0.0, Yaw, 0.0));
+					}
 					const FVector HL = H->GetActorLocation();
 					Result = FinishHoloBuild(H, World, TEXT("build"), bDry);
 					if (Result.StartsWith(TEXT("{\"built\"")))
@@ -1888,6 +1896,13 @@ namespace
 				const FVector FlatLoc(Target.X, Target.Y, FlatZ * 100.0);
 				H->SetHologramLocationAndRotation(MakePointHit(FlatLoc, nullptr, FVector::UpVector));
 				H->SetActorLocation(FlatLoc);
+			}
+
+			// After flat_z too: some holograms ignore scroll input here (the playtest saw machines built at yaw 0 when asked for 90):
+			// set the rotation directly so the piece really faces the asked way.
+			if (bYawGiven && FMath::Abs(FMath::UnwindDegrees(Yaw - H->GetActorRotation().Yaw)) > 1.0)
+			{
+				H->SetActorRotation(FRotator(0.0, Yaw, 0.0));
 			}
 
 			// Conveyor/pipeline attachments (splitters, mergers) must snap onto an existing

@@ -108,6 +108,15 @@ def advise(call: Call, want: dict[str, int] | None = None, goal: str | None = No
         todo = s["todo"]
         listed = ", ".join(f"{e['amount']} {e['name']}" for e in todo.get("list", []))
         want = {c["item"]: int(c["count"]) for c in todo.get("totalCost", [])}
+        # A part on the list (Cable, Iron Plate for belts) shows up in totalCost as its ingredients; what is
+        # wanted is the part itself.
+        for e in todo.get("list", []):
+            if e["name"] in HAND:
+                ins, made, _ = HAND[e["name"]]
+                want[e["name"]] = want.get(e["name"], 0) + int(e["amount"]) * made
+                for i, k in ins.items():
+                    want[i] = want.get(i, 0) - int(e["amount"]) * k
+        want = {i: n for i, n in want.items() if n > 0}
         goal = goal or (f"your To Do list ({listed})" if listed else "your To Do list")
         if not want:
             p = Plan(goal)

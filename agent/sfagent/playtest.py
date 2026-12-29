@@ -40,6 +40,7 @@ class Playtest:
 
     def __post_init__(self) -> None:
         self.folder.mkdir(parents=True, exist_ok=True)
+        (self.folder / "lines.json").unlink(missing_ok=True)  # each run starts clean: the save is reloaded after
         self.replies: list[str] = []
         self.crew = Crew(self.router, {"Rusty": ScriptedChat([])}, lines=LineBook(self.folder),
                          on_event=lambda e: self.replies.append(e["text"]) if e.get("event") == "chat" else None)
@@ -90,8 +91,10 @@ class Playtest:
         pieces = [p for p in built.get("pieces", []) if "PowerLine" not in p["cls"]]
         xs = [p["x"] for p in pieces if "PowerPole" not in p["cls"]]
         ys = [p["y"] for p in pieces if "PowerPole" not in p["cls"]]
-        if xs and (max(xs) - min(xs) > 22 or max(ys) - min(ys) > 45):
-            self.find(f"{label}: spread over {max(xs) - min(xs):.0f} x {max(ys) - min(ys):.0f} m (expected a tight line)")
+        if xs:
+            short, long_ = sorted((max(xs) - min(xs), max(ys) - min(ys)))  # the line may run any of 4 ways
+            if short > 22 or long_ > 45:
+                self.find(f"{label}: spread over {long_:.0f} x {short:.0f} m (expected a tight line)")
         solid = [p for p in pieces if not any(k in p["cls"] for k in ("Belt", "PowerPole", "Attachment"))]
         for i, a in enumerate(solid):
             for b in solid[i + 1:]:
@@ -105,6 +108,13 @@ class Playtest:
             if len(working) >= want or tries == 9:
                 break
             self.settle(5)
+        # Diagnostics for the report: what was recorded, and which way each machine's ports point.
+        self.log.append(f"  [{label}] recorded pieces: " + ", ".join(
+            f"{p['cls'].removeprefix('Build_').removesuffix('_C')}@({p['x'] - n['x']:+.0f},{p['y'] - n['y']:+.0f})"
+            for p in built.get("pieces", [])))
+        for m in ms:
+            ports = ", ".join(f"{c.get('dir')}({c['cx'] - m['x']:+.1f},{c['cy'] - m['y']:+.1f})" for c in m.get("connections", []))
+            self.log.append(f"  [{label}] {m['class']} at ({m['x'] - n['x']:+.0f},{m['y'] - n['y']:+.0f}): {ports}")
         if len(working) < want:
             self.find(f"{label}: {len(working)} of {want} machines producing after 45 s")
         for m in ms:
@@ -157,6 +167,11 @@ class Playtest:
         else:
             todo = self.call("todo", mode="list")
             self.log.append(f"  (blocked; To Do list: {todo.get('list')})")
+            last = said[-1] if said else ""
+            if "short " in last or "unlock " in last:
+                self.find("built no line: still blocked after following Rusty's own advice: " + last[:160])
+            else:  # power or a powered pole: the player's job (fuel the generators), not a bot bug
+                self.log.append("  NOTE: build and rebuild not tested: the save has no spare power (fuel the generators)")
 
         # 5. Rebuild it: a plan first, then only its own pieces come down and it goes up again.
         if line:
