@@ -215,6 +215,8 @@ class Crew:
             return None
         if self._rebuild(bot or targets[0], text, m):
             return None
+        if self._improve(bot or targets[0], text):
+            return None
         order = Order(bot, text, m["sender"], m["id"])
         b = BUILD_LINE_RE.match(text.strip())
         product = line_product(b.group(1)) if b else None
@@ -259,6 +261,34 @@ class Crew:
         self.pending[bot] = plan
         self.say(bot, f"1) {step.text}. Say \"{bot}, do it\" or \"{bot}, no\".")
         return True
+
+    def _improve(self, bot: str, text: str) -> bool:
+        """'make this line more efficient' about a line the player built: compare it with the best layout the
+        unlocks allow and offer to build that (theirs keeps running). Lines Rusty built go through _rebuild."""
+        if not advisor.IMPROVE_RE.search(text) or not re.search(r"\b(line|setup|this|it|factory|screws?)\b", text, re.I):
+            return False
+        plan = advisor.improve_plan(self._call, bot)
+        if plan is None:
+            return False
+        if plan.steps:
+            self.pending[bot] = plan
+        self.say(bot, plan.message(bot))
+        return True
+
+    def _line_job(self, bot: str, wait: Callable[[float], Any], call: Callable[..., dict[str, Any]]):
+        def job(args: dict[str, Any]) -> dict[str, Any]:
+            r = build_production_line(call, wait, args, bot=bot)
+            if "error" in r:
+                if r["error"].startswith("blocked"):
+                    return {"error": f"I can't build it yet: {needs_short(r.get('needs', {}))} (the parts are on your To Do list)"}
+                return {"error": r["error"]}
+            if self.lines is not None:
+                self.lines.add(r, bot=bot)
+            stages = " -> ".join(f"{st['machines']} {st['makes']}" for st in r.get("stages", []))
+            extra = f" Problems: {'; '.join(r['problems'][:4])}." if r.get("problems") else ""
+            return {"report": f"Built: {stages}, about {r['expectedPerMin']:.0f}/min; {r['machinesProducing']} of "
+                              f"{r['machines']} machines working.{extra}"}
+        return job
 
     def _rebuild_job(self, bot: str, wait: Callable[[float], Any], call: Callable[..., dict[str, Any]]):
         def job(args: dict[str, Any]) -> dict[str, Any]:
@@ -386,7 +416,8 @@ class Crew:
             if order.steps:  # an agreed advisor plan: no model call, no tokens
                 r = advisor.carry_out(agent._game_json, agent._wait, order.steps,
                                       report=lambda t, n=w.name: self.say(n, t), should_stop=w.stop.is_set,
-                                      jobs={"rebuild_line": self._rebuild_job(w.name, agent._wait, agent._game_json)})
+                                      jobs={"rebuild_line": self._rebuild_job(w.name, agent._wait, agent._game_json),
+                                            "build_line": self._line_job(w.name, agent._wait, agent._game_json)})
                 ok = len(r["done"]) == len(order.steps)
                 summary = "All done." if ok else f"Did {len(r['done'])} of {len(order.steps)} steps."
                 result = AgentResult(True, ok, summary, 0, 0, {"advisor": 1})

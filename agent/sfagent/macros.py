@@ -22,7 +22,9 @@ MACRO_TOOLS = [
     {"name": "build_production_line",
      "description": ("Build a complete one-step production line from a resource node: miner, then up to 3 machines "
                      "(fed by a splitter), merged into a storage container, with belts, recipes and power wired from "
-                     "the nearest powered connector, then checked. Products: Iron Ingot, Copper Ingot, Concrete. "
+                     "the nearest powered connector, then checked. Products: Iron Ingot, Copper Ingot, Concrete, and "
+                     "parts that chain back to a node: Iron Rod, Screw, Iron Plate, Wire, Cable (e.g. a Screw line is "
+                     "1 smelter -> 2 rod -> 3 screw constructors, 120/min; with Splitter/Merger locked, 1 -> 1 -> 1). "
                      "Picks the nearest free node of the right resource unless you give node_x/node_y/node_z. "
                      "machines defaults to as many as the node and a Mk.1 belt can feed."),
      "inputSchema": {"type": "object", "properties": {

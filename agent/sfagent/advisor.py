@@ -74,6 +74,9 @@ class Plan:
         head = f"For {self.goal}"
         if self.short:
             head += " you're short " + ", ".join(f"{n} {i}" for i, n in self.short.items())
+        elif self.notes and self.steps:  # advice about an existing line: what is wrong comes first
+            head += ": " + "; ".join(self.notes)
+            self.notes = []
         head += "."
         if not self.short and not self.steps:
             return f"{self.goal[0].upper()}{self.goal[1:]}: " + "; ".join(self.notes) + "." if self.notes                 else head + " You have everything already."
@@ -299,3 +302,72 @@ def carry_out(call: Call, wait: Callable[[float], None], steps: list[Step], repo
                    + (" Your inventory is full, so the rest is still in the miners." if r.get("note") else ""))
         done.append(st.text)
     return {"done": done}
+
+
+# ----- "make this line more efficient": look at the player's own line, compare it with the best layout -----
+
+IMPROVE_RE = re.compile(r"\b(?:improve|upgrade|optimi[sz]e|more efficient|efficient|better|faster|more output|"
+                        r"rebuild|redo)\b", re.I)
+GAME_NAMES = {"Screws": "Screw"}  # the game's item names -> the line builder's
+
+
+def line_rate(chain: list[str], counts: list[int], supply: float) -> float:
+    """What a chain of stages makes per minute (each stage limited by its machines and by what reaches it)."""
+    from .gamedata import RECIPES
+    flow = supply
+    for prod, k in zip(chain, counts):
+        (_, need), = RECIPES[prod][1].items()
+        made = RECIPES[prod][2][prod]
+        used = min(flow, k * need)
+        flow = used * made / need
+    return flow
+
+
+def improve_plan(call: Call, bot: str) -> Plan | None:
+    """The production line near the player: what it makes now, and what the best layout the unlocks allow
+    would make (a new line on a free node; the player's own keeps running). None if no line is near."""
+    from .gamedata import BELT_RATE, PURITY_RATE, RECIPES
+    from .macros import SPLIT_MERGE, _free_node, chain_for, stage_counts
+    me = call("get_player_state").get("positionMeters")
+    if not me:
+        return None
+    st = call("get_machine_status", near_x=me["x"], near_y=me["y"], near_z=me["z"], radius_m=60, limit=60)
+    made: dict[str, int] = {}
+    for m in st.get("machines", []):
+        prods = m.get("recipeProducts") or []
+        if prods and ("Smelter" in m["class"] or "Constructor" in m["class"]):
+            p = GAME_NAMES.get(prods[0]["item"], prods[0]["item"])
+            made[p] = made.get(p, 0) + 1
+    chains = [chain_for(p) for p in made if p in RECIPES and chain_for(p)]
+    if not chains:
+        return None
+    chain = max(chains, key=len)  # the deepest product is what the line is for
+    product = chain[-1]
+    counts = [made.get(p, 0) for p in chain]
+    if 0 in counts:
+        return None
+    (resource, _), = RECIPES[chain[0]][1].items()
+    prog = call("get_progress")
+    unlocked = set(prog.get("unlockedBuildings") or [])
+    split_ok = not unlocked or all(q in unlocked for q in SPLIT_MERGE)
+    supply = BELT_RATE["Build_ConveyorBeltMk1_C"]
+    now = line_rate(chain, counts, supply)
+    best_counts = stage_counts(chain, supply, split_ok)
+    best = line_rate(chain, best_counts, supply)
+    shape = lambda cs: " -> ".join(f"{k} {p}" for p, k in zip(chain, cs))
+    plan = Plan(f"your {product} line")
+    if best <= now * 1.05:
+        why = "" if split_ok else " (Splitter and Merger would let it do more)"
+        plan.notes.append(f"it's already as good as I can make it with what you've unlocked{why}: "
+                          f"{shape(counts)}, about {now:.0f}/min")
+        return plan
+    node = _free_node(call, resource, (me["x"], me["y"]))
+    where = (f"on the free {node.get('purity') or ''} {resource} node at ({round(node['x'])}, {round(node['y'])}), "
+             f"{round(math.dist((node['x'], node['y']), (me['x'], me['y'])))} m away") if node else "on the nearest free node"
+    idle = [p for p, k, b in zip(chain, counts, best_counts) if k < b]
+    held = (f"the {idle[0]} stage holds it back" if len(idle) == 1 else
+            f"the {', '.join(idle[:-1])} and {idle[-1]} stages hold it back")
+    plan.notes.append(f"yours is {shape(counts)}, about {now:.0f}/min; {held}")
+    plan.steps.append(Step(f"Build a {shape(best_counts)} line {where}, about {best:.0f} {product}/min "
+                           f"(yours keeps running)", "build_line", {"product": product}))
+    return plan

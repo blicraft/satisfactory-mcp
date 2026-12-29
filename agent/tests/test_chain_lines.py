@@ -43,3 +43,28 @@ def test_without_splitters_a_simple_screw_line():
     r = build_production_line(call, w.advance, {"product": "screw"})
     assert [s["machines"] for s in r["stages"]] == [1, 1, 1] and r["expectedPerMin"] == 40
     assert r["machinesProducing"] == 3 and any("simple line" in p for p in r["problems"])
+
+
+def test_improve_a_players_screw_line_offers_the_better_layout():
+    # Real chat: "rebuild this line so that it's more efficient" about Steve's own 1 -> 1 -> 1 screw line got
+    # a plan for an unrelated iron ingot line.
+    from sfagent.crew import Crew
+    from sfagent.lines import LineBook
+    from sfagent.llm import ScriptedChat
+    import tempfile
+    w, call = setup()
+    w.locked["Conveyor Splitter"] = w.locked["Conveyor Merger"] = "Tier 1 milestone 'Logistics'"
+    r = build_production_line(call, w.advance, {"product": "screw"})  # stands in for the player's own line
+    w.player = (r["storage"]["x"], r["storage"]["y"], 10.0)
+    w.locked.clear()  # Logistics unlocked since
+    router = ToolRouter([McpServer("game", InProcessTransport(w)).connect()])
+    crew = Crew(router, {"Rusty": ScriptedChat([])}, lines=LineBook(tempfile.mkdtemp()))
+    crew.ensure_bots()
+    w.say("Steve", "rusty rebuild this line so that it's more efficient")
+    crew.poll()
+    said = [m["text"] for m in w.chat if m["sender"] == "Rusty"][-1]
+    assert "about 40/min" in said and "1 Iron Ingot -> 2 Iron Rod -> 3 Screw" in said and "120" in said, said
+    w.say("Steve", "rusty do it")
+    crew.poll()
+    [res] = crew.run_pending()
+    assert res.success, [m["text"] for m in w.chat if m["sender"] == "Rusty"][-3:]
