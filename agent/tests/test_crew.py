@@ -228,5 +228,6 @@ def test_line_order_with_here_skips_the_model():
     # Real chat (Dec 29): "rusty build a wire line here" missed the fast path and went to the model, which built
     # a dead line on a steep node before a working one 1 km away.
     from sfagent.crew import BUILD_LINE_RE
-    for t in ("build a wire line here", "build a wire line over here please", "make a screw line near me"):
+    for t in ("build a wire line here", "build a wire line over here please", "make a screw line near me",
+              "put a wire line here", "place a copper ingot line", "add another screw line", "set up a cable line"):
         assert BUILD_LINE_RE.match(t), t

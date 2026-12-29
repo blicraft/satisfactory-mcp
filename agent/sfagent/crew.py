@@ -41,7 +41,7 @@ SLAB_RE = re.compile(r"^(?:slab mode|foundation mode|(?:lay|build) (?:some |a fe
 BUILD_PATTERN_RE = re.compile(r"^build (?:the |a |an |another )?(.+?)(?: again)?[.!]?$", re.I)
 # "build an iron ingot line", "make a concrete line with 2 machines": straight to the macro, no model.
 BUILD_LINE_RE = re.compile(r"^(?:please |can you |could you |let'?s |lets )?(?:i need(?: to (?:build|make|set up))?|we need(?: to (?:build|make))?|"
-                           r"build|make|set up|put down)(?: me| us)? (?:an? |and |another |the |one |some )?"
+                           r"build|make|set up|put down|put|place|add|start|create|give me|get me)(?: me| us)? (?:an? |and |another |the |one |some )?"
                            r"([a-z]+(?: [a-z]+)?) (?:production )?(?:line|setup)(?: with (\d+) \w+)?"
                            r"(?: (?:over )?here| near me| nearby| close by| by me)?(?: please)?[.!?]?$", re.I)
 REBUILD_RE = re.compile(r"^(?:please |can you |could you )?(?:re-?build|redo|rebuild)(?: that| the| my| this| your| our)?"
