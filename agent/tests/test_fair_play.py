@@ -1,6 +1,7 @@
 """Fair play: the bot builds only what is unlocked and affordable, with the power it has, and tells
 the player in game (one pop-up) what is needed when it can't. Mirrors the mod's default."""
 import json
+import math
 
 from sfagent.fakegame.world import FakeWorld
 from sfagent.macros import build_production_line, local_poles
@@ -48,10 +49,11 @@ def test_short_on_materials_lists_the_whole_line():
     w.inventory["Iron Rod"] = 3
     r = build_production_line(call, w.advance, {"product": "iron ingot"})
     short = {m["item"]: m for m in r["needs"]["missing"]}
-    # Two smelters (5 rods each), storage (10), merger (2), the line's own power pole (1) and the
-    # 3 poles carrying power from the generator (1 each): 26 rods for the whole line.
-    assert short["Iron Rod"] == {"item": "Iron Rod", "need": 26, "have": 3}
-    assert "23 more Iron Rod (have 3, need 26)" in w.notices[0]["message"] and machines(w) == []
+    # Two smelters (5 rods each), storage (10), merger (2), the line's own power pole (1): 23 rods for the
+    # whole line on the Normal node ~117 m from the generator (purity weighed against distance picks it).
+    assert short["Iron Rod"] == {"item": "Iron Rod", "need": 23, "have": 3}
+    assert f"{short['Iron Rod']['need'] - 3} more Iron Rod (have 3, need {short['Iron Rod']['need']})" in w.notices[0]["message"]
+    assert machines(w) == []
 
 
 def test_no_running_generator_means_power_is_needed_unless_no_power_is_on():
@@ -82,7 +84,8 @@ def test_each_line_gets_a_power_pole_and_power_runs_by_pole_not_machine_to_machi
     r = build_production_line(call, w.advance, {"product": "iron ingot"})
     assert r["problems"] == [] and r["machinesProducing"] == 2
     gen = next(t for t in w.things if t.kind.cls == "Build_GeneratorCoal_C")
-    local = min(poles(w), key=lambda p: abs(p.pos[0] - r["storage"]["x"] + 20) + abs(p.pos[1] - r["storage"]["y"]))
+    smelters = [t for t in w.things if t.kind.cls == "Build_SmelterMk1_C"]
+    local = min(poles(w), key=lambda p: min(math.dist(p.pos[:2], m.pos[:2]) for m in smelters))
     assert w.links[local.id] == 4  # grid line in, miner and two smelters out: a full Mk.1 pole
     assert w.links[gen.id] == 1 and len(poles(w)) > 1  # poles carry the 100 m+ run from the generator
 

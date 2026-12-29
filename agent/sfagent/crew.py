@@ -434,7 +434,8 @@ class Crew:
                         summary = (f"I can't build it yet: {needs_short(r.get('needs', {}))}."
                                    + (" The parts are on your To Do list." if r.get("needs", {}).get("missing") else ""))
                     else:
-                        summary = f"I couldn't build it: {r['error']}"
+                        why = "; ".join(r.get("reasons", [])[:2])
+                        summary = f"I couldn't build it: {r['error']}" + (f" ({why})" if why else "")
                     result = AgentResult(True, False, summary, 0, 0, {"line": 1})
                 else:
                     if self.lines is not None:

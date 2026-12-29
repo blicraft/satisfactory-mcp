@@ -60,6 +60,14 @@ def _flattest_yaw(call: Call, x0: float, y0: float, us: list[float], vs: list[fl
                   obstacles: list[tuple[float, float]] | None = None) -> float:
     """The direction (0, 90, 180 or 270) that is clear of existing buildings, then flattest: least rise between
     neighbouring spots along it, then least total spread. Without ground heights (an older mod), 0."""
+    return _ranked_yaws(call, x0, y0, us, vs, obstacles)[0]
+
+
+def _ranked_yaws(call: Call, x0: float, y0: float, us: list[float], vs: list[float],
+                 obstacles: list[tuple[float, float]] | None = None) -> list[float]:
+    """All four directions, best first (clear of buildings, then flattest)."""
+    z_none = -1e4
+    keyed = []
     best, best_key = 0.0, None
     for yaw in (0.0, 90.0, 180.0, 270.0):
         spots = [_along(x0, y0, yaw, u, v) for u in us if u > 6 for v in vs]
@@ -69,16 +77,18 @@ def _flattest_yaw(call: Call, x0: float, y0: float, us: list[float], vs: list[fl
             zs = []
             for u in us:
                 g = call("get_ground_z", x=_along(x0, y0, yaw, u, v)[0], y=_along(x0, y0, yaw, u, v)[1])
-                if "groundZ_m" not in g:
-                    return best if obstacles else 0.0
-                zs.append(float(g["groundZ_m"]))
+                if "groundZ_m" not in g and "error" not in g:
+                    return [0.0, 90.0, 180.0, 270.0]  # an older mod without ground heights
+                gz = g.get("groundZ_m")
+                zs.append(float(gz) if gz is not None else z_none)  # no ground (water, a drop): a bad direction
             rows.append(zs)
         steep = max(abs(zs[k + 1] - zs[k]) / max(1.0, us[k + 1] - us[k]) for zs in rows for k in range(len(zs) - 1))
         spread = max(max(zs) for zs in rows) - min(min(zs) for zs in rows)
         key = (blocked, round(steep, 2), spread)
+        keyed.append((key, yaw))
         if best_key is None or key < best_key:
             best, best_key = yaw, key
-    return best
+    return [y for _, y in sorted(keyed)]
 
 
 def belt_plates(n: int) -> int:
@@ -281,16 +291,30 @@ def _match(machines: list[dict[str, Any]], cls: str, x: float, y: float) -> dict
 
 def _free_node(call: Call, resource: str, near: tuple[float, float],
                grid: tuple[float, float] | None = None) -> dict[str, Any] | None:
-    """Best purity first; then the shortest walk, plus the shortest power run when a grid point is known."""
-    nodes = [n for n in call("get_resource_nodes", limit=200).get("nodes", []) if n.get("resource") == resource]
+    """The best node for its distance (walk, plus the power run when a grid point is known), weighted by purity."""
+    # All nodes: the game lists 600+ in no order, and limit=200 once cut off the nearest copper node.
+    nodes = [n for n in call("get_resource_nodes", limit=1000).get("nodes", [])
+             if n.get("resource") == resource and n.get("kind", "node") == "node"]  # no Miner on a deposit
+    # A Portable Miner sits on a node without the game calling it occupied; a Miner can't go there then.
+    portables = [(p["x"], p["y"]) for p in call("portable_miner", mode="list").get("portableMiners", [])]
 
     def far(n: dict[str, Any]) -> float:
         return math.dist(near, (n["x"], n["y"])) + (math.dist(grid, (n["x"], n["y"])) if grid else 0.0)
 
     best = None
-    for n in sorted(nodes, key=lambda n: (-PURITY_RATE.get(n.get("purity"), 0), far(n))):
+    # Purity and distance together: a Pure node counts as half as far, an Impure one twice as far (purity first
+    # sent overnight lines to Pure nodes ~1 km from Steve's base when Normal ones were a few hundred metres away).
+    for n in sorted(nodes, key=lambda n: far(n) * 60.0 / PURITY_RATE.get(n.get("purity"), 30.0)):
+        if any(math.dist(p, (n["x"], n["y"])) < 6 for p in portables):
+            continue
         taken = call("find_buildables", name="Miner", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4).get("totalMatches", 0)
-        if not taken:
+        if taken:
+            continue
+        # The game has the final say: some nodes share their spot with a deposit or a rock and take no
+        # Miner ("Invalid placement!"). Ask with a dry run (an older mod without dry runs: take it).
+        tryit = call("build", query="Miner Mk.1", x=n["x"], y=n["y"], z=n["z"], dry_run=True)
+        reach_only = "walk within" in str(tryit.get("reasons", "")) + str(tryit.get("error", ""))  # a bot walks there first
+        if reach_only or (tryit.get("valid", True) and "error" not in tryit):
             best = n
             break
     return best
@@ -495,7 +519,7 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     if args.get("node_x") is not None and args.get("node_y") is not None:
         node = {"resource": resource, "x": float(args["node_x"]), "y": float(args["node_y"]),
                 "z": float(args.get("node_z", here["z"])), "purity": None}
-        for nd in call("get_resource_nodes", limit=200).get("nodes", []):
+        for nd in call("get_resource_nodes", limit=1000).get("nodes", []):
             if math.dist((nd["x"], nd["y"]), (node["x"], node["y"])) < 4:
                 node = nd
     else:
@@ -545,36 +569,44 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     # Keep clear of what already stands there (Steve's base is next to a free iron node).
     others = [(b["x"], b["y"]) for b in snapshot(call, x0, y0, z0, uc + 15)
               if not any(k in b["cls"] for k in ("PowerLine", "ConveyorBelt")) and math.dist((b["x"], b["y"]), (x0, y0)) > 3]
-    yaw = _flattest_yaw(call, x0, y0, sample_u, sorted({v for r in rows for v in r[3]}), others)
-    at = lambda u, v=0.0: _along(x0, y0, yaw, u, v)
-    plan = [("Miner Mk.1", "Build_MinerMk1_C", *at(0))]
-    for (us, um, uq, vs), cls in zip(rows, classes):
-        if us is not None:
-            plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", *at(us)))
-        plan += [(MACHINE_NAMES[cls], cls, *at(um, v)) for v in vs]
-        if uq is not None:
-            plan.append(("Conveyor Merger", "Build_ConveyorAttachmentMerger_C", *at(uq)))
-    plan.append(("Storage Container", "Build_StorageContainerMk1_C", *at(uc)))
-    cx, cy = at((rows[0][1] + uc) / 2)
+    # Directions best first; if the placement check fails one way, the next is tried (like a player turning the
+    # build around: a sloped node once refused the miner one way and took it another).
+    yaws = _ranked_yaws(call, x0, y0, sample_u, sorted({v for r in rows for v in r[3]}), others)
     n = sum(counts)
     n_belts = 2 + sum((2 * k if k > 1 else 0) + (1 if k == 1 else 2) for k in counts) - 1
 
-    # Power: a pole beside each row (poles chained), wired to the nearest powered connection with a free slot.
-    powered_xy = [(x0, y0)] + [at(r[1], v) for r in rows for v in r[3]]  # miner, then every machine
-    pole_spots: list[tuple[float, float]] = []
-    grid, max_m, run_poles, cable = None, 100.0, 0, 0
-    if not no_power:
-        pole_spots = [at(r[1], min(r[3]) - 8) for r in rows]
-        if len(powered_xy) > sum(pole_caps(len(pole_spots))):
-            pole_spots.append(at(rows[-1][1], max(rows[-1][3]) + 8))
-        plan += [(POLE_QUERY, "Build_PowerPoleMk1_C", px, py) for px, py in pole_spots]
-        grid, max_m = _grid(call, *pole_spots[0])
-        groups = local_poles(powered_xy, pole_spots)
-        cable = sum(line_units(math.dist(powered_xy[i], pole_spots[k])) for k, g in enumerate(groups) for i in g)
-        cable += sum(line_units(math.dist(pole_spots[k - 1], pole_spots[k])) for k in range(1, len(pole_spots)))
-        if grid:
-            run_poles, units = run_cost(math.dist((grid["px"], grid["py"]), pole_spots[0]), max_m)
-            cable += units
+    def lay_out(yaw: float) -> dict[str, Any]:
+        at = lambda u, v=0.0: _along(x0, y0, yaw, u, v)
+        plan = [("Miner Mk.1", "Build_MinerMk1_C", *at(0))]
+        for (us, um, uq, vs), cls in zip(rows, classes):
+            if us is not None:
+                plan.append(("Conveyor Splitter", "Build_ConveyorAttachmentSplitter_C", *at(us)))
+            plan += [(MACHINE_NAMES[cls], cls, *at(um, v)) for v in vs]
+            if uq is not None:
+                plan.append(("Conveyor Merger", "Build_ConveyorAttachmentMerger_C", *at(uq)))
+        plan.append(("Storage Container", "Build_StorageContainerMk1_C", *at(uc)))
+        # Power: a pole beside each row (poles chained), wired to the nearest powered connection with a free slot.
+        powered_xy = [(x0, y0)] + [at(r[1], v) for r in rows for v in r[3]]  # miner, then every machine
+        pole_spots: list[tuple[float, float]] = []
+        grid, max_m, run_poles, cable = None, 100.0, 0, 0
+        if not no_power:
+            pole_spots = [at(r[1], min(r[3]) - 8) for r in rows]
+            if len(powered_xy) > sum(pole_caps(len(pole_spots))):
+                pole_spots.append(at(rows[-1][1], max(rows[-1][3]) + 8))
+            plan += [(POLE_QUERY, "Build_PowerPoleMk1_C", px, py) for px, py in pole_spots]
+            grid, max_m = _grid(call, *pole_spots[0])
+            groups = local_poles(powered_xy, pole_spots)
+            cable = sum(line_units(math.dist(powered_xy[i], pole_spots[k])) for k, g in enumerate(groups) for i in g)
+            cable += sum(line_units(math.dist(pole_spots[k - 1], pole_spots[k])) for k in range(1, len(pole_spots)))
+            if grid:
+                run_poles, units = run_cost(math.dist((grid["px"], grid["py"]), pole_spots[0]), max_m)
+                cable += units
+        return {"yaw": yaw, "at": at, "plan": plan, "center": at((rows[0][1] + uc) / 2), "pole_spots": pole_spots,
+                "grid": grid, "max_m": max_m, "run_poles": run_poles, "cable": cable}
+
+    L = lay_out(yaws[0])
+    yaw, at, plan, (cx, cy), pole_spots = L["yaw"], L["at"], L["plan"], L["center"], L["pole_spots"]
+    grid, max_m, run_poles, cable = L["grid"], L["max_m"], L["run_poles"], L["cable"]
 
     # 3. A bot claims the site and walks there.
     claim_id = None
@@ -601,18 +633,22 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
 
     # 5. Check placement, then build everything in one batch.
     #    (Under fair play a piece can still fail here for placement reasons, not cost.)
-    def yaw_for(q: str) -> float:
-        return (yaw + ATTACHMENT_YAW) % 360 if q in SPLIT_MERGE else yaw
-    items = [{"query": q, "x": x, "y": y, "z": z0, **({"yaw": yaw_for(q)} if yaw_for(q) and "Pole" not in q else {})}
-             for q, _, x, y in plan]
-    # In reach-sized chunks along the line, so a bot with a body can walk it (one chunk without one).
-    chunks: list[list[int]] = []
-    for k in sorted(range(len(items)), key=lambda k: math.dist((items[k]["x"], items[k]["y"]), (x0, y0))):
-        if chunks and (not walker.on or math.dist((items[chunks[-1][0]]["x"], items[chunks[-1][0]]["y"]),
-                                                  (items[k]["x"], items[k]["y"])) <= 30):
-            chunks[-1].append(k)
-        else:
-            chunks.append([k])
+    def make_items(yaw: float, plan: list) -> tuple[list[dict[str, Any]], list[list[int]]]:
+        def yaw_for(q: str) -> float:
+            return (yaw + ATTACHMENT_YAW) % 360 if q in SPLIT_MERGE else yaw
+        items = [{"query": q, "x": x, "y": y, "z": z0, **({"yaw": yaw_for(q)} if yaw_for(q) and "Pole" not in q else {})}
+                 for q, _, x, y in plan]
+        # In reach-sized chunks along the line, so a bot with a body can walk it (one chunk without one).
+        chunks: list[list[int]] = []
+        for k in sorted(range(len(items)), key=lambda k: math.dist((items[k]["x"], items[k]["y"]), (x0, y0))):
+            if chunks and (not walker.on or math.dist((items[chunks[-1][0]]["x"], items[chunks[-1][0]]["y"]),
+                                                      (items[k]["x"], items[k]["y"])) <= 30):
+                chunks[-1].append(k)
+            else:
+                chunks.append([k])
+        return items, chunks
+
+    items, chunks = make_items(yaw, plan)
 
     def run_chunks(dry_run: bool) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = [{}] * len(items)
@@ -625,12 +661,24 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
                 out[k] = res
         return out
 
-    dry_results = run_chunks(True)
-    bad = [f"{items[k]['query']}: {why(r)}" for k, r in enumerate(dry_results) if not r.get("valid")]
-    if bad:
+    first_bad: list[str] = []
+    for k_yaw, y_try in enumerate(yaws):
+        if k_yaw:
+            L = lay_out(y_try)
+            yaw, at, plan, (cx, cy), pole_spots = L["yaw"], L["at"], L["plan"], L["center"], L["pole_spots"]
+            grid, max_m = L["grid"], L["max_m"]
+            items, chunks = make_items(yaw, plan)
+        dry_results = run_chunks(True)
+        bad = [f"{items[k]['query']}: {why(r)}" for k, r in enumerate(dry_results) if not r.get("valid")]
+        if not bad:
+            if k_yaw:
+                problems.append(f"turned the line to face {int(yaw)} degrees (the first way didn't fit: {first_bad[0]})")
+            break
+        first_bad = first_bad or bad
+    else:
         if claim_id:
             call("release_area", claim_id=claim_id)
-        return _err("can't place the line here", reasons=bad)
+        return _err("can't place the line here (tried all four directions)", reasons=first_bad)
     # What stands near the site now, so the line's own pieces can be told apart afterwards (for rebuilds).
     reach = uc / 2 + 30.0 + (min(math.dist((grid["px"], grid["py"]), (cx, cy)), 110.0) if grid else 0.0)
     before = snapshot(call, cx, cy, z0, reach)

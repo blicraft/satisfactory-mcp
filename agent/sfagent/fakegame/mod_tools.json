@@ -149,7 +149,7 @@
  },
  {
   "name": "get_resource_nodes",
-  "description": "Resource nodes: resource name, purity (Impure/Normal/Pure), location in meters. Args: limit (default 60).",
+  "description": "Resource nodes: resource name, purity (Impure/Normal/Pure), kind (node, or deposit: hand-mining only, no Miner), location in meters. Args: limit (default 60).",
   "inputSchema": {
    "type": "object",
    "properties": {

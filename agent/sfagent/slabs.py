@@ -54,10 +54,15 @@ def _ceil_step(z: float) -> float:
 
 
 def _concrete(call: Call, bot: str | None) -> int:
-    if bot:
-        inv = call("bot_state").get("inventory", [])
-    else:
+    """Concrete to build with: plenty under No Build Cost; else the bot's (with a body) or the player's."""
+    prog = call("get_progress")
+    if (prog.get("gameSettings") or {}).get("noBuildCost"):
+        return 10 ** 6
+    inv = call("bot_state").get("inventory", []) if bot else []
+    if not isinstance(inv, list) or not inv or "error" in inv:
         inv = call("get_player_inventory").get("items", [])
+        if not inv:  # the real mod reports the player's inventory in get_progress (item: count)
+            return int((prog.get("inventory") or {}).get("Concrete", 0))
     return int(sum(i["count"] for i in inv if i.get("item") == "Concrete"))
 
 

@@ -618,6 +618,9 @@ namespace
 				TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
 				J->SetStringField(TEXT("resource"), ItemName((*It)->GetResourceClass()));
 				J->SetStringField(TEXT("purity"), Purity >= 0 && Purity < 3 ? PurityNames[Purity] : TEXT("Unknown"));
+				// Hand-mining deposits are resource nodes too, but a Miner can't go on one ("Must be placed on a
+				// Resource Node!"): say which is which.
+				J->SetStringField(TEXT("kind"), (*It)->GetClass()->GetName().Contains(TEXT("Deposit")) ? TEXT("deposit") : TEXT("node"));
 				const FVector Loc = (*It)->GetActorLocation();
 				J->SetNumberField(TEXT("x"), Loc.X / 100.0);
 				J->SetNumberField(TEXT("y"), Loc.Y / 100.0);
@@ -1844,7 +1847,11 @@ namespace
 						const int32 MinerYawDiff = FMath::RoundToInt(FMath::UnwindDegrees(Yaw - H->GetActorRotation().Yaw));
 						if (MinerYawDiff != 0) H->ScrollRotate(MinerYawDiff, 1);
 						if (FMath::Abs(FMath::UnwindDegrees(Yaw - H->GetActorRotation().Yaw)) > 1.0)
-							H->SetActorRotation(FRotator(0.0, Yaw, 0.0));
+						{
+							// Keep the node's tilt: a level miner on a sloped node is "Surface is too uneven!".
+							const FRotator Cur = H->GetActorRotation();
+							H->SetActorRotation(FRotator(Cur.Pitch, Yaw, Cur.Roll));
+						}
 					}
 					const FVector HL = H->GetActorLocation();
 					Result = FinishHoloBuild(H, World, TEXT("build"), bDry);
@@ -1910,7 +1917,8 @@ namespace
 			// set the rotation directly so the piece really faces the asked way.
 			if (bYawGiven && FMath::Abs(FMath::UnwindDegrees(Yaw - H->GetActorRotation().Yaw)) > 1.0)
 			{
-				H->SetActorRotation(FRotator(0.0, Yaw, 0.0));
+				const FRotator Cur = H->GetActorRotation();  // keep the tilt the placement gave it
+				H->SetActorRotation(FRotator(Cur.Pitch, Yaw, Cur.Roll));
 			}
 
 			// Conveyor/pipeline attachments (splitters, mergers) must snap onto an existing
@@ -4537,7 +4545,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"set_recipe","description":"Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z","product"]}},
 	{"name":"get_ground_z","description":"Terrain/building surface Z (meters) at x,y via down-ward trace. Args: x,y (meters).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}},
 	{"name":"resource_node","description":"Inspect nearest resource node: occupied flag, fix_miner assigns the node to a nearby spawned miner (vanilla SetResourceNode path). Args: x, y (meters), radius_m (default 40), clear_occupied (bool), fix_miner (bool), step (int, diagnostics).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius_m":{"type":"number"},"clear_occupied":{"type":"boolean"},"fix_miner":{"type":"boolean"}},"required":["x","y"]}},
-	{"name":"get_resource_nodes","description":"Resource nodes: resource name, purity (Impure/Normal/Pure), location in meters. Args: limit (default 60).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
+	{"name":"get_resource_nodes","description":"Resource nodes: resource name, purity (Impure/Normal/Pure), kind (node, or deposit: hand-mining only, no Miner), location in meters. Args: limit (default 60).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
 	{"name":"list_recipes","description":"Game crafting/build recipes (products + ingredients with display names; buildable recipes marked with hologram class). Args: item (substring filter on product names, e.g. 'conveyor'), limit (default 40).","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"limit":{"type":"integer"}}}},
 	{"name":"teleport_player","description":"Teleport the player to x,y,z in meters.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["x","y","z"]}},
 	{"name":"lightweight_convert","description":"Convert lightweight instanced buildables (foundations!) into real actors within radius of a point.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y","z"]}},

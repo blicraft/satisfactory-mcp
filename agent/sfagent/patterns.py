@@ -115,7 +115,7 @@ class PatternLibrary:
 
 
 def _free_node_for(call: Call, resource: str, near: tuple[float, float]) -> dict[str, Any] | None:
-    nodes = [n for n in call("get_resource_nodes", limit=200).get("nodes", []) if n.get("resource") == resource]
+    nodes = [n for n in call("get_resource_nodes", limit=1000).get("nodes", []) if n.get("resource") == resource]
     for n in sorted(nodes, key=lambda n: math.dist(near, (n["x"], n["y"]))):
         if not call("find_buildables", name="Miner", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4).get("totalMatches"):
             return n
@@ -128,7 +128,7 @@ def build_pattern(call: Call, wait: Wait, pattern: dict[str, Any], args: dict[st
     if args.get("node_x") is not None and args.get("node_y") is not None:
         ax, ay = float(args["node_x"]), float(args["node_y"])
         az = float(args.get("node_z", here["z"]))
-        for n in call("get_resource_nodes", limit=200).get("nodes", []):
+        for n in call("get_resource_nodes", limit=1000).get("nodes", []):
             if math.dist((n["x"], n["y"]), (ax, ay)) < 4:
                 ax, ay, az = n["x"], n["y"], n["z"]
     elif pattern.get("anchorResource"):
