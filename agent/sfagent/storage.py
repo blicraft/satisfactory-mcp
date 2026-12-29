@@ -120,7 +120,7 @@ def _fill(call: Call, empty: list[tuple[float, float, float]], built: list[tuple
     return {"report": text, "built": len(built), "moved": moved, "left": left}
 
 
-TAKE_RE = re.compile(r"^(?:please |can you |could you )?(?:collect|get|grab|bring|fetch|take)(?: me| out)? "
+TAKE_RE = re.compile(r"^(?:please |can you |could you )?(?:(?:collect|get|grab|bring|fetch|take|give)(?: me| out)?|i need|i want|we need|(?:can|could) i (?:have|get)) "
                      r"(?:(\d+) |all (?:the |my )?|some |the |my )?([a-z][a-z .]*?)"
                      r"(?: (?:from|out of) (?:the |my )?(?:storage|containers?|boxes|box))?[.!?]?$", re.I)
 
@@ -140,9 +140,26 @@ def take_want(call: Call, text: str) -> dict[str, int] | None:
         if "StorageContainer" in b.get("class", ""):
             for it in b.get("items", []):
                 stored[it["item"]] = stored.get(it["item"], 0) + int(it["count"])
-    said = m.group(2).lower().strip()
-    for item in stored:
-        names = {item.lower(), item.lower().rstrip("s"), item.lower() + "s"}
-        if said in names or said.rstrip("s") in names:
-            return {item: min(int(m.group(1)), stored[item]) if m.group(1) else stored[item]}
-    return None
+    item = match_item(m.group(2), stored)
+    if not item:
+        return None
+    return {item: min(int(m.group(1)), stored[item]) if m.group(1) else stored[item]}
+
+
+def match_item(said: str, items) -> str | None:
+    """'plates' -> 'Iron Plate' (Steve, Dec 29: "collect 200 plates" fetched nothing and collected ore instead).
+    The full name first, then a name ending in what was said, the shortest one (Iron Plate before Reinforced Iron
+    Plate: say "reinforced plates" for those)."""
+    def norm(t: str) -> list[str]:
+        return [w[:-1] if len(w) > 3 and w.endswith("s") else w for w in t.lower().replace(".", " ").split()]
+    words = norm(said)
+    if not words:
+        return None
+    named = {item: norm(item) for item in items}
+    for item, ws in named.items():
+        if ws == words:
+            return item
+    ends = [item for item, ws in named.items() if ws[-len(words):] == words]
+    if not ends:  # 'reinforced plates': every word said is in the name, in order, the last one last
+        ends = [item for item, ws in named.items() if ws[-1] == words[-1] and all(w in ws for w in words)]
+    return min(ends, key=len) if ends else None

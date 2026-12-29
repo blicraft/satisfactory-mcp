@@ -1763,6 +1763,8 @@ namespace
 		return {false, Result};
 	}
 
+	UFGFactoryConnectionComponent* FindConnectorNear(UWorld* World, const FVector& P, double RadiusUU, bool bWantOutput, FString& OutInfo);
+
 	FMcpToolResult ToolBuild(const TSharedPtr<FJsonObject>& Args)
 	{
 		FString Query;
@@ -1923,8 +1925,29 @@ namespace
 				}
 			}
 
+			// A conveyor lift asked for at a free belt end or port: aim at that connector, like the build gun
+			// snapping a lift onto a belt end. The lift then needs no floor, and a lift hung from an output
+			// flows down (Steve, Dec 29: screws carried down the cliff to the Rotor Assembler).
+			UFGFactoryConnectionComponent* LiftSnap = nullptr;
+			if (H->IsA(AFGConveyorLiftHologram::StaticClass()) && bSnapToBelt)
+			{
+				FString SnapInfo;
+				for (bool bOut : { true, false })
+				{
+					UFGFactoryConnectionComponent* C = FindConnectorNear(World, Target, 150.0, bOut, SnapInfo);
+					if (C && !C->IsConnected() && (!LiftSnap || FVector::Dist(C->GetComponentLocation(), Target) < FVector::Dist(LiftSnap->GetComponentLocation(), Target)))
+					{
+						LiftSnap = C;
+					}
+				}
+			}
+
 			// One placement pass: game code does snapping, grid alignment and ground adjust.
-			if (bRealHit)
+			if (LiftSnap)
+			{
+				H->UpdateHologramPlacement(MakePointHit(LiftSnap->GetComponentLocation(), LiftSnap->GetOuterBuildable(), LiftSnap->GetForwardVector()));
+			}
+			else if (bRealHit)
 			{
 				H->UpdateHologramPlacement(PlaceHit);
 			}
@@ -2360,9 +2383,25 @@ namespace
 			}
 
 			const FHitResult HitFrom = MakePointHit(P0, OutConn->GetOuterBuildable(), OutConn->GetForwardVector());
-			const FHitResult HitTo = InConn
+			FHitResult HitTo = InConn
 				? MakePointHit(InConn->GetComponentLocation(), InConn->GetOuterBuildable(), InConn->GetForwardVector())
 				: MakePointHit(B, nullptr, FVector(0.f, 0.f, 1.f));
+			if (!InConn)
+			{
+				// A free end stands on a conveyor pole: aim at the real ground or floor under the point, like the
+				// build gun, so the pole hologram has a surface (a made-up hit never let the placement finish).
+				FHitResult G;
+				FCollisionQueryParams Params(FName(TEXT("McpBeltEnd")));
+				Params.AddIgnoredActor(H);
+				for (ECollisionChannel Ch : { ECC_Visibility, ECC_WorldStatic })
+				{
+					if (World->LineTraceSingleByChannel(G, B + FVector(0, 0, 500.0), B - FVector(0, 0, 3000.0), Ch, Params))
+					{
+						HitTo = G;
+						break;
+					}
+				}
+			}
 
 			// Native build modes: read mBuildModeStraight / mBuildModeCurve off the
 			// hologram (blueprint classes, names not hardcoded) and override.
@@ -2419,6 +2458,11 @@ namespace
 				for (int32 t = 0; t < 20 && !bDone; ++t)
 				{
 					H->Tick(0.05f);
+					for (AFGHologram* Child : H->GetHologramChildren())  // a free end's conveyor pole is a child hologram
+					{
+						if (Child && !Child->HasActorBegunPlay()) Child->DispatchBeginPlay();
+						if (Child) Child->Tick(0.05f);
+					}
 					if (H->DoMultiStepPlacement(true))
 					{
 						bDone = true;
@@ -2442,11 +2486,23 @@ namespace
 						break;
 					}
 				}
-				if (!(bDry && bSoftOnly))
+				// A free end: the spline already reaches the end pole (build step "place pole or snap ending" or later),
+				// but the step won't advance without real input frames. Construct it as it stands, like the
+				// connector case (FGCDInitializing is UI noise there too). Hard disqualifiers still stop it.
+				int32 FreeStep = -1;
+				if (AFGSplineHologram* SH = Cast<AFGSplineHologram>(H)) FreeStep = (int32)SH->GetCurrentBuildStep();
+				const bool bFreeReady = bFreeEnd && bSoftOnly && FreeStep >= (int32)ESplineHologramBuildStep::SHBS_PlacePoleOrSnapEnding;
+				if (!(bDry && bSoftOnly) && !bFreeReady)
 				{
-					const FString Dq = HoloDisqualifierText(H);
+					FString Dq = HoloDisqualifierText(H);
+					for (AFGHologram* Child : H->GetHologramChildren())
+					{
+						if (Child) Dq += FString::Printf(TEXT("; child %s: %s"), *Child->GetClass()->GetName(), *HoloDisqualifierText(Child));
+					}
+					int32 Step = -1;
+					if (AFGSplineHologram* SH = Cast<AFGSplineHologram>(H)) Step = (int32)SH->GetCurrentBuildStep();
 					H->Destroy();
-					Result = FString::Printf(TEXT("{\"error\":\"belt placement did not complete\",\"reasons\":\"%s\"}"), *Dq);
+					Result = FString::Printf(TEXT("{\"error\":\"belt placement did not complete\",\"reasons\":\"%s\",\"step\":%d,\"canNext\":%s}"), *Dq, Step, TEXT("?"));
 					return;
 				}
 			}
@@ -2458,7 +2514,17 @@ namespace
 			}
 			if (Result.StartsWith(TEXT("{\"built\"")))
 			{
-				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"from\":%s,\"to\":%s%s}"), *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote));
+				FString FreeEnd;
+				if (bFreeEnd)  // where the next belt of a long run starts: this belt's own loose output, on its pole
+				{
+					FString EInfo;
+					if (UFGFactoryConnectionComponent* E = FindConnectorNear(World, B, 800.0, true, EInfo); E && !E->IsConnected())
+					{
+						const FVector EL = E->GetComponentLocation();
+						FreeEnd = FString::Printf(TEXT(",\"freeEnd\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f}"), EL.X / 100.0, EL.Y / 100.0, EL.Z / 100.0);
+					}
+				}
+				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"from\":%s,\"to\":%s%s%s}"), *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote), *FreeEnd);
 			}
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -4905,8 +4971,8 @@ FString FMcpTools::GetToolsListJson()
 	static const TCHAR* ToolsJsonA2 = LR"json(
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
-	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's top, the build gun's second click), snap (bool, default true: splitters/mergers snap onto the nearest belt; false places one on the floor), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"top_z":{"type":"number"},"snap":{"type":"boolean"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
-	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)).","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
+	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's other end, the build gun's second click; at a free belt end or port the lift snaps onto it, and from an output with a lower top_z it carries items down), snap (bool, default true: splitters/mergers snap onto the nearest belt; false places one on the floor), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"top_z":{"type":"number"},"snap":{"type":"boolean"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
+	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)). No input connector near to_*: the belt ends free on a conveyor pole (the game allows about 56 m a belt); the result's freeEnd is where the next belt of a long run starts.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 )json";
 	static const TCHAR* ToolsJsonB = LR"json(

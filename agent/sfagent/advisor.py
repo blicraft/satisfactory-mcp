@@ -90,7 +90,7 @@ def _about(seconds: float) -> str:
     return f"about {round(seconds)} s" if seconds < 90 else f"about {round(seconds / 60)} min"
 
 
-STORE_M = 300.0  # how far the player's containers count (the same reach as collecting from portable miners)
+STORE_M = 500.0  # how far the player's containers count (the same reach as collecting from portable miners)
 
 
 def look(call: Call) -> dict[str, Any]:

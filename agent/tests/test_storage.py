@@ -81,3 +81,15 @@ def test_collect_an_item_takes_it_from_the_containers_and_the_to_do_list_uses_th
     plan = advisor.advise(crew._call, {"Iron Plate": 24})
     assert plan.steps[0].tool == "stash" and plan.steps[0].args["take"] == [{"item": "Iron Plate", "count": 24}]
     assert len(plan.steps) == 1  # nothing to craft: it's all in storage
+
+
+def test_short_item_names_find_the_right_item():
+    # Steve, Dec 29: "rusty can you collect 200 plates" collected ore from the portable miners instead.
+    from sfagent.storage import TAKE_RE, match_item
+    items = ["Iron Plate", "Reinforced Iron Plate", "Screws", "Iron Rod"]
+    assert match_item("plates", items) == "Iron Plate"
+    assert match_item("reinforced plates", items) == "Reinforced Iron Plate"
+    assert match_item("rods", items) == "Iron Rod"
+    assert match_item("from the miners", items) is None
+    for t in ("collect 200 plates", "I need 200 plates", "can I have 200 plates", "give me 200 plates"):
+        assert TAKE_RE.match(t).group(1) == "200"
