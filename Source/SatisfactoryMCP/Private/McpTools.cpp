@@ -2575,7 +2575,25 @@ namespace
 				}
 			}
 
+			// Belt straight onto belt (Steve, Dec 29: "belts can be continuous"): when the start is another belt's
+			// loose end, make sure the hologram's own snapped start is that connector, so the game's Construct joins
+			// the two belts itself (before the new belt reaches the belt subsystem), as when a player snaps one on.
+			FString SnapNote;
+			if (OutConn && !OutConn->IsConnected() && OutConn->GetOuterBuildable() && OutConn->GetOuterBuildable()->IsA(AFGBuildableConveyorBelt::StaticClass()))
+			{
+				if (FObjectProperty* SP = FindFProperty<FObjectProperty>(H->GetClass(), TEXT("mSnappedConnectionComponents")))
+				{
+					UObject* Was = SP->GetObjectPropertyValue(SP->ContainerPtrToValuePtr<void>(H, 0));
+					if (Was != OutConn) SP->SetObjectPropertyValue(SP->ContainerPtrToValuePtr<void>(H, 0), OutConn);
+					SnapNote = FString::Printf(TEXT(",\"startSnap\":\"%s\""), Was == OutConn ? TEXT("game") : (Was ? TEXT("replaced") : TEXT("set")));
+				}
+			}
 			Result = FinishHoloBuild(H, World, TEXT("build_belt"), bDry);
+			if (!SnapNote.IsEmpty() && Result.StartsWith(TEXT("{\"built\"")))
+			{
+				SnapNote += FString::Printf(TEXT(",\"joinedStart\":%s"), OutConn->IsConnected() ? TEXT("true") : TEXT("false"));
+				Result = Result.Left(Result.Len() - 1) + SnapNote + TEXT("}");
+			}
 			if (bDry && Result.StartsWith(TEXT("{\"dryRun\"")))  // which connectors the belt would join
 			{
 				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"from\":%s,\"to\":%s}"), *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo);

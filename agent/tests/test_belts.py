@@ -72,3 +72,23 @@ def test_belt_orders_name_an_assembler_and_its_ingredient():
     assert belts.parse_order("belt screws to the rotor") == ("Screws", "Rotor")
     assert belts.parse_order("belt wire to the rotor") is None  # not something a Rotor takes
     assert belts.parse_order("bring wire to me") is None
+
+
+def test_a_hop_is_one_belt_straight_on_without_a_merger():
+    calls = []
+
+    def call(name, **a):
+        calls.append(name)
+        if name == "ground_grid":
+            return {"floor": [0.0] * 25, "top": [0.0] * 25}
+        if name == "get_ground_z":
+            return {"z": 0.0}
+        if name == "build_belt":
+            return {"built": "Build_ConveyorBeltMk1_C", "freeEnd": {"x": a["to_x"], "y": a["to_y"], "z": 1.0},
+                    "startSnap": "game", "joinedStart": True}
+        raise AssertionError(name)
+    R = belts.Run(call)
+    e = R.hop({"x": 0.0, "y": 0.0, "z": 1.0}, (30.0, 0.0), 30.0)
+    assert e and abs(e["x"] - 30.0) < 0.1
+    assert "build" not in calls
+    assert [k for k, _ in R.pieces] == ["pole", "belt"]

@@ -160,8 +160,10 @@ starter project.
   a box whose output feeds something (an emptied Assembler input box got Limestone).
 
 - Long belts (Dec 29 evening, `sfagent/belts.py`, Rusty: "belt screws to the reinforced plate assembler"): the route
-  is planned on a 2 m height map (mod tool ground_grid), cut into hops of up to 36 m, each hop ending at a Conveyor
-  Merger on the ground; a lift hangs from a merger's output at a cliff (down: the lift's base is at the top). Built:
+  is planned on a 2 m height map (mod tool ground_grid), cut into hops of up to 36 m. Since Dec 29 late (Steve: "belts
+  can be continuous") each hop is one belt straight on from the last, loose end on a pole: build_belt makes the
+  hologram's snapped start the old belt's loose end, so the game's Construct joins them (result: joinedStart). Tested
+  in game: joinedStart true. A Conveyor Merger on the ground is only the fallback; a lift hangs from a merger's output at a cliff (down: the lift's base is at the top). Built:
   plateau screws -> RIP Assembler screw box (360 m); Rotor rod box -> splitter -> Modular Frame rod box (290 m).
   Learned the hard way: belts ending free on poles are NOT joined by the game when the next belt starts there; joining
   them via AFGBuildableSubsystem Remove/AddConveyor crashed the factory tick (removed, never do it again). A merger

@@ -77,13 +77,14 @@ JOINT_QUERY = "Conveyor Merger"
 class Run:
     """The pieces of one long belt as it goes up, so a failed try or a failed run can come down again.
 
-    Each hop ends at a Conveyor Merger standing on the ground (Dec 29: belts ending free on poles sat end to end
-    unjoined, and joining them by hand crashed the game). Belts into and out of a merger join like any machine's,
+    Each hop is a belt straight on from the last, its loose end on a pole: the mod sets the new belt's snapped
+    start to the old belt's end so the game's own Construct joins them. If that won't go, the hop ends at a Conveyor
+    Merger on the ground instead (Dec 29: pole ends first sat unjoined, and joining them afterwards crashed the game). Belts into and out of a merger join like any machine's,
     and a merger with one input passes everything on."""
 
     def __init__(self, call: Call) -> None:
         self.call = call
-        self.pieces: list[tuple[str, dict[str, float]]] = []  # ("belt", start) / ("merger", at) / ("lift", base)
+        self.pieces: list[tuple[str, dict[str, float]]] = []  # ("belt", start) / ("merger", at) / ("lift", base) / ("pole", at)
         self.log: list[str] = []
 
     @property
@@ -95,8 +96,9 @@ class Run:
         return [p for k, p in self.pieces if k == "lift"]
 
     def _remove(self, kind: str, p: dict[str, float]) -> None:
-        name = {"belt": "ConveyorBelt", "merger": "Merger", "lift": "ConveyorLift"}[kind]
-        self.call("dismantle", x=p["x"], y=p["y"], z=p["z"], radius_m=0.6 if kind == "belt" else 1.5, name=name)
+        name = {"belt": "ConveyorBelt", "merger": "Merger", "lift": "ConveyorLift", "pole": "ConveyorPole"}[kind]
+        r = {"belt": 0.6, "pole": 2.5}.get(kind, 1.5)
+        self.call("dismantle", x=p["x"], y=p["y"], z=p["z"], radius_m=r, name=name)
 
     def back_to(self, n: int) -> None:
         """Take pieces off again until n are left."""
@@ -154,13 +156,36 @@ class Run:
         dx, dy = goal[0] - s["x"], goal[1] - s["y"]
         d = math.hypot(dx, dy) or 1.0
         ux, uy = dx / d, dy / d
-        for ln in sorted({min(length, d), min(length, d) * 0.75, min(length, d) * 0.5}, reverse=True):
-            for side in (0, 3, -3, 6, -6, 10, -10):
-                x, y = s["x"] + ux * ln - uy * side, s["y"] + uy * ln + ux * side
-                e = self.joint(s, x, y, (ux, uy))
-                if e:
-                    return e
+        spots = [(s["x"] + ux * ln - uy * side, s["y"] + uy * ln + ux * side)
+                 for ln in sorted({min(length, d), min(length, d) * 0.75, min(length, d) * 0.5}, reverse=True)
+                 for side in (0, 3, -3, 6, -6, 10, -10)]
+        for x, y in spots[:7]:  # one belt straight on from the last (Steve: belts can be continuous)
+            e = self.free(s, x, y)
+            if e:
+                return e
+        for x, y in spots:
+            e = self.joint(s, x, y, (ux, uy))
+            if e:
+                return e
         return None
+
+    def free(self, s: dict[str, float], x: float, y: float) -> dict[str, float] | None:
+        """A belt from s ending loose on a conveyor pole at (x, y); its loose end, or None. When s is itself a
+        belt's loose end, the new belt must have joined it (the mod says joinedStart)."""
+        if not self.spot_clear(x, y):
+            return None
+        z = _ground(self.call, x, y, s["z"])
+        r = self.call("build_belt", from_x=s["x"], from_y=s["y"], from_z=s["z"], to_x=x, to_y=y, to_z=z, radius_m=1.0)
+        if "built" not in r:
+            self.log.append(f"belt: {r.get('reasons') or r.get('error')}")
+            return None
+        self.pieces.append(("pole", {"x": x, "y": y, "z": z}))  # the game stood the loose end on a pole
+        self.pieces.append(("belt", dict(s)))
+        if not r.get("freeEnd") or r.get("joinedStart") is False:
+            self.log.append("belt didn't join on" if r.get("joinedStart") is False else "belt has no loose end")
+            self.back_to(len(self.pieces) - 2)
+            return None
+        return dict(r["freeEnd"])
 
     def cliff_lift(self, s: dict[str, float], u: tuple[float, float], edge: tuple[float, float], before: float,
                    after: float) -> dict[str, float] | None:
