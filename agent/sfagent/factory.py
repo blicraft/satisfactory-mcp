@@ -18,9 +18,9 @@ from .tower import CELL, FLOOR_H, HALL, Builder, Frame
 
 Call = Callable[..., dict[str, Any]]
 
-PORT_IN = {"Smelter": 3.0, "Constructor": 3.0, "Assembler": 6.0}
-PORT_OUT = {"Smelter": 2.0, "Constructor": 3.0, "Assembler": 5.0}
-ROW = {"Smelter": 10.0, "Constructor": 11.0, "Assembler": 14.0}
+PORT_IN = {"Smelter": 3.0, "Constructor": 3.0, "Assembler": 6.0, "Foundry": 3.0}
+PORT_OUT = {"Smelter": 2.0, "Constructor": 3.0, "Assembler": 5.0, "Foundry": 2.0}
+ROW = {"Smelter": 10.0, "Constructor": 11.0, "Assembler": 14.0, "Foundry": 12.0}  # Foundry: 2 inputs 4 m apart (Dec 30)
 SLOTS = [38.0, 33.0, 28.0, 23.0, 18.0]  # where streams leave a floor (along u); lifts stand there off the edge
 NU, NV = 5, 6
 
@@ -48,6 +48,8 @@ def _near(cs: list[dict[str, Any]], to: dict[str, Any]) -> dict[str, Any] | None
 class Tower:
     def __init__(self, call: Call, frame: Frame, z1: float, nv: int = NV) -> None:
         self.call, self.f, self.z1, self.nv = call, frame, z1, nv
+        self.mirror = True  # odd floors flow the other way (a zigzag); the steel tower keeps every floor the same
+        self.slot: dict[int, float] = {}  # floor -> where its first stream leaves (the steel tower plans its lifts)
         self.B = Builder(call, frame, z1)
         self.L = NU * CELL
 
@@ -60,15 +62,16 @@ class Tower:
         """Build floor k; arriving: stream -> its free output on this floor (a lift top). Returns stream -> the free
         output of the merger each made stream leaves through (on this floor)."""
         B, top = self.B, self.z1 + k * FLOOR_H
-        mir = (lambda p: p) if k % 2 == 0 else (lambda p: self.L - p)
-        du = 1.0 if k % 2 == 0 else -1.0
+        flip = self.mirror and k % 2 == 1
+        mir = (lambda p: self.L - p) if flip else (lambda p: p)
+        du = -1.0 if flip else 1.0
         B.deck(k, NU, self.nv)
         v = HALL + 6.0
         made: dict[str, list[dict[str, Any]]] = {}  # stream -> machines (or a pass port) feeding it
         passes: dict[str, dict[str, Any]] = {}
         for g in spec["groups"]:
             cls = g["cls"]
-            u_m = 20.0  # mid-tile (a seam let the aim fall through)
+            u_m = g.get("u", 20.0)  # mid-tile (a seam let the aim fall through)
             u_s = u_m - 4.0 - PORT_IN[cls]
             ms = []
             vs = []
@@ -135,11 +138,13 @@ class Tower:
                 made.setdefault(name, []).append(arriving[name])
         # Each stream made here leaves through a merger at the hallway edge (its own slot along u).
         leaving: dict[str, dict[str, float]] = {}
-        sh = (k // 2) % 2 * 2  # floors 1 and 3 face the same way: their lifts must not stand in the same spot
-        slots = iter(SLOTS[sh:] + SLOTS[:sh])
+        sh = (k // 2) % 2 * 2 if self.mirror else k % len(SLOTS)  # lifts of floors facing the same way must not share a spot
+        slots = iter(([self.slot[k]] if k in self.slot else []) + SLOTS[sh:] + SLOTS[:sh])
         for name, srcs in [*made.items(), *((n, [p]) for n, p in passes.items())]:
             u_e = next(slots)
-            end = B.put("Conveyor Merger", mir(u_e), 1.5, top, (0.0, -1.0), "machines", attach=True)
+            back = spec.get("back")  # leave off the far edge (the hallway edge is full of lifts)
+            end = B.put("Conveyor Merger", mir(u_e), self.nv * CELL - 1.5 if back else 1.5, top,
+                        (0.0, 1.0) if back else (0.0, -1.0), "machines", attach=True)
             if not end:
                 continue
             end = self.fresh(end)
@@ -277,6 +282,7 @@ def efficient(call: Call, near: tuple[float, float], product: str) -> dict[str, 
         mo0 = base["minerOut"]
         base["belts"] = [b for b in base["belts"] if math.dist((b["x"], b["y"], b["z"]), (mo0["cx"], mo0["cy"], mo0["cz"])) > 1.0]
     td = tower.teardown(call, base)
+    tower.salvage_take(call, td.get("salvage", []))
     belts.set_tier(2)
     try:
         frame = Frame(site["ox"], site["oy"], (1.0, 0.0), (0.0, 1.0))
@@ -337,3 +343,160 @@ def efficient(call: Call, near: tuple[float, float], product: str) -> dict[str, 
     if probs:
         report += f" {len(probs)} problems: " + "; ".join(probs[:4])
     return {"report": report, "problems": probs, "pieces": r["pieces"], "removed": td["removed"]}
+
+
+# ---- Dec 30: Versatile Framework (Steve: "let's rebuild everything to supply 1000 versatile framework") ----
+# Pure iron (120 ore/min) + 2 Normal coal (60 each) -> 3 Foundries (one a floor; each has 2 inputs 4 m apart, so
+# each floor gets its own ore and coal lift from splitter rows on the ground: no belts cross) -> 120 Steel Ingot
+# -> 2 Steel Beam Constructors (30 beams) -> 1 Assembler: 12 beams + 1 Modular Frame -> 2 Versatile Framework,
+# 5/min. Modular Frames go into a box on the top floor. Recipes checked in game (list_recipes).
+STEEL_SLOTS = {0: 38.0, 1: 34.0, 2: 30.0, 3: 26.0, 4: 20.0}
+
+
+def steel_spec(product: str) -> list[dict[str, Any]]:
+    spec: list[dict[str, Any]] = []
+    for k in range(3):
+        spec.append({"groups": [{"cls": "Foundry", "product": "Steel Ingot", "n": 1, "in": [f"ore{k}", f"coal{k}"],
+                                 "out": "steel", "u": 28.0}], **({"carry": ["steel"]} if k else {})})
+    spec.append({"groups": [{"cls": "Constructor", "product": "Steel Beam", "n": 2, "in": ["steel"], "out": "beam"}],
+                 **({"back": True} if product == "Steel Beam" else {})})
+    if product == "Versatile Framework":
+        spec.append({"groups": [{"cls": "Assembler", "product": "Versatile Framework", "n": 1, "in": ["beam", "mf"],
+                                 "out": "vf"}], "back": True})
+    return spec
+
+
+def _miner_on(call: Call, n: dict[str, Any]) -> dict[str, Any] | None:
+    """A Miner Mk.1 on node n (any way round the game takes); its status."""
+    got = call("get_machine_status", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4, limit=2).get("machines", [])
+    m = next((g for g in got if "Miner" in g["class"]), None)
+    if m:
+        return m
+    for yaw in (0, 90, 180, 270):
+        if "built" in call("build", query="Miner Mk.1", x=n["x"], y=n["y"], z=n["z"], yaw=yaw):
+            got = call("get_machine_status", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4, limit=2)
+            return next((g for g in got.get("machines", []) if "Miner" in g["class"]), None)
+    return None
+
+
+def steel(call: Call, near: tuple[float, float], product: str = "Versatile Framework") -> dict[str, Any]:
+    spec = steel_spec(product)
+    nodes = [n for n in call("get_resource_nodes", limit=1000).get("nodes", []) if n.get("kind") != "deposit"]
+    iron = sorted((n for n in nodes if "Iron" in str(n["resource"]) and n["purity"] == "Pure"),
+                  key=lambda n: math.dist((n["x"], n["y"]), near))
+    best = None
+    for i in iron[:8]:
+        coal = sorted((n for n in nodes if "Coal" in str(n["resource"]) and math.dist((n["x"], n["y"]), (i["x"], i["y"])) < 220),
+                      key=lambda n: math.dist((n["x"], n["y"]), (i["x"], i["y"])))[:2]
+        taken = call("get_machine_status", near_x=i["x"], near_y=i["y"], near_z=i["z"], radius_m=4, limit=1).get("machines")
+        if len(coal) == 2 and not taken:
+            best = (i, coal)
+            break
+    if not best:
+        return {"error": "no free Pure iron node with two coal nodes within 220 m near there"}
+    iron_n, coal_n = best
+    probs: list[str] = []
+    mi = _miner_on(call, iron_n)
+    mc = [_miner_on(call, c) for c in coal_n]
+    if not mi or not all(mc):
+        return {"error": "the game wouldn't take a Miner on the iron or coal nodes"}
+    cx = (iron_n["x"] + sum(c["x"] for c in coal_n)) / 3
+    cy = (iron_n["y"] + sum(c["y"] for c in coal_n)) / 3
+    site = find_site(call, (cx, cy), floors=len(spec), nv=5) or find_site(call, (cx, cy), floors=len(spec), nv=5, max_r=320)
+    if not site:
+        return {"error": "no clear, level patch for the tower within 300 m of the nodes"}
+    call("save_game", name=f"MCP before {product.lower()}")
+    frame = Frame(site["ox"], site["oy"], (1.0, 0.0), (0.0, 1.0))
+    T = Tower(call, frame, site["z1"], nv=5)
+    T.mirror, T.slot = False, dict(STEEL_SLOTS)
+    B = T.B
+    pos = lambda c: {"x": c["cx"], "y": c["cy"], "z": c["cz"]}
+    belts.set_tier(2)
+    try:
+        # Ground: one splitter per stream; its three outputs feed the three Foundry floors (floor 1 by a belt, the
+        # others by lifts whose tops face onto the deck). Dec 30 in game: splitter rows 4 m apart needed 2 m belts,
+        # which the game calls "too steep", and two ore splitters landed on a coal Miner.
+        B.top_turn = 90
+        gz = belts._ground(call, *frame.xy(20.0, -7.0), site["z1"])
+        rows: dict[str, list[dict[str, Any]]] = {}
+        feeds: dict[int, dict[str, dict[str, float]]] = {0: {}, 1: {}, 2: {}}
+        for kind, u in (("coal", 8.0), ("ore", 20.0)):
+            spl = B.put("Conveyor Splitter", u, -7.0, gz, (1.0, 0.0) if kind == "coal" else (-1.0, 0.0), "machines", attach=True)
+            rows[kind] = [spl]
+            if not spl:
+                probs.append(f"{kind} splitter on the ground")
+                continue
+            outs = sorted(_free(T.fresh(spl), "out"), key=lambda c: -((c["cx"] - spl["x"]) * frame.v[0] + (c["cy"] - spl["y"]) * frame.v[1]))
+            for k, side in enumerate(outs[:3]):  # toward the deck first: floor 1
+                top = site["z1"] + k * FLOOR_H + 1.0
+                if k == 0 and top - side["cz"] < 2.5:
+                    feeds[k][f"{kind}{k}"] = side
+                    continue
+                got = B.lift_up(side, top)
+                if got:
+                    feeds[k][f"{kind}{k}"] = got
+                else:
+                    probs.append(f"{kind} lift to floor {k + 1}")
+        # the floors
+        arriving: dict[str, dict[str, float]] = {}
+        leaving: dict[str, dict[str, float]] = {}
+        for k, fl in enumerate(spec):
+            arriving.update(feeds.get(k, {}))
+            if fl["groups"][0]["cls"] == "Assembler":  # Modular Frames: a box beside the Assembler, filled by hand
+                B.deck(k, NU, T.nv)  # first the floor (the box once fell through to the floor below)
+                box = B.put("Storage Container", 6.0, 24.0, site["z1"] + k * FLOOR_H, (1.0, 0.0), "boxes")
+                if box:
+                    o = (_free(T.fresh(box), "out") or [None])[0]
+                    if o:
+                        arriving["mf"] = o
+            leaving = T.floor(k, fl, arriving)
+            if k + 1 < len(spec):
+                arriving = T.up(k, leaving)
+        # ore and coal in from the Miners
+        def into(src_m: dict[str, Any], dst: dict[str, Any] | None, what: str) -> None:
+            mo = belts._port(T.fresh(src_m), "out")
+            di = (_free(T.fresh(dst), "in") or [None])[0] if dst else None
+            if not mo or not di:
+                probs.append(f"{what}: no free opening")
+                return
+            r = belts.run(call, pos(mo), pos(di), belts._facing(dst, di), belts._facing(src_m, mo))
+            if "error" in r:
+                probs.append(f"{what}: {r['error']}")
+        into(mi, (rows.get("ore") or [None])[0], "iron ore belt")
+        cm = B.put("Conveyor Merger", -3.0, -7.0, gz, (1.0, 0.0), "machines", attach=True)  # 2 coal Miners join here
+        if cm and rows.get("coal") and rows["coal"][0]:
+            mo = _free(T.fresh(cm), "out")[0]
+            B.belt(mo, _near(_free(T.fresh(rows["coal"][0]), "in"), mo))
+            for c in mc:
+                into(c, cm, "coal belt")
+        else:
+            probs.append("coal merger")
+        # the product down to a box on the ground behind the tower
+        out = leaving.get(spec[-1]["groups"][0]["out"])
+        if out:
+            R = belts.Run(call)
+            g = belts._ground(call, out["cx"], out["cy"] + 3.0, site["z1"])
+            foot = R.lift({"x": out["cx"], "y": out["cy"], "z": out["cz"]}, g + 1.0)
+            if foot:
+                bx, by = foot["x"], foot["y"] + 9.0
+                r = call("build", query="Storage Container", x=bx, y=by, z=g, yaw=90)
+                if "built" in r:
+                    box = T.fresh({"x": bx, "y": by, "z": r["at"]["z"]})
+                    i = (_free(box, "in") or [None])[0]
+                    if not (i and call("build_belt", query=belts.BELT_QUERY, from_x=foot["x"], from_y=foot["y"],
+                                       from_z=foot["z"], to_x=i["cx"], to_y=i["cy"], to_z=i["cz"], radius_m=1.0).get("built")):
+                        probs.append("belt into the product box")
+                else:
+                    probs.append("product box: " + str(r.get("reasons") or r.get("error")))
+            else:
+                probs.append("lift down: " + "; ".join(R.log[-2:]))
+    finally:
+        belts.set_tier(1)
+    probs = B.problems + probs
+    report = (f"Built a {len(spec)}-floor {product} tower at ({site['ox']:.0f}, {site['oy']:.0f}) on the Pure iron node "
+              f"({iron_n['x']:.0f}, {iron_n['y']:.0f}) and 2 coal nodes: 3 Foundries, 2 Steel Beam Constructors"
+              + (", 1 Versatile Framework Assembler (5/min); put Modular Frames in the box on the top floor" if product == "Versatile Framework" else "")
+              + ". Output goes to a box on the ground behind it.")
+    if probs:
+        report += f" {len(probs)} problems: " + "; ".join(probs[:4])
+    return {"report": report, "problems": probs, "site": site, "pieces": B.pieces}

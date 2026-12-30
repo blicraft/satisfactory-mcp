@@ -32,3 +32,33 @@ def test_efficient_order_parses():
     from sfagent.crew import EFFICIENT_RE
     assert EFFICIENT_RE.search("rusty rebuild the factories with the pure iron nodes to be more efficient")
     assert not EFFICIENT_RE.search("rusty rebuild this line")
+
+
+def test_a_full_inventory_puts_refunds_in_containers_and_retries():
+    # Steve, Dec 30: dismantle everything, put it in containers, rebuild from those (no forced, dropped refunds).
+    calls = []
+    state = {"full": True}
+
+    def call(tool, **kw):
+        calls.append((tool, kw))
+        if tool == "dismantle":
+            assert not kw.get("force")
+            return {"error": "the player's inventory has no room for the refund (9 items), so nothing was dismantled"} \
+                if state["full"] else {"dismantled": "Build_SmelterMk1_C"}
+        return {}
+
+    import sfagent.storage as storage
+    real = storage.put_away
+    storage.put_away = lambda c, keep=None, at=None: state.update(full=False) or {"report": "ok"}
+    try:
+        s = tower.Salvage(call, {"x": 0.0, "y": 0.0, "z": 0.0})
+        assert s("dismantle", x=1, y=2, z=3, name="SmelterMk1").get("dismantled")
+        assert len(s.boxes) == 1 and [t for t, _ in calls].count("dismantle") == 2
+    finally:
+        storage.put_away = real
+
+
+def test_versatile_framework_order_parses():
+    from sfagent.crew import FACTORY_RE
+    assert FACTORY_RE.search("rusty let's rebuild everything to supply 1000 versatile framework")
+    assert not FACTORY_RE.search("rusty rebuild this line")

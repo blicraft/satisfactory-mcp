@@ -40,6 +40,10 @@ An AI bot for Satisfactory that works with any LLM.
   with no rock poking up (a rock spire once ran through two floors). Pilot: copper line at (-1480, -312), works.
   The survey follows belts (connection peers, mod) and refuses a line whose box feeds anything outside it; the
   site is checked before teardown (nothing in the way; an old ground pad becomes floor 1).
+- Large rebuilds (Steve, Dec 30): "when I ask for large rebuilds like this I expect rusty to dismantle everything,
+  put it in containers and rebuild from those resources". tower.teardown wraps dismantles in `Salvage`: on "no room
+  for the refund" the inventory goes into storage containers by the old line (storage.put_away at=) and the dismantle
+  is retried; `salvage_take` takes it back before building when building costs. Never force-dismantle to drop refunds.
 - Rusty first (Dec 29): anything Steve asks for goes through Rusty in game chat. When it fails, Claude Code
   reads the chat, works out why, fixes Rusty or the mod, restarts Rusty (it runs as `sfagent crew --bot
   Rusty=... --tools simple --token-file ...`; restart it after every code change, or it keeps the old code)
@@ -79,6 +83,14 @@ An AI bot for Satisfactory that works with any LLM.
   refuses refund dismantles, so belts.Run undo now forces (half-runs were left standing and blocked later runs);
   a belt's loose end always stands on a ground pole (no raised hops), cross a belt with merger + lift; 4 machines
   need a merger row (a merger has 3 inputs); keep a kept box's out belt; removed tiles still collide until reload.
+- Rusty's tools (Dec 30, Steve: "let's build rusty the tools its asking for"): `sfagent/tools.py` place_machine,
+  connect, build_factory (+ mod set_recipe, stash, hands in --tools simple). Versatile Framework tower (factory.steel,
+  Rusty: "supply 1000 versatile framework") at (-1092..-1052, -1292..-1252) on Pure iron (-1106, -1352) + coal
+  (-1101, -1292), (-1077, -1306): 3 Foundries (one a floor), 2 Steel Beam, 1 VF Assembler; 500 Modular Frames in its
+  top-floor box (-1086, -1268, 33.5); VF to a ground box (-1072, -1240). Verified producing. Lessons: lift top_turn
+  90 faces the deck (180 faced along the hallway into the next lift); a 2 m belt between splitters is "too steep";
+  site checks must cover ground rows too; place a box only after its floor exists. The game crashed once (GPU
+  driver, not the mod) and lost 8 minutes (Steve's save-and-close never wrote).
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

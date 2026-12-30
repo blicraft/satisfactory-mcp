@@ -90,8 +90,11 @@ def test_simple_toolset_is_small_and_cheaper():
     names = {t["name"] for t in simple.tool_specs()}
     assert names == {"get_player_state", "get_resource_nodes", "build_production_line", "summarize_area", "finish",
                      "wait", "send_chat_message", "list_claims", "bot_state", "find_flat_area", "build_foundation_slab",
-                     "get_progress", "notify_player"}
-    assert len(json.dumps(simple.tool_specs())) < len(json.dumps(full.tool_specs())) / 4
+                     "get_progress", "notify_player",
+                     # Dec 30, what Rusty asked for (the pretend game has these mod tools too)
+                     "place_machine", "connect", "build_factory", "set_recipe"} | (names & {"stash", "hands"})
+    # a third, not a quarter, since Dec 30: Steve had us build the place/connect/factory tools Rusty asked for
+    assert len(json.dumps(simple.tool_specs())) < len(json.dumps(full.tool_specs())) / 3
     assert len(simple.system_prompt()) < len(full.system_prompt())
 
 

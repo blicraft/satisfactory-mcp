@@ -161,15 +161,11 @@ def teardown(call: Call, base: dict[str, Any]) -> dict[str, Any]:
     """Take the old line down, each piece by its own spot: belts, splitters/mergers, machines; boxes only if empty.
     The Miner stays on its node."""
     gone, kept, problems = 0, [], []
-    # Dec 30: a full inventory stopped every machine's dismantle ("no room for the refund"), so the old line stayed
-    # and kept the Miner's ore. With No Build Cost the refund isn't needed: force, and what doesn't fit is dropped.
-    free = bool((call("get_progress").get("gameSettings") or {}).get("noBuildCost"))
-    _d = call
-
-    def call(tool: str, **kw: Any) -> dict[str, Any]:  # noqa: F811 (dismantle with force when building is free)
-        if tool == "dismantle" and free and "Miner" not in str(kw.get("name", "")):  # never force a Miner off its node
-            kw["force"] = True
-        return _d(tool, **kw)
+    # Steve (Dec 30): "when I ask for large rebuilds like this I expect rusty to dismantle everything, put it in
+    # containers and rebuild from those resources". A full inventory refused every dismantle ("no room for the
+    # refund"); forcing threw the refund away. Now the inventory goes into containers by the old line and the
+    # dismantle is tried again; the rebuild takes from those containers (salvage_take).
+    call = Salvage(call, base["miner"])
     for b in base["belts"]:
         r = call("dismantle", x=b["x"], y=b["y"], z=b["z"], radius_m=0.6, name="ConveyorBelt")
         gone += 1 if r.get("dismantled") else 0
@@ -193,7 +189,43 @@ def teardown(call: Call, base: dict[str, Any]) -> dict[str, Any]:
             continue
         r = call("dismantle", x=b["x"], y=b["y"], z=b["z"], radius_m=1.5, name="StorageContainer")
         gone += 1 if r.get("dismantled") else 0
-    return {"removed": gone, "keptBoxes": kept, "problems": problems}
+    return {"removed": gone, "keptBoxes": kept, "problems": problems, "salvage": call.boxes}
+
+
+class Salvage:
+    """call() that, when a dismantle has no room for its refund, puts the inventory into storage containers by
+    `near` and tries again (never forced: a forced Miner removal broke its node)."""
+
+    def __init__(self, call: Call, near: dict[str, Any]) -> None:
+        self._call, self.near, self.boxes = call, near, []
+
+    def __call__(self, tool: str, **kw: Any) -> dict[str, Any]:
+        r = self._call(tool, **kw)
+        if tool == "dismantle" and "no room for the refund" in str(r.get("error", "")):
+            from .storage import put_away
+            at = {"x": self.near["x"] + 10.0, "y": self.near["y"] + 10.0, "z": self.near["z"], "yaw": 0.0}
+            p = put_away(self._call, at=at)
+            if "error" not in p:
+                self.boxes.append(at)
+                r = self._call(tool, **kw)
+        return r
+
+
+def salvage_take(call: Call, boxes: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """Before the rebuild: back into the inventory from the salvage containers, unless building is free (No Build
+    Cost), in which case they stay put for Steve."""
+    if not boxes or (call("get_progress").get("gameSettings") or {}).get("noBuildCost"):
+        return None
+    items: dict[str, int] = {}
+    for b in boxes:
+        for st in call("list_storages", near_x=b["x"], near_y=b["y"], near_z=b["z"], radius_m=25, limit=20).get("storages", []):
+            for it in st.get("items", []):
+                items[it["item"]] = items.get(it["item"], 0) + int(it["count"])
+    if not items:
+        return None
+    b = boxes[0]
+    return call("stash", take=[{"item": k, "count": v} for k, v in items.items()], near_x=b["x"], near_y=b["y"],
+                near_z=b["z"], radius_m=30)
 
 
 # ---- the tower ----
@@ -301,7 +333,8 @@ class Builder:
 
     def lift_up(self, port: dict[str, float], to_z: float) -> dict[str, float] | None:
         # top_turn 180: the top opens back over the floor (it faced out, like the bottom, and no belt could turn)
-        r = self.call("build", query=LIFT_Q, x=port["cx"], y=port["cy"], z=port["cz"], top_z=to_z, top_turn=180)
+        r = self.call("build", query=LIFT_Q, x=port["cx"], y=port["cy"], z=port["cz"], top_z=to_z,
+                      top_turn=getattr(self, "top_turn", 180))  # the steel tower needs 90: top facing onto the deck
         if not self.note("lift", r):
             return None
         self.counts["lifts"] += 1
@@ -592,6 +625,7 @@ def rebuild(call: Call, near: tuple[float, float], resume: bool = False) -> dict
         SURVEY_FILE.write_text(json.dumps(base))
         call("save_game", name="MCP before tower")
         td = teardown(call, base)
+    salvage_take(call, td.get("salvage", []))
     r = build_tower(call, base, base.get("site") or site(call, base))
     names = " -> ".join(base["chain"])
     floors = ", ".join(f"floor {k + 1}: {len(s)} {QUERY[s[0]['class']]}" for k, s in enumerate(base["stages"]))

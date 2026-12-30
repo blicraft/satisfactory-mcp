@@ -40,8 +40,9 @@ def _row(call: Call, me: dict[str, float], yaw: float, n: int) -> list[tuple[flo
     return spots if len(spots) == n else None
 
 
-def put_away(call: Call, keep: list[str] | None = None) -> dict[str, Any]:
-    """Returns {"report": text} or {"error": text}."""
+def put_away(call: Call, keep: list[str] | None = None, at: dict[str, float] | None = None) -> dict[str, Any]:
+    """Returns {"report": text} or {"error": text}. at: {x, y, z, yaw} to put the containers there instead of by
+    the player (Dec 30: a teardown's refunds go into containers by the old line, and the rebuild takes them)."""
     inv = call("get_player_inventory")
     if "error" in inv:
         return {"error": inv["error"]}
@@ -49,7 +50,7 @@ def put_away(call: Call, keep: list[str] | None = None) -> dict[str, Any]:
     if used == 0:
         return {"report": "Your inventory is already empty."}
     n = containers_needed(used)
-    st = call("get_player_state")
+    st = call("get_player_state") if at is None else {"positionMeters": at, "yawDegrees": at.get("yaw", 0.0)}
     me = st.get("positionMeters")
     if not me:
         return {"error": "I can't see where you are"}

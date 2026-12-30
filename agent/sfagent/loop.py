@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import macros, patterns as patterns_mod, slabs
+from . import macros, patterns as patterns_mod, slabs, tools as tools_mod
 from .llm import ChatModel, Reply, ToolCall
 from .mcp_client import ToolResult, ToolRouter
 
@@ -39,7 +39,7 @@ You have your own body and inventory; the game applies your reach, costs and are
 SIMPLE_TOOLS = {"get_player_state", "get_resource_nodes", "bot_state", "list_claims", "send_chat_message",
                 "build_production_line", "summarize_area", "finish", "wait", "search_knowledge",
                 "list_patterns", "build_pattern", "find_flat_area", "build_foundation_slab",
-                "get_progress", "notify_player"}
+                "get_progress", "notify_player"} | tools_mod.NAMES | tools_mod.MOD_TOOLS  # Dec 30: Rusty asked for these
 
 # The game's rules hold: tech tree, materials, power. Shared by both prompts.
 FAIR_PLAY_RULES = """Play within the game's rules: only build what is unlocked and affordable from the inventory, and only
@@ -53,6 +53,8 @@ use wire_chain for runs longer than one line. Poles and Cable cost materials too
 Build up, not out (Steve's rule): put a new line on a floor above or below the existing factory, joined by conveyor
 lifts, before spreading sideways. Go long or wide only when it is needed and makes sense (miners on their nodes,
 a site too low for another floor, a belt that must reach somewhere far).
+Large rebuilds (Steve's rule): dismantle everything first, put what comes back into storage containers (stash), and
+build the new factory from those containers.
 """
 
 SIMPLE_PROMPT = """You play Satisfactory through tools. Goal: {goal}
@@ -170,7 +172,7 @@ class Agent:
                     schema["required"] = [r for r in schema["required"] if r != field_]
                 t = {**t, "inputSchema": schema}
             specs.append(t)
-        specs += macros.MACRO_TOOLS + slabs.SLAB_TOOLS + LOCAL_TOOLS
+        specs += macros.MACRO_TOOLS + slabs.SLAB_TOOLS + tools_mod.TOOLS + LOCAL_TOOLS
         if self.patterns is not None:
             specs += patterns_mod.PATTERN_TOOLS
         if self.knowledge is not None:
@@ -254,6 +256,9 @@ class Agent:
             return ToolResult(json.dumps(r), "error" in r)
         if call.name == "build_foundation_slab":
             r = slabs.build_foundation_slab(self._game_json, self._wait, call.arguments, bot=self.bot)
+            return ToolResult(json.dumps(r), "error" in r)
+        if call.name in tools_mod.NAMES:
+            r = tools_mod.run(self._game_json, call.name, call.arguments)
             return ToolResult(json.dumps(r), "error" in r)
         if call.name == "summarize_area":
             return ToolResult(json.dumps(macros.summarize_area(self._game_json, call.arguments)), False)

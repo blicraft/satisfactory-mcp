@@ -21,7 +21,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import factory, quota, advisor, assembly, belts, extend, research, storage, tower
+from . import factory, quota, tools as tools_mod, advisor, assembly, belts, extend, research, storage, tower
 from .gamedata import RAW_RESOURCES, RECIPES
 from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there, take_down
 from .macros import build_production_line, needs_short, where
@@ -116,6 +116,7 @@ def parse_order(text: str, bot_names: list[str]) -> tuple[str | None, str] | Non
     return None
 
 
+FACTORY_RE = re.compile(r"\b(?:build|make|supply|rebuild|produce|need|want)\b.*\b(versatile framework\w*|steel beams?)\b", re.I)
 EFFICIENT_RE = re.compile(r"\bpure\b.*\b(?:efficien\w*|full|whole|max\w*)|\b(?:efficien\w*|full|max\w*)\b.*\bpure\b", re.I)
 
 
@@ -479,6 +480,15 @@ class Crew:
                                steps=[advisor.Step(f"add a machine making {target} after the line's box", "extend_line",
                                                    {"product": target, **({"near": [float(at.group(1)), float(at.group(2))]} if at else {})})]))
             return True
+        f = FACTORY_RE.search(t)
+        if f and not quota.parse(t):  # "let's rebuild everything to supply 1000 versatile framework": no model
+            product = "Versatile Framework" if f.group(1).lower().startswith("versatile") else "Steel Beam"
+            me = self._call("get_player_state").get("positionMeters") or {"x": 0, "y": 0}
+            self._assign(Order(bot, f"build a {product} factory (steel from a Pure iron node and 2 coal nodes)",
+                               m["sender"], m["id"],
+                               steps=[advisor.Step(f"a {product} tower by the nearest Pure iron node with coal beside it",
+                                                   "build_factory", {"product": product, "near_x": me["x"], "near_y": me["y"]})]))
+            return True
         if EFFICIENT_RE.search(t):  # "rebuild the factories on the pure iron nodes to be more efficient": no model
             steps, skipped = efficient_steps(self._call)
             for why in skipped:
@@ -598,6 +608,7 @@ class Crew:
                                             "elevator_cell": lambda args, c=agent._game_json: assembly.elevator_cell(c, args["product"]),
                                             "tower": lambda args, c=agent._game_json: tower.rebuild(c, tuple(args["near"])),
                                             "efficient": lambda args, c=agent._game_json: factory.efficient(c, tuple(args["near"]), args["product"]),
+                                            "build_factory": lambda args, c=agent._game_json: tools_mod.build_factory(c, args),
                                             "belt_item": lambda args, c=agent._game_json: belts.belt_item(c, args["item"], args["product"]),
                                             "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"], tuple(args["near"]) if args.get("near") else None),
                                             "walls": lambda args, c=agent._game_json: extend.walls(
