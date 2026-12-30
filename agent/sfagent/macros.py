@@ -75,7 +75,7 @@ PAD_RISE_M = 3.5  # how far a pad may sit above the miner's base
 PAD_MAX_SPREAD = 8.0  # metres of ground height along a line that a pad (at most 3.5 m up) can still even out
 
 
-def pad_cells(points: list[tuple[float, float]], node: tuple[float, float]) -> list[tuple[float, float]]:
+def pad_cells(points: list[tuple[float, float]], node: tuple[float, float] | None) -> list[tuple[float, float]]:
     """8 m world-grid foundation cells covering the points (the line, its poles), leaving the miner's node clear."""
     xs, ys = [p[0] for p in points], [p[1] for p in points]
     cells = []
@@ -84,11 +84,42 @@ def pad_cells(points: list[tuple[float, float]], node: tuple[float, float]) -> l
         gy = math.floor((min(ys) - 4) / 8) * 8
         while gy <= max(ys) + 4:
             c = (gx + 4.0, gy + 4.0)
-            if math.dist(c, node) > 14:  # the miner (about 14 m long) stands on the node itself
+            if node is None or math.dist(c, node) > 14:  # the miner (about 14 m long) stands on the node itself
                 cells.append(c)
             gy += 8
         gx += 8
     return cells
+
+
+MINER_U, MINER_V = (-7.0, 8.0), 4.0  # a Miner Mk.1's footprint along/across its line (node at u=0)
+MINER_OUT_U, MINER_OUT_DZ = 8.0, 1.0  # its output: 8 m along, 1 m above its base
+PORT_DZ = 1.1  # a machine's belt openings above the floor it stands on
+BELT_CLEAR = 0.3  # a belt's underside below its opening's centre
+
+
+def _in_cell(c: tuple[float, float], p: tuple[float, float], margin: float = 0.0) -> bool:
+    return abs(p[0] - c[0]) <= 4 + margin and abs(p[1] - c[1]) <= 4 + margin
+
+
+def pad_clear(cells: list[tuple[float, float]], at: Callable[[float, float], tuple[float, float]], pad_top: float,
+              z_out: float, u_in: float, miner: bool = True) -> list[tuple[float, float]]:
+    """Leave out the pad cells a belt would clip (Dec 30, Steve: "belts are clipping through foundations I don't want
+    any clipping with belts"): the Miner's own footprint, and the stretch of the Miner's first belt that is still below
+    the pad's top. The game lays that belt as an S-curve (flat at both openings), so it stays low near the Miner."""
+    if not miner:
+        return cells
+    pts = [at(u, v) for u in [MINER_U[0] + 0.5 * k for k in range(int((MINER_U[1] - MINER_U[0]) * 2) + 1)]
+           for v in (-MINER_V, -MINER_V / 2, 0.0, MINER_V / 2, MINER_V)]
+    z_in = pad_top + PORT_DZ
+    s = (pad_top + BELT_CLEAR - z_out) / max(z_in - z_out, 0.01)
+    if s > 0 and u_in > MINER_OUT_U:
+        lo, hi = 0.0, 1.0  # smoothstep 3t^2 - 2t^3 = s
+        for _ in range(30):
+            mid = (lo + hi) / 2
+            lo, hi = (mid, hi) if 3 * mid * mid - 2 * mid ** 3 < s else (lo, mid)
+        u_clip = MINER_OUT_U + min(hi, 1.0) * (u_in - MINER_OUT_U)
+        pts += [at(MINER_OUT_U + 0.5 * k, v) for k in range(int((u_clip - MINER_OUT_U) * 2) + 1) for v in (-1.2, 0.0, 1.2)]
+    return [c for c in cells if not any(_in_cell(c, p, -0.25) for p in pts)]  # touching an edge is fine
 
 
 def _rank(key: tuple) -> tuple:
@@ -859,19 +890,34 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
     if not lift and not follow and keys and (keys[0][3] > PAD_STEEP or keys[0][2] > PAD_SPREAD or args.get("floor") or off_level) and "Foundation (1 m)" in unlocked_all(prog):
         def pad_for(at_):
             cells = pad_cells([at_(u, v) for u in (12.0, uc + 5) for v in (min(min(r[3]) for r in rows) - 9,
-                                                                            max(max(r[3]) for r in rows) + 9)], (x0, y0))
+                                                                            max(max(r[3]) for r in rows) + 9)],
+                              (x0, y0) if feed else None)  # with a Miner, pad_clear leaves out just its footprint
             # The pad's top at the highest ground under it (a buried foundation is refused), at most 3.5 m above
             # the miner's base.
             hs = [h for h in (call("get_ground_z", x=cx_, y=cy_).get("groundZ_m") for cx_, cy_ in cells) if h is not None]
-            return cells, (min(max(z0 + 0.1, max(hs)), z0 + PAD_RISE_M) if hs else z0 + 0.1)
+            top = min(max(z0 + 0.1, max(hs)), z0 + PAD_RISE_M) if hs else z0 + 0.1
+            us0, um0 = rows[0][0], rows[0][1]
+            u_in = us0 - 1.0 if us0 is not None else um0 - 3.0  # the first piece's input
+            return pad_clear(cells, at_, top, z0 + MINER_OUT_DZ, u_in, miner=not feed), top
+
+        def shift(extra):
+            return [(None if a_ is None else a_ + extra, b_ + extra, None if c_ is None else c_ + extra, vs)
+                    for a_, b_, c_, vs in rows], uc + extra
         pad, pad_top = pad_for(at)
-        # Up onto the pad: the first belt must not climb more than a belt can, so leave it room.
+        # Up onto the pad: the first belt must not climb more than a belt can, so leave it room; and every piece but
+        # the Miner must stand on the pad (a splitter left on the ground beside it had both belts cut into the pad).
         need = (pad_top - z0) / STEEP_MAX - 5.0
-        if need > 0:
-            extra = min(12.0, need)
-            rows = [(None if a_ is None else a_ + extra, b_ + extra, None if c_ is None else c_ + extra, vs)
-                    for a_, b_, c_, vs in rows]
-            uc += extra
+        moved = 0.0
+        for _ in range(7):
+            off = [q for q, _c, px, py in plan if q not in ("Miner Mk.1", POLE_QUERY)
+                   and not any(_in_cell(c, (px, py), 0.5) for c in pad)]
+            step = min(12.0, need) if need > 0 and not moved else (4.0 if off else 0.0)
+            if step <= 0 or moved + step > 28.0:
+                if off:
+                    problems.append(f"{off[0]} isn't on the pad (its belts may clip the pad's edge)")
+                break
+            rows, uc = shift(step)
+            moved += step
             L = lay_out(yaws[0])
             yaw, at, plan, (cx, cy), pole_spots = L["yaw"], L["at"], L["plan"], L["center"], L["pole_spots"]
             grid, max_m, run_poles, cable = L["grid"], L["max_m"], L["run_poles"], L["cable"]

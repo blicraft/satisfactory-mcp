@@ -111,6 +111,12 @@ An AI bot for Satisfactory that works with any LLM.
   looping over the middle one. macros.side_ports now matches a whole row to ports by side. scripts/fix_crossed.py
   re-belts crossed side belts in the newest 4 lines (fixed 4 mergers: rod, wire, 2 plate). See the game: scripts/
   playtest.py screenshot() captures the game window. devcycle/.tokpath is a /c/... path: turn it into C:/ for Rusty.
+- No belt clipping (Dec 30, Steve: "I don't want any clipping with belts"; "feel free to use lifts to adjust for
+  height"): pad_cells skipped every cell within 14 m of the node, so a splitter 13 m out stood on the sand and its belts
+  cut the pad edge. macros.pad_clear now leaves out only the Miner's footprint and the low stretch of its first belt
+  (an S-curve, flat at both openings), and the rows move 4 m at a time until every piece stands on the pad.
+  scripts/belt_clips.py checks the newest lines (tile top = tile z + 0.5). Fixed in game: plate splitter moved onto
+  the pad at (-1667.3, -282.6). Rod and wire lines checked clean.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 
