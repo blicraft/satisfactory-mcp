@@ -49,6 +49,14 @@ An AI bot for Satisfactory that works with any LLM.
   No Power and No Build Cost on (Steve turned them on Dec 29 night).
 - Goal (Dec 29 night): taller, more efficient lines, ending in a Smart Plating line feeding the Space Elevator
   (Space Elevator at (-1785, -457); its belt inputs at y -437 and -477, x -1773..-1767).
+- Smart Plating tower (Dec 29 night, `sfagent/factory.py`, spec SMART_PLATING): at (-1860..-1820, -328..-280),
+  floors z -4.5 / 7.5 / 19.5 / 31.5 / 43.5: 2 smelters; 2 rod (ingots pass on); 2 screw (separate outputs) + plate
+  (rods pass on); RIP + Rotor assemblers; Smart Plating. Ore: splitter on the Pure Miner (-1704, -283) belt at
+  (-1705, -264) -> landing merger (-1847, -323) on floor 1. Out: 56 m lift at (-1822, -330.5) -> Space Elevator
+  south input (-1773, -477). Temporary Smart Plating cell by the north input (-1758, -413) on a small pad.
+  Lessons: a ground probe hits instance-drawn mergers/splitters (lift foot landed at 35 m; probe off to the side);
+  a 1-4 m shore step needs a short lift (LIFT_MIN_M now 2); Mk.1 lift went 56 m fine; wire a splitter row even
+  before its input exists.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 
