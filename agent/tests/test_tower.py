@@ -62,3 +62,10 @@ def test_versatile_framework_order_parses():
     from sfagent.crew import FACTORY_RE
     assert FACTORY_RE.search("rusty let's rebuild everything to supply 1000 versatile framework")
     assert not FACTORY_RE.search("rusty rebuild this line")
+
+
+def test_vf_aw_tower_floors():
+    from sfagent import factory
+    spec = factory.steel_spec(factory.VF_AW)
+    assert [f["groups"][0]["product"] for f in spec] == ["Steel Ingot"] * 3 + ["Steel Beam", "Versatile Framework",
+                                                                                 "Stator", "Automated Wiring"]

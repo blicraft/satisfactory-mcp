@@ -360,7 +360,7 @@ STEEL_SLOTS_AW = {0: [38.0], 1: [34.0], 2: [30.0], 3: [26.0, 22.0], 4: [18.0, 14
 
 def steel_spec(product: str) -> list[dict[str, Any]]:
     if product == VF_AW:  # Dec 30, Phase 2: 1000 Versatile Framework and 100 Automated Wiring from one tower
-        spec = steel_spec("Steel Ingot")
+        spec = steel_spec("Steel Ingot")[:3]  # just the Foundries (Dec 30: the 2-Beam floor took all the steel)
         spec.append({"groups": [{"cls": "Constructor", "product": "Steel Beam", "n": 1, "in": ["steel"], "out": "beam",
                                  "pass": "steel2"}]})
         spec.append({"groups": [{"cls": "Assembler", "product": "Versatile Framework", "n": 1, "in": ["beam", "mf"], "out": "vf"},
@@ -402,9 +402,17 @@ def steel(call: Call, near: tuple[float, float], product: str = "Versatile Frame
     iron = sorted((n for n in nodes if "Iron" in str(n["resource"]) and n["purity"] == "Pure"),
                   key=lambda n: math.dist((n["x"], n["y"]), near))
     best = None
-    for i in iron[:8]:
-        near_c = sorted((n for n in nodes if "Coal" in str(n["resource"]) and math.dist((n["x"], n["y"]), (i["x"], i["y"])) < 220),
+    # Dec 30: no Pure iron had coal within 220 m near the HUB; Pure coal 390 m from a Pure iron node is fine with one
+    # long Mk.2 belt for the ore (the tower stands by the coal). Nearest pair first.
+    pairs = []
+    for i in iron[:10]:
+        if call("get_machine_status", near_x=i["x"], near_y=i["y"], near_z=i["z"], radius_m=4, limit=1).get("machines"):
+            continue
+        near_c = sorted((n for n in nodes if "Coal" in str(n["resource"]) and math.dist((n["x"], n["y"]), (i["x"], i["y"])) < 450),
                         key=lambda n: math.dist((n["x"], n["y"]), (i["x"], i["y"])))
+        pairs.append((i, near_c))
+    pairs.sort(key=lambda p: math.dist((p[0]["x"], p[0]["y"]), (p[1][0]["x"], p[1][0]["y"])) if p[1] else 1e9)
+    for i, near_c in pairs:
         coal, rate = [], 0  # 120 coal/min to match the Pure iron: one Pure node, or two Normal ones (a Mk.1 Miner)
         for c in near_c:
             if rate >= 120 or len(coal) == 2:
@@ -418,15 +426,15 @@ def steel(call: Call, near: tuple[float, float], product: str = "Versatile Frame
             best = (i, coal)
             break
     if not best:
-        return {"error": "no free Pure iron node with 120 coal/min (one Pure or two Normal coal nodes) within 220 m"}
+        return {"error": "no free Pure iron node with 120 coal/min (one Pure or two Normal coal nodes) within 450 m"}
     iron_n, coal_n = best
     probs: list[str] = []
     mi = _miner_on(call, iron_n)
     mc = [_miner_on(call, c) for c in coal_n]
     if not mi or not all(mc):
         return {"error": "the game wouldn't take a Miner on the iron or coal nodes"}
-    cx = (iron_n["x"] + sum(c["x"] for c in coal_n)) / (1 + len(coal_n))
-    cy = (iron_n["y"] + sum(c["y"] for c in coal_n)) / (1 + len(coal_n))
+    cx = sum(c["x"] for c in coal_n) / len(coal_n)  # by the coal: the iron comes on one long belt
+    cy = sum(c["y"] for c in coal_n) / len(coal_n)
     site = find_site(call, (cx, cy), floors=len(spec), nv=5) or find_site(call, (cx, cy), floors=len(spec), nv=5, max_r=320)
     if not site:
         return {"error": "no clear, level patch for the tower within 300 m of the nodes"}
@@ -472,7 +480,7 @@ def steel(call: Call, near: tuple[float, float], product: str = "Versatile Frame
             if boxes:  # inputs filled by hand (Modular Frames, wire, cable): a box beside the Assembler
                 B.deck(k, NU, T.nv)  # first the floor (the box once fell through to the floor below)
             for name, (bu, bv) in boxes.items():
-                box = B.put("Storage Container", bu, bv, site["z1"] + k * FLOOR_H, (1.0, 0.0), "boxes")
+                box = B.put("Storage Container", bu, bv, site["z1"] + k * FLOOR_H, (0.0, 1.0), "boxes")  # out faces +v (east was too tight a turn)
                 if box:
                     in_boxes[name] = box
                     o = (_free(T.fresh(box), "out") or [None])[0]

@@ -99,6 +99,13 @@ An AI bot for Satisfactory that works with any LLM.
   hidden items; walls/foundations go by lightweight_remove only. Builds 3 km from the player fail ("surface too
   uneven" on every node): the terrain isn't loaded there; the second steel tower (VF + Automated Wiring, spec
   factory.VF_AW) waits for Steve to be near the Pure iron (1162, -156) + Pure coal (1227, -270).
+- Tower 2 (Dec 30, Steve picked "feed ore from the depot"): VF + Automated Wiring at (-1116, -500) on the 163 m plateau
+  by Pure coal (-1136, -504). The iron belt from Pure iron (-1525, -458) can't climb the 116 m cliff (ledge at 46 m),
+  so 2 ore boxes at (-1086/-1074, -507) feed it (~4,300 ore from the depot). Input boxes at (-1110, -476): z223.5 MF
+  (150), z235.5 wire (1000), z247.5 cable (2400). Fixed in place: the extra 2-Beam floor (removed), pass U-turns via
+  poles, boxes rebuilt with out facing +v. Lessons: Steve's typo "framwork" (FACTORY_RE now "versatile fra\w*");
+  a hand-mining rock on a node: mine it with hands; check get_game_info worldTimeSeconds before debugging "nothing
+  moves" (the game was paused in a menu).
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

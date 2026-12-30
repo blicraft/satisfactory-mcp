@@ -117,7 +117,7 @@ def parse_order(text: str, bot_names: list[str]) -> tuple[str | None, str] | Non
 
 
 CLEAR_RE = re.compile(r"\b(?:dismantle|tear down|take down|clear)\b.*\b(?:everything|the (?:whole )?map|all of it)\b", re.I)
-FACTORY_RE = re.compile(r"\b(?:build|make|supply|rebuild|produce|need|want)\b.*\b(versatile framework\w*|steel beams?)\b", re.I)
+FACTORY_RE = re.compile(r"\b(?:build|make|supply|rebuild|produce|need|want)\b.*\b(versatile fra\w*|steel beams?|automated wiring)\b", re.I)
 EFFICIENT_RE = re.compile(r"\bpure\b.*\b(?:efficien\w*|full|whole|max\w*)|\b(?:efficien\w*|full|max\w*)\b.*\bpure\b", re.I)
 
 
@@ -490,7 +490,9 @@ class Crew:
             return True
         f = FACTORY_RE.search(t)
         if f and not quota.parse(t):  # "let's rebuild everything to supply 1000 versatile framework": no model
-            product = "Versatile Framework" if f.group(1).lower().startswith("versatile") else "Steel Beam"
+            g1 = f.group(1).lower()  # "framwork" (Steve's typo, Dec 30) still means Versatile Framework
+            product = ("Versatile Framework + Automated Wiring" if g1.startswith(("versatile", "automated"))
+                       else "Steel Beam")
             me = self._call("get_player_state").get("positionMeters") or {"x": 0, "y": 0}
             self._assign(Order(bot, f"build a {product} factory (steel from a Pure iron node and 2 coal nodes)",
                                m["sender"], m["id"],
