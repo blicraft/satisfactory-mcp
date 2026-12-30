@@ -2313,6 +2313,14 @@ namespace
 				return;
 			}
 			const FString Cls = Target->GetClass()->GetName();
+			// Dec 30: Dismantle on a lightweight-instanced buildable (foundations, walls: the actor is only a
+			// temporary or a template) hit an assertion in AFGBuildable::Dismantle and crashed the game.
+			// Those go through lightweight_remove instead.
+			if (Target->GetIsLightweightTemporary() || Target->ManagedByLightweightBuildableSubsystem())
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"%s is a lightweight (instanced) buildable: use lightweight_remove\",\"class\":\"%s\"}"), *Cls, *Cls);
+				return;
+			}
 			if (!bApply)
 			{
 				Result = FString::Printf(TEXT("{\"target\":\"%s\",\"distance_m\":%.1f,\"apply\":false}"), *Cls, FMath::Sqrt(BestDist) / 100.0);

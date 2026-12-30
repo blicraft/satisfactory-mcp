@@ -21,7 +21,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import factory, quota, tools as tools_mod, advisor, assembly, belts, extend, research, storage, tower
+from . import clear, factory, quota, tools as tools_mod, advisor, assembly, belts, extend, research, storage, tower
 from .gamedata import RAW_RESOURCES, RECIPES
 from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there, take_down
 from .macros import build_production_line, needs_short, where
@@ -116,6 +116,7 @@ def parse_order(text: str, bot_names: list[str]) -> tuple[str | None, str] | Non
     return None
 
 
+CLEAR_RE = re.compile(r"\b(?:dismantle|tear down|take down|clear)\b.*\b(?:everything|the (?:whole )?map|all of it)\b", re.I)
 FACTORY_RE = re.compile(r"\b(?:build|make|supply|rebuild|produce|need|want)\b.*\b(versatile framework\w*|steel beams?)\b", re.I)
 EFFICIENT_RE = re.compile(r"\bpure\b.*\b(?:efficien\w*|full|whole|max\w*)|\b(?:efficien\w*|full|max\w*)\b.*\bpure\b", re.I)
 
@@ -480,6 +481,13 @@ class Crew:
                                steps=[advisor.Step(f"add a machine making {target} after the line's box", "extend_line",
                                                    {"product": target, **({"near": [float(at.group(1)), float(at.group(2))]} if at else {})})]))
             return True
+        if CLEAR_RE.search(t):  # "dismantle everything": a big step; the plan waits for "do it" (never blind)
+            me = self._call("get_player_state").get("positionMeters") or {"x": 0, "y": 0, "z": 0}
+            step = advisor.Step("take every building down into storage containers by you (the HUB and Space "
+                                "Elevator stay)", "clear_map", {"keep": [], "depot": me})
+            self.pending[bot] = advisor.Plan("clearing the map", steps=[step])
+            self.say(bot, f"1) {step.text}. I save first. Say \"{bot}, do it\" or \"{bot}, no\".")
+            return True
         f = FACTORY_RE.search(t)
         if f and not quota.parse(t):  # "let's rebuild everything to supply 1000 versatile framework": no model
             product = "Versatile Framework" if f.group(1).lower().startswith("versatile") else "Steel Beam"
@@ -609,6 +617,7 @@ class Crew:
                                             "tower": lambda args, c=agent._game_json: tower.rebuild(c, tuple(args["near"])),
                                             "efficient": lambda args, c=agent._game_json: factory.efficient(c, tuple(args["near"]), args["product"]),
                                             "build_factory": lambda args, c=agent._game_json: tools_mod.build_factory(c, args),
+                                            "clear_map": lambda args, c=agent._game_json: clear.clear_map(c, [tuple(b) for b in args.get("keep", [])], args["depot"]),
                                             "belt_item": lambda args, c=agent._game_json: belts.belt_item(c, args["item"], args["product"]),
                                             "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"], tuple(args["near"]) if args.get("near") else None),
                                             "walls": lambda args, c=agent._game_json: extend.walls(

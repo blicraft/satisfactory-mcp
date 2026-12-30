@@ -36,7 +36,8 @@ TOOLS = [
      "description": ("Build a whole multi-floor factory for a product that needs several inputs, on its own clear "
                      "site near its ore, with belts from the miners: 'Versatile Framework' (Pure iron + 2 coal "
                      "nodes -> 3 Foundries -> 2 Steel Beam -> 1 Assembler, 5/min; Modular Frames go into its input "
-                     "box), 'Steel Beam' (same without the last floor), 'Iron Rod' or 'Iron Plate' (a Pure iron node "
+                     "box), 'Automated Wiring' (the same tower plus Steel Pipe, Stator and Automated Wiring; wire and cable go "
+                     "into its boxes), 'Steel Beam' (same without the last floor), 'Iron Rod' or 'Iron Plate' (a Pure iron node "
                      "at full rate). near_x/near_y: where to look for the nodes (default: the player)."),
      "inputSchema": {"type": "object", "properties": {
          "product": {"type": "string"}, "near_x": {"type": "number"}, "near_y": {"type": "number"}},
@@ -117,6 +118,8 @@ def build_factory(call: Call, args: dict[str, Any]) -> dict[str, Any]:
     product = str(args.get("product", "")).strip().title()
     me = (call("get_player_state").get("positionMeters") or {"x": 0, "y": 0})
     near = (float(args.get("near_x", me["x"])), float(args.get("near_y", me["y"])))
+    if "Automated Wiring" in product or "Wiring" in product:
+        return factory.steel(call, near, factory.VF_AW)
     if product in ("Versatile Framework", "Steel Beam"):
         return factory.steel(call, near, product)
     if product in factory.EFFICIENT:

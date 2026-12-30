@@ -91,6 +91,14 @@ An AI bot for Satisfactory that works with any LLM.
   90 faces the deck (180 faced along the hallway into the next lift); a 2 m belt between splitters is "too steep";
   site checks must cover ground rows too; place a box only after its floor exists. The game crashed once (GPU
   driver, not the mod) and lost 8 minutes (Steve's save-and-close never wrote).
+- Map cleared (Dec 30, Steve: "everything means everything"; kept HUB, Space Elevator, VF tower): `sfagent/clear.py`
+  clear_map took 786 pieces + 1218 tiles into 43 containers at (-1125, -1250) by the VF tower (52k screws, 30k wire,
+  27k concrete, 22k plates, 20k rods, 1256 Modular Frames...). Save "MCP cleared" (reloaded, no phantom floors).
+  CRASH lesson: list_buildables shows hidden lightweight templates at (0, 0, -1000); the mod's dismantle on one hit an
+  assertion in AFGBuildable::Dismantle and crashed the game. The mod now refuses lightweight-managed buildables; skip
+  hidden items; walls/foundations go by lightweight_remove only. Builds 3 km from the player fail ("surface too
+  uneven" on every node): the terrain isn't loaded there; the second steel tower (VF + Automated Wiring, spec
+  factory.VF_AW) waits for Steve to be near the Pure iron (1162, -156) + Pure coal (1227, -270).
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 
