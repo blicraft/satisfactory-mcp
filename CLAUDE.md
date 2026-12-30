@@ -44,6 +44,11 @@ An AI bot for Satisfactory that works with any LLM.
   reads the chat, works out why, fixes Rusty or the mod, restarts Rusty (it runs as `sfagent crew --bot
   Rusty=... --tools simple --token-file ...`; restart it after every code change, or it keeps the old code)
   and has Rusty try again, until it works. Repair damage first (a save from just before is cleanest; ask).
+- Full authority over the save (Steve, Dec 29 night): everything on the map, his own builds included, may be
+  deleted, moved and rebuilt to be as efficient as possible. Still save before each big change. The game has
+  No Power and No Build Cost on (Steve turned them on Dec 29 night).
+- Goal (Dec 29 night): taller, more efficient lines, ending in a Smart Plating line feeding the Space Elevator
+  (Space Elevator at (-1785, -457); its belt inputs at y -437 and -477, x -1773..-1767).
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

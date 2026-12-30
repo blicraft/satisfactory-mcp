@@ -438,6 +438,12 @@ class Crew:
                                steps=[advisor.Step(f"add a machine making {target} after the line's box", "extend_line",
                                                    {"product": target, **({"near": [float(at.group(1)), float(at.group(2))]} if at else {})})]))
             return True
+        if assembly.ELEVATOR_RE.search(t):  # "make smart plating for the space elevator": a cell feeding it, no model
+            part = "Smart Plating"
+            self._assign(Order(bot, f"build an Assembler making {part} beside the Space Elevator", m["sender"], m["id"],
+                               steps=[advisor.Step(f"an Assembler making {part}, its output belted into the Space Elevator",
+                                                   "elevator_cell", {"product": part})]))
+            return True
         if tower.REBUILD_RE.search(t):  # "rebuild this base vertical": the ore line nearest the player, no model
             me = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
             self._assign(Order(bot, "rebuild the ore line by you as a tower (smelters on floor 1, a hallway on each floor)",
@@ -529,6 +535,7 @@ class Crew:
                                             "build_line": self._line_job(w.name, agent._wait, agent._game_json),
                                             "put_away": lambda args, c=agent._game_json: storage.put_away(c, args.get("keep")),
                                             "assembler_cell": lambda args, c=agent._game_json: assembly.build_cell(c, args["product"]),
+                                            "elevator_cell": lambda args, c=agent._game_json: assembly.elevator_cell(c, args["product"]),
                                             "tower": lambda args, c=agent._game_json: tower.rebuild(c, tuple(args["near"])),
                                             "belt_item": lambda args, c=agent._game_json: belts.belt_item(c, args["item"], args["product"]),
                                             "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"], tuple(args["near"]) if args.get("near") else None),

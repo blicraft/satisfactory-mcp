@@ -51,16 +51,20 @@ def _status(call: Call, x: float, y: float, z: float, r: float = 4.0) -> list[di
     return call("get_machine_status", near_x=x, near_y=y, near_z=z, radius_m=r, limit=20).get("machines", [])
 
 
-def build_cell(call: Call, product: str) -> dict[str, Any]:
-    """Returns {"report": text} or {"error": text}."""
+def build_cell(call: Call, product: str, at: tuple[float, float, float] | None = None) -> dict[str, Any]:
+    """Returns {"report": text} or {"error": text}. at: (x, y, facing) to build there instead of by the player."""
     if product not in ASSEMBLER:
         return {"error": f"I don't know an Assembler recipe for {product}"}
     ins, out_rate = ASSEMBLER[product]
-    st = call("get_player_state")
-    me = st.get("positionMeters")
-    if not me:
-        return {"error": "I can't see where you are"}
-    facing = float(st.get("yawDegrees", 0.0))
+    if at:
+        me, facing = {"x": at[0] - math.cos(math.radians(at[2])) * (FIRST_M + 6),
+                      "y": at[1] - math.sin(math.radians(at[2])) * (FIRST_M + 6)}, at[2]
+    else:
+        st = call("get_player_state")
+        me = st.get("positionMeters")
+        if not me:
+            return {"error": "I can't see where you are"}
+        facing = float(st.get("yawDegrees", 0.0))
     # 1. The Assembler, a little in front of the player (the first spot the game accepts).
     spot = None
     for turn in (0, 45, -45, 90, -90, 135, -135, 180):
@@ -109,10 +113,14 @@ def build_cell(call: Call, product: str) -> dict[str, Any]:
         # An input box's output points at the Assembler; the output box's input does.
         yaw = _yaw_facing(-dx, -dy) if c is not out_port else _yaw_facing(dx, dy)
         r, bx, by, g = {"error": "no spot"}, 0.0, 0.0, 0.0
-        for out_m in (BOX_OUT_M, BOX_OUT_M + 6, BOX_OUT_M + 12):  # further out if something's in the way
+        for out_m in (BOX_OUT_M, BOX_OUT_M + 6, BOX_OUT_M + 12, BOX_OUT_M + 18):  # further out if in the way
             bx = c["cx"] + dx * out_m - dy * side
             by = c["cy"] + dy * out_m + dx * side
             g = call("get_ground_z", x=bx, y=by).get("groundZ_m", c["cz"] - 1)
+            # A box's port is ~1 m over its floor; a belt 5 m long over a 1.7 m rise was "too steep" (by the
+            # Space Elevator): further out until the belt is gentle enough.
+            if abs(g + 1.0 - c["cz"]) > 0.2 * (out_m - 4.0) and out_m < BOX_OUT_M + 18:
+                continue
             if call("build", query="Storage Container", x=bx, y=by, z=g, yaw=yaw, dry_run=True).get("valid"):
                 r = call("build", query="Storage Container", x=bx, y=by, z=g, yaw=yaw)
                 break
@@ -153,4 +161,42 @@ def build_cell(call: Call, product: str) -> dict[str, Any]:
             + (", ".join(f"{n} {i}" for i, n in filled.items()) or "nothing") + ".")
     if problems:
         text += " Problems: " + "; ".join(problems[:3]) + "."
-    return {"report": text, "problems": problems, "filled": filled}
+    return {"report": text, "problems": problems, "filled": filled, "assembler": a,
+            "outBox": next((b for kind, b in boxes if kind == "out"), None)}
+
+
+ELEVATOR_RE = re.compile(r"\b(smart plat\w*|versatile framework\w*|automated wiring|modular engines?|adaptive control units?)\b"
+                         r".*\belevator\b|\belevator\b.*\b(smart plat\w*)", re.I)
+
+
+def elevator_cell(call: Call, product: str) -> dict[str, Any]:
+    """'make smart plating for the space elevator': an Assembler cell beside the Space Elevator, its output box
+    belted into a free Elevator input, its input boxes filled from the player's storage."""
+    found = call("find_buildables", name="SpaceElevator", near_x=0, near_y=0, near_z=0, radius_m=100000, limit=1)
+    el = (found.get("items") or [None])[0]
+    if not el:
+        return {"error": "there's no Space Elevator built yet"}
+    ms = call("get_machine_status", near_x=el["x"], near_y=el["y"], near_z=el["z"], radius_m=3, limit=2,
+              **{"class": "Elevator"}).get("machines", [])
+    ins = [c for m in ms for c in m.get("connections", []) if c["dir"] == "in" and not c.get("connected")]
+    if not ins:
+        return {"error": "the Space Elevator has no free belt input"}
+    best = None
+    for port in ins:  # the input face nearest the base first; the cell stands 28 m out from it
+        dx, dy = port["cx"] - el["x"], port["cy"] - el["y"]
+        n = math.hypot(dx, dy) or 1.0
+        spot = (port["cx"] + dx / n * 28.0, port["cy"] + dy / n * 28.0, math.degrees(math.atan2(-dy, -dx)))
+        r = build_cell(call, product, at=spot)
+        if "error" not in r:
+            best = (port, r)
+            break
+    if not best:
+        return {"error": "I couldn't find room for the Assembler beside the Space Elevator"}
+    port, r = best
+    box = r.get("outBox")
+    o = next((c for c in (box or {}).get("connections", []) if c["dir"] == "out"), None)
+    b = call("build_belt", from_x=o["cx"], from_y=o["cy"], from_z=o["cz"], to_x=port["cx"], to_y=port["cy"],
+             to_z=port["cz"], radius_m=1.5) if o else {"error": "no output box"}
+    note = (" Its output box is belted into the Space Elevator." if "built" in b
+            else f" The belt into the Space Elevator failed: {b.get('reasons') or b.get('error')}.")
+    return {**r, "report": r["report"] + note}

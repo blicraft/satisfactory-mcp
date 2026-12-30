@@ -205,7 +205,7 @@ class Run:
                 top = after + 1.0 if down else after + 1.5
                 dry = self.call("build", query=LIFT_QUERY, x=e["x"], y=e["y"], z=e["z"], top_z=top, dry_run=True)
                 g = _ground(self.call, dry["at"]["x"], dry["at"]["y"], before) if dry.get("valid") else None
-                if g is None or (down and g > before - 4.0) or (not down and g > before + 2.0):
+                if g is None or (down and g > before - 0.6 * (before - after)) or (not down and g > before + 2.0):
                     self.back_to(n)
                     continue
                 if down:
@@ -316,7 +316,8 @@ class _Stuck(Exception):
 STEP_M = 2.0  # 4 m missed belts: a merger then spliced itself into the Rotor's screw belt (Dec 29)
 PLAN_HOP_M = 36.0
 BELT_SLOPE = 0.5  # rise per metre a hop may take (the game refuses belts much steeper: "too steep")
-LIFT_MIN_M = 4.0  # a step bigger than this between neighbouring cells is a cliff: a lift there
+LIFT_MIN_M = 2.0  # a step bigger than this between neighbouring cells is a cliff: a lift there (4 m left a
+# 2-4 m shore step by the Space Elevator with no way across: too steep for a belt, too low for a lift)
 LIFT_COST_M = 40.0
 STAND_M = 0.7  # top this far above the floor: something stands there
 
