@@ -538,3 +538,105 @@ def steel(call: Call, near: tuple[float, float], product: str = "Versatile Frame
         report += f" {len(probs)} problems: " + "; ".join(probs[:4])
     return {"report": report, "problems": probs, "site": site, "pieces": B.pieces,
             "inputBoxes": {k: {"x": b["x"], "y": b["y"], "z": b["z"]} for k, b in in_boxes.items()}}
+
+
+# ---- Dec 30: Steve: "I asked rusty to make a reinforced iron plate line and I just got a plate line instead" ----
+# A Pure iron node (120 ore/min) -> 4 Smelters -> 2 rod Constructors (30 rods; spare ingots pass on) -> 4 screw
+# Constructors (120 screws, two streams) -> 4 plate Constructors (90 ingots -> 60 plates, two streams) -> 2 RIP
+# Assemblers (30 plates + 60 screws each -> 5/min) = 10 Reinforced Iron Plate/min. Rates from the game's recipes.
+RIP = "Reinforced Iron Plate"
+FRESH = {
+    RIP: [
+        {"groups": [{"cls": "Smelter", "product": "Iron Ingot", "n": 4, "in": ["ore"], "out": "ingot"}]},
+        {"groups": [{"cls": "Constructor", "product": "Iron Rod", "n": 2, "in": ["ingot"], "out": "rod", "pass": "ingot2"}]},
+        {"groups": [{"cls": "Constructor", "product": "Screw", "n": 4, "in": ["rod"],
+                     "out": ["screwA", "screwA", "screwB", "screwB"]}], "carry": ["ingot2"]},
+        {"groups": [{"cls": "Constructor", "product": "Iron Plate", "n": 4, "in": ["ingot2"],
+                     "out": ["plateA", "plateA", "plateB", "plateB"]}], "carry": ["screwA", "screwB"]},
+        {"groups": [{"cls": "Assembler", "product": RIP, "n": 1, "in": ["plateA", "screwA"], "out": "rip"},
+                    {"cls": "Assembler", "product": RIP, "n": 1, "in": ["plateB", "screwB"], "out": "rip"}]},
+    ],
+}
+RATE = {RIP: 10}
+
+
+def fresh(call: Call, near: tuple[float, float], product: str) -> dict[str, Any]:
+    """A whole tower for a product made from iron ore alone, on the nearest free iron node (Pure first): Miner, a
+    clear site beside it, floors, the ore belted in, the product down a lift into a box on the ground."""
+    spec = FRESH[product]
+    nodes = [n for n in call("get_resource_nodes", limit=1000).get("nodes", []) if n.get("kind") != "deposit"
+             and "Iron" in str(n["resource"])]
+    nodes.sort(key=lambda n: (n["purity"] != "Pure", math.dist((n["x"], n["y"]), near)))
+    node = next((n for n in nodes[:30] if math.dist((n["x"], n["y"]), near) < 800 and not call(
+        "get_machine_status", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4, limit=1).get("machines")), None)
+    if not node:
+        return {"error": "no free iron node within 800 m of you"}
+    miner = _miner_on(call, node)
+    if not miner:
+        return {"error": f"the game wouldn't take a Miner on the iron node at ({node['x']:.0f}, {node['y']:.0f})"}
+    site = (find_site(call, (node["x"], node["y"]), floors=len(spec), nv=NV_EFFICIENT)
+            or find_site(call, (node["x"], node["y"]), floors=len(spec), nv=NV_EFFICIENT, max_r=320))
+    if not site:
+        return {"error": "no clear, level 48 x 64 m patch within 300 m of the node"}
+    call("save_game", name=f"MCP before {product.lower()} tower")
+    probs: list[str] = []
+    belts.set_tier(2)
+    try:
+        frame = Frame(site["ox"], site["oy"], (1.0, 0.0), (0.0, 1.0))
+        r = build(call, spec, frame, site["z1"], {}, nv=NV_EFFICIENT)
+        T: Tower = r.pop("tower")
+        probs += r["problems"]
+        pos = lambda c: {"x": c["cx"], "y": c["cy"], "z": c["cz"]}
+        # ore in: Miner -> landing merger in the hallway -> floor 1's first splitter (as in efficient())
+        mo = belts._port(T.fresh(miner), "out")
+        f1 = [m for m in T.B.pieces if m[0] == "machines" and "Splitter" in m[1]]
+        spl0 = T.fresh({"x": f1[0][2]["x"], "y": f1[0][2]["y"], "z": f1[0][2]["z"]}) if f1 else None
+        si = (_free(spl0, "in") or [None])[0] if spl0 else None
+        if mo and si:
+            lu = (si["cx"] - frame.ox) * frame.u[0] + (si["cy"] - frame.oy) * frame.u[1]
+            land = T.B.put("Conveyor Merger", lu, 4.0, site["z1"], (0.0, 1.0), "machines", attach=True)
+            if land:
+                land = T.fresh(land)
+                lo = belts._port(land, "out")
+                if lo and T.B.belt(lo, si):
+                    back = min(_free(T.fresh(land), "in"), key=lambda c: (c["cy"] - land["y"]) * frame.v[1]
+                               + (c["cx"] - land["x"]) * frame.v[0])
+                    spl0, si = land, back
+            o = belts.run(call, pos(mo), pos(si), belts._facing(spl0, si), belts._facing(miner, mo))
+            if "error" in o:
+                probs.append("ore belt: " + o["error"])
+        else:
+            probs.append("ore belt: no free Miner output or floor 1 splitter")
+        # product out: the top floor's merger -> a lift down -> a box on the ground
+        out = r["leaving"].get(spec[-1]["groups"][0]["out"])
+        box_at = None
+        if out:
+            R = belts.Run(call)
+            g = belts._ground(call, out["cx"], out["cy"] - 3.0, site["z1"])
+            foot = R.lift({"x": out["cx"], "y": out["cy"], "z": out["cz"]}, g + 1.0)
+            if not foot:
+                probs.append("lift down: " + "; ".join(R.log[-2:]))
+            else:
+                bx, by = foot["x"], foot["y"] - 9.0
+                b = call("build", query="Storage Container", x=bx, y=by, z=g, yaw=180)
+                if "built" in b:
+                    box = T.fresh({"x": bx, "y": by, "z": b["at"]["z"]})
+                    i = (_free(box, "in") or [None])[0]
+                    if i and "error" not in belts.run(call, foot, pos(i), belts._facing(box, i), (0.0, -1.0)):
+                        box_at = box
+                    else:
+                        probs.append("belt into the product box")
+                else:
+                    probs.append("product box: " + str(b.get("reasons") or b.get("error")))
+        else:
+            probs.append("the top floor made nothing to send")
+    finally:
+        belts.set_tier(1)
+    n = sum(g["n"] for fl in spec for g in fl["groups"])
+    rate = RATE.get(product, 0) * (1 if node["purity"] == "Pure" else 0.5)
+    report = (f"Built a {len(spec)}-floor {product} tower at ({site['ox']:.0f}, {site['oy']:.0f}) on the {node['purity']} "
+              f"iron node at ({node['x']:.0f}, {node['y']:.0f}): {n} machines, about {rate:g}/min")
+    report += (f", into the box at ({box_at['x']:.0f}, {box_at['y']:.0f})." if box_at else ".")
+    if probs:
+        report += f" {len(probs)} problems: " + "; ".join(probs[:4])
+    return {"report": report, "problems": probs, "pieces": r["pieces"], "site": site}

@@ -117,7 +117,10 @@ def parse_order(text: str, bot_names: list[str]) -> tuple[str | None, str] | Non
 
 
 CLEAR_RE = re.compile(r"\b(?:dismantle|tear down|take down|clear)\b.*\b(?:everything|the (?:whole )?map|all of it)\b", re.I)
-FACTORY_RE = re.compile(r"\b(?:build|make|supply|rebuild|produce|need|want)\b.*\b(versatile fra\w*|steel beams?|automated wiring)\b", re.I)
+FACTORY_RE = re.compile(r"\b(?:build|make|supply|rebuild|produce|need|want)\b.*\b(versatile fra\w*|steel beams?|automated wiring|"
+                        r"reinforced (?:iron )?plat\w*|rips?)\b", re.I)
+# "I need 200 reinforced iron plates in my inventory" fetches from storage; "build reinforced plates here" is a cell
+NOT_FACTORY_RE = re.compile(r"\b(?:inventory|pockets?|storage|containers?|boxes|here)\b|\b(?:collect|fetch|grab|bring|give)\b", re.I)
 EFFICIENT_RE = re.compile(r"\bpure\b.*\b(?:efficien\w*|full|whole|max\w*)|\b(?:efficien\w*|full|max\w*)\b.*\bpure\b", re.I)
 
 
@@ -489,14 +492,17 @@ class Crew:
             self.say(bot, f"1) {step.text}. I save first. Say \"{bot}, do it\" or \"{bot}, no\".")
             return True
         f = FACTORY_RE.search(t)
-        if f and not quota.parse(t):  # "let's rebuild everything to supply 1000 versatile framework": no model
+        if f and not quota.parse(t) and not NOT_FACTORY_RE.search(t):  # "supply 1000 versatile framework": no model
             g1 = f.group(1).lower()  # "framwork" (Steve's typo, Dec 30) still means Versatile Framework
             product = ("Versatile Framework + Automated Wiring" if g1.startswith(("versatile", "automated"))
-                       else "Steel Beam")
+                       else "Reinforced Iron Plate" if g1.startswith(("reinforced", "rip")) else "Steel Beam")
             me = self._call("get_player_state").get("positionMeters") or {"x": 0, "y": 0}
-            self._assign(Order(bot, f"build a {product} factory (steel from a Pure iron node and 2 coal nodes)",
+            how = ("iron from the nearest free Pure iron node" if product == "Reinforced Iron Plate"
+                   else "steel from a Pure iron node and 2 coal nodes")
+            self._assign(Order(bot, f"build a {product} factory ({how})",
                                m["sender"], m["id"],
-                               steps=[advisor.Step(f"a {product} tower by the nearest Pure iron node with coal beside it",
+                               steps=[advisor.Step(f"a {product} tower by the nearest Pure iron node"
+                                                   + ("" if product == "Reinforced Iron Plate" else " with coal beside it"),
                                                    "build_factory", {"product": product, "near_x": me["x"], "near_y": me["y"]})]))
             return True
         if EFFICIENT_RE.search(t):  # "rebuild the factories on the pure iron nodes to be more efficient": no model

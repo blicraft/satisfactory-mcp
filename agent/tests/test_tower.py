@@ -69,3 +69,24 @@ def test_vf_aw_tower_floors():
     spec = factory.steel_spec(factory.VF_AW)
     assert [f["groups"][0]["product"] for f in spec] == ["Steel Ingot"] * 3 + ["Steel Beam", "Versatile Framework",
                                                                                  "Stator", "Automated Wiring"]
+
+
+def test_reinforced_plate_orders_build_the_rip_tower_not_a_plate_line():
+    # Dec 30: "I asked rusty to make a reinforced iron plate line and I just got a plate line instead"
+    from sfagent.crew import FACTORY_RE, NOT_FACTORY_RE
+    from sfagent import factory
+    for said in ("rusty make a reinforced iron plate line", "rusty I need 100 reinforced iron plates",
+                 "rusty build a RIP factory", "rusty build a reinforced plate line"):
+        assert FACTORY_RE.search(said) and not NOT_FACTORY_RE.search(said), said
+    for said in ("rusty I need 200 reinforced iron plates in my inventory", "rusty build reinforced plates here",
+                 "rusty make an iron plate line"):
+        assert not (FACTORY_RE.search(said) and not NOT_FACTORY_RE.search(said)), said
+    spec = factory.FRESH[factory.RIP]
+    assert [g["product"] for fl in spec for g in fl["groups"]][-2:] == [factory.RIP, factory.RIP]
+    # streams line up floor to floor: everything a floor needs arrives from below (or is made there)
+    have = {"ore"}
+    for fl in spec:
+        need = {s for g in fl["groups"] for s in g["in"]} | set(fl.get("carry", []))
+        assert need <= have, (need - have)
+        made = {o for g in fl["groups"] for o in (g["out"] if isinstance(g["out"], list) else [g["out"]])}
+        have = made | set(fl.get("carry", [])) | {g["pass"] for g in fl["groups"] if g.get("pass")}

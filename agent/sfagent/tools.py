@@ -37,7 +37,8 @@ TOOLS = [
                      "site near its ore, with belts from the miners: 'Versatile Framework' (Pure iron + 2 coal "
                      "nodes -> 3 Foundries -> 2 Steel Beam -> 1 Assembler, 5/min; Modular Frames go into its input "
                      "box), 'Automated Wiring' (the same tower plus Steel Pipe, Stator and Automated Wiring; wire and cable go "
-                     "into its boxes), 'Steel Beam' (same without the last floor), 'Iron Rod' or 'Iron Plate' (a Pure iron node "
+                     "into its boxes), 'Steel Beam' (same without the last floor), 'Reinforced Iron Plate' (a Pure iron node -> "
+                     "smelters, rods, screws, plates -> 2 Assemblers, 10/min, into a box), 'Iron Rod' or 'Iron Plate' (a Pure iron node "
                      "at full rate). near_x/near_y: where to look for the nodes (default: the player)."),
      "inputSchema": {"type": "object", "properties": {
          "product": {"type": "string"}, "near_x": {"type": "number"}, "near_y": {"type": "number"}},
@@ -122,9 +123,11 @@ def build_factory(call: Call, args: dict[str, Any]) -> dict[str, Any]:
         return factory.steel(call, near, factory.VF_AW)
     if product in ("Versatile Framework", "Steel Beam"):
         return factory.steel(call, near, product)
+    if product.lower() in ("reinforced iron plate", "reinforced iron plates", "reinforced plate", "reinforced plates", "rip", "rips"):
+        return factory.fresh(call, near, factory.RIP)
     if product in factory.EFFICIENT:
         return factory.efficient(call, near, product)
-    return {"error": f"I know whole-factory layouts for Versatile Framework, Steel Beam, "
+    return {"error": f"I know whole-factory layouts for Versatile Framework, Steel Beam, Reinforced Iron Plate, "
                      f"{', '.join(factory.EFFICIENT)}; for anything else use place_machine and connect"}
 
 
