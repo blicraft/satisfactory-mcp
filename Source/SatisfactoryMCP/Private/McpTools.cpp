@@ -1850,9 +1850,14 @@ namespace
 		const bool bFlat = Args->TryGetNumberField(TEXT("flat_z"), FlatZ);
 		double TopZ = 0;  // conveyor lifts: the height click (meters, absolute)
 		const bool bTop = Args->TryGetNumberField(TEXT("top_z"), TopZ);
+		double TopTurn = 0;  // conveyor lifts: turn the top opening (degrees), like scrolling at the height step
+		const bool bTurn = Args->TryGetNumberField(TEXT("top_turn"), TopTurn);
 		bool bSnapArg = true;  // snap:false places a splitter/merger on the floor instead of onto the nearest belt
 		Args->TryGetBoolField(TEXT("snap"), bSnapArg);
 		const bool bSnapToBelt = bSnapArg;
+		// at_z: aim from just above z (a floor of a tower), not from 30 m up (that hit the floor above, or a tree).
+		bool bAtZArg = false;
+		const bool bAtZ = Args->TryGetBoolField(TEXT("at_z"), bAtZArg) && bAtZArg;
 		bool DryRun = false;
 		const bool bDry = Args->TryGetBoolField(TEXT("dry_run"), DryRun) && DryRun;
 		// grid: snap x,y to world-grid cell centers (cell size g, centers at k*g + g/2,
@@ -1872,7 +1877,7 @@ namespace
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
 		FString Result;
-		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bYawGiven, bFlat, FlatZ, bTop, TopZ, bSnapToBelt, bDry, DryRun, &Result]()
+		RunOnGameThread([&World, &Query, X, Y, Z, Yaw, bYawGiven, bFlat, FlatZ, bTop, TopZ, bTurn, TopTurn, bSnapToBelt, bAtZ, bDry, DryRun, &Result]()
 		{
 			TSubclassOf<UFGRecipe> Recipe = nullptr;
 			FString ProductName;
@@ -1980,17 +1985,27 @@ namespace
 			// blueprint-side init logic only completes when it sees a fully populated
 			// FHitResult (component, physics object, sweep data). Fall back to synthetic.
 			FHitResult PlaceHit;
-			const FVector TraceStart = Target + FVector(0, 0, 3000.0);
+			const FVector TraceStart = Target + FVector(0, 0, bAtZ ? 300.0 : 3000.0);
 			const FVector TraceEnd = Target - FVector(0, 0, 5000.0);
 			FCollisionQueryParams Params(FName(TEXT("McpBuildTrace")));
 			bool bRealHit = false;
 			for (ECollisionChannel Ch : { ECC_Visibility, ECC_WorldStatic, ECC_GameTraceChannel1 })
 			{
-				if (World->LineTraceSingleByChannel(PlaceHit, TraceStart, TraceEnd, Ch, Params))
+				// at_z (a floor of a tower): aim past machines, lifts and poles to the floor itself (a floor's
+				// foundations are lightweight instances, not buildable actors), as a machine one floor down
+				// gave "Invalid aim location" to the tile above it.
+				for (int32 Skip = 0; Skip < 12; ++Skip)
 				{
+					if (!World->LineTraceSingleByChannel(PlaceHit, TraceStart, TraceEnd, Ch, Params)) break;
+					if (bAtZ && PlaceHit.GetActor() && PlaceHit.GetActor()->IsA(AFGBuildable::StaticClass()))
+					{
+						Params.AddIgnoredActor(PlaceHit.GetActor());
+						continue;
+					}
 					bRealHit = true;
 					break;
 				}
+				if (bRealHit) break;
 			}
 
 			// A conveyor lift asked for at a free belt end or port: aim at that connector, like the build gun
@@ -2086,6 +2101,17 @@ namespace
 							FVector L = TT->GetTranslation();
 							L.Z = FMath::RoundToDouble(Want / StepH) * StepH * (TopZ * 100.0 >= Base.Z ? 1.0 : -1.0);
 							TT->SetTranslation(L);
+							LH->Tick(0.05f);
+						}
+					}
+					// The top opening faces the way the bottom one does; a tower's lift stands outside the floor and
+					// must open back over it (Steve's copper tower: "Invalid Conveyor Belt shape" from the top).
+					if (bTurn)
+					{
+						if (FStructProperty* TP = FindFProperty<FStructProperty>(AFGConveyorLiftHologram::StaticClass(), TEXT("mTopTransform")))
+						{
+							FTransform* TT = TP->ContainerPtrToValuePtr<FTransform>(LH);
+							TT->SetRotation(FRotator(0.f, (float)TopTurn, 0.f).Quaternion() * TT->GetRotation());
 							LH->Tick(0.05f);
 						}
 					}
@@ -5059,7 +5085,7 @@ FString FMcpTools::GetToolsListJson()
 	static const TCHAR* ToolsJsonA2 = LR"json(
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
-	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's other end, the build gun's second click; at a free belt end or port the lift snaps onto it, and from an output with a lower top_z it carries items down), snap (bool, default true: splitters/mergers snap onto the nearest belt; false places one on the floor), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"top_z":{"type":"number"},"snap":{"type":"boolean"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
+	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's other end, the build gun's second click; at a free belt end or port the lift snaps onto it, and from an output with a lower top_z it carries items down), snap (bool, default true: splitters/mergers snap onto the nearest belt; false places one on the floor), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"top_z":{"type":"number"},"snap":{"type":"boolean"},"top_turn":{"type":"number","description":"conveyor lift: turn its top opening by this many degrees (180 = back the other way)"},"at_z":{"type":"boolean","description":"aim from 3 m above z instead of 30 m: place on a chosen floor of a multi-floor building (a floor or tree higher up is ignored)"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
 	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)). No input connector near to_*: the belt ends free on a conveyor pole (the game allows about 56 m a belt); the result's freeEnd is where the next belt of a long run starts.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 	{"name":"ground_grid","description":"Heights over an area in one call (planning long belts): row by row from x0,y0, nx per row. floor = terrain or foundations with machines, containers and belts seen through; top = the first thing hit (top above floor: something stands there). Args: x0,y0,x1,y1 (meters), step_m (default 4; at most 40000 samples).","inputSchema":{"type":"object","properties":{"x0":{"type":"number"},"y0":{"type":"number"},"x1":{"type":"number"},"y1":{"type":"number"},"step_m":{"type":"number"}},"required":["x0","y0","x1","y1"]}},

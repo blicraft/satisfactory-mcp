@@ -21,7 +21,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import advisor, assembly, belts, extend, research, storage
+from . import advisor, assembly, belts, extend, research, storage, tower
 from .gamedata import RAW_RESOURCES, RECIPES
 from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there, take_down
 from .macros import build_production_line, needs_short, where
@@ -438,6 +438,13 @@ class Crew:
                                steps=[advisor.Step(f"add a machine making {target} after the line's box", "extend_line",
                                                    {"product": target, **({"near": [float(at.group(1)), float(at.group(2))]} if at else {})})]))
             return True
+        if tower.REBUILD_RE.search(t):  # "rebuild this base vertical": the ore line nearest the player, no model
+            me = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
+            self._assign(Order(bot, "rebuild the ore line by you as a tower (smelters on floor 1, a hallway on each floor)",
+                               m["sender"], m["id"],
+                               steps=[advisor.Step("take the old line down and build it as a tower by its Miner", "tower",
+                                                   {"near": [me["x"], me["y"]]})]))
+            return True
         run = belts.parse_order(t)
         if run:  # "belt screws to the reinforced plate assembler": a long belt from the box that has them, no model
             item, product = run
@@ -522,6 +529,7 @@ class Crew:
                                             "build_line": self._line_job(w.name, agent._wait, agent._game_json),
                                             "put_away": lambda args, c=agent._game_json: storage.put_away(c, args.get("keep")),
                                             "assembler_cell": lambda args, c=agent._game_json: assembly.build_cell(c, args["product"]),
+                                            "tower": lambda args, c=agent._game_json: tower.rebuild(c, tuple(args["near"])),
                                             "belt_item": lambda args, c=agent._game_json: belts.belt_item(c, args["item"], args["product"]),
                                             "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"], tuple(args["near"]) if args.get("near") else None),
                                             "walls": lambda args, c=agent._game_json: extend.walls(

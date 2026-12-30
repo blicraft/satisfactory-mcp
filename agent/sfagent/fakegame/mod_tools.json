@@ -417,6 +417,14 @@
     "snap": {
      "type": "boolean"
     },
+    "top_turn": {
+     "type": "number",
+     "description": "conveyor lift: turn its top opening by this many degrees (180 = back the other way)"
+    },
+    "at_z": {
+     "type": "boolean",
+     "description": "aim from 3 m above z instead of 30 m: place on a chosen floor of a multi-floor building (a floor or tree higher up is ignored)"
+    },
     "dry_run": {
      "type": "boolean"
     }

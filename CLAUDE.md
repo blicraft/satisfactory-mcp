@@ -31,6 +31,13 @@ An AI bot for Satisfactory that works with any LLM.
 - Build vertically (Dec 29): stack new lines on floors above or below the existing factory, joined by
   conveyor lifts. Go long or wide only when it's needed and makes sense (miners sit on their nodes, a far
   source, no room for another floor). Applies to every builder: assembly lines, extend, slabs, long belts.
+  Rusty: "rebuild this base vertical" -> `sfagent/tower.py` (Dec 29): survey the ore line by the player (kept in
+  ~/.sfagent/tower_survey.json), take it down (Miner stays; full boxes stay), then a tower by the Miner: floor 1 on
+  the ground = smelters, one floor per constructor stage 12 m apart, 8 m hallway on one edge, lifts outside the
+  edge with top_turn=180, power pole per floor. take_down() removes the last tower by its recorded pieces.
+  Lessons: build at_z (aims from 3 m above z, past machines) or the aim hits the floor above / a tree; never aim
+  at a tile seam (falls through); a removed foundation keeps collision and shows until a reload; pick the side
+  with no rock poking up (a rock spire once ran through two floors). Pilot: copper line at (-1480, -312), works.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 
