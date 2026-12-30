@@ -21,7 +21,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import quota, advisor, assembly, belts, extend, research, storage, tower
+from . import factory, quota, advisor, assembly, belts, extend, research, storage, tower
 from .gamedata import RAW_RESOURCES, RECIPES
 from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there, take_down
 from .macros import build_production_line, needs_short, where
@@ -114,6 +114,34 @@ def parse_order(text: str, bot_names: list[str]) -> tuple[str | None, str] | Non
         if m and m.group(1).strip():
             return None, m.group(1).strip()
     return None
+
+
+EFFICIENT_RE = re.compile(r"\bpure\b.*\b(?:efficien\w*|full|whole|max\w*)|\b(?:efficien\w*|full|max\w*)\b.*\bpure\b", re.I)
+
+
+def efficient_steps(call: Callable[..., dict[str, Any]], radius: float = 400.0) -> tuple[list[advisor.Step], list[str]]:
+    """Each line on a Pure iron node near the player that factory.EFFICIENT can rebuild (Dec 30)."""
+    me = call("get_player_state").get("positionMeters") or {"x": 0, "y": 0}
+    nodes = [n for n in call("get_resource_nodes", limit=1000).get("nodes", [])
+             if n.get("kind") != "deposit" and "Iron" in str(n.get("resource")) and str(n.get("purity")) == "Pure"
+             and math.dist((n["x"], n["y"]), (me["x"], me["y"])) <= radius]
+    steps, skipped = [], []
+    for n in sorted(nodes, key=lambda n: math.dist((n["x"], n["y"]), (me["x"], me["y"]))):
+        base = tower.survey(call, n["x"], n["y"], radius=20, upto="Iron Ingot")
+        if not base:
+            continue
+        where = f"({n['x']:.0f}, {n['y']:.0f})"
+        if "refuse" in base:
+            skipped.append(f"Leaving the Pure node line at {where}: {base['refuse']}.")
+            continue
+        product = base["chain"][-1]
+        if product not in factory.EFFICIENT:
+            skipped.append(f"Leaving the {product} line at {where}: I only know full-node layouts for "
+                           + ", ".join(factory.EFFICIENT) + ".")
+            continue
+        steps.append(advisor.Step(f"rebuild the {product} line at {where} as a full-node tower", "efficient",
+                                  {"near": [n["x"], n["y"]], "product": product}))
+    return steps, skipped
 
 
 class Crew:
@@ -451,6 +479,16 @@ class Crew:
                                steps=[advisor.Step(f"add a machine making {target} after the line's box", "extend_line",
                                                    {"product": target, **({"near": [float(at.group(1)), float(at.group(2))]} if at else {})})]))
             return True
+        if EFFICIENT_RE.search(t):  # "rebuild the factories on the pure iron nodes to be more efficient": no model
+            steps, skipped = efficient_steps(self._call)
+            for why in skipped:
+                self.say(bot, why)
+            if steps:
+                self._assign(Order(bot, "rebuild the Pure iron node lines to use the whole node", m["sender"], m["id"],
+                                   steps=steps))
+            elif not skipped:
+                self.say(bot, "I found no lines on Pure iron nodes within 400 m of you.")
+            return True
         q = quota.parse(t)
         if q:  # "shut the factories down once 1000 smart plating are in the elevator": a watch, no model
             self.say(bot, quota.start(self._call, *q))
@@ -559,6 +597,7 @@ class Crew:
                                             "assembler_cell": lambda args, c=agent._game_json: assembly.build_cell(c, args["product"]),
                                             "elevator_cell": lambda args, c=agent._game_json: assembly.elevator_cell(c, args["product"]),
                                             "tower": lambda args, c=agent._game_json: tower.rebuild(c, tuple(args["near"])),
+                                            "efficient": lambda args, c=agent._game_json: factory.efficient(c, tuple(args["near"]), args["product"]),
                                             "belt_item": lambda args, c=agent._game_json: belts.belt_item(c, args["item"], args["product"]),
                                             "extend_line": lambda args, c=agent._game_json: extend.extend(c, args["product"], tuple(args["near"]) if args.get("near") else None),
                                             "walls": lambda args, c=agent._game_json: extend.walls(

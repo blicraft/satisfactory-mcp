@@ -32,6 +32,7 @@ DECK_Q = "Foundation (1 m)"
 POLE_Q = "Power Pole Mk.1"
 BOX_Q = "Storage Container"
 LIFT_Q = "Conveyor Lift Mk.1"
+BELT_Q = "Conveyor Belt Mk.1"  # belts.set_tier(2) switches both
 MACHINES = {"Smelter": "Smelter", "Constructor": "Constructor", "Assembler": "Assembler"}
 QUERY = {"Build_SmelterMk1_C": "Smelter", "Build_ConstructorMk1_C": "Constructor", "Build_AssemblerMk1_C": "Assembler"}
 PORT_IN = {"Smelter": 3.0, "Constructor": 3.0, "Assembler": 5.0}
@@ -48,7 +49,7 @@ def _key(m: dict[str, Any]) -> tuple[int, int, int]:
     return (round(m["x"]), round(m["y"]), round(m["z"]))
 
 
-def survey(call: Call, x: float, y: float, radius: float = 60.0) -> dict[str, Any] | None:
+def survey(call: Call, x: float, y: float, radius: float = 60.0, upto: str | None = None) -> dict[str, Any] | None:
     """The ore line from the Miner nearest (x, y), found by following its belts (each connection's peer, from the
     mod): the machines per stage, its splitters/mergers, its boxes and its own belts. Nothing else nearby counts
     (Dec 29: "everything within 50 m" took down the Rotor's boxes and the start of the rods belt).
@@ -91,7 +92,9 @@ def survey(call: Call, x: float, y: float, radius: float = 60.0) -> dict[str, An
         if "StorageContainer" in cls:  # go on past a box only into the line's next machines
             peers = [c["peer"] for c in m["connections"] if c["dir"] == "out" and c.get("peer")]
             nxt = [node(p) for p in peers]
-            if any(n is None or n["class"] not in QUERY for n in nxt):
+            allowed = set(chain_for(upto) or [upto]) if upto else None  # "only up to plates": a box feeding later stages is kept
+            if any(n is None or n["class"] not in QUERY
+                   or (allowed and (n.get("recipeProducts") or [{}])[0].get("item") not in allowed) for n in nxt):
                 # Dec 30: it feeds something outside (a long belt to another line): keep this box and what it feeds,
                 # and belt the tower's output back into it. Only the line's end box may do this (checked below).
                 if keep is not None:
@@ -135,12 +138,17 @@ def survey(call: Call, x: float, y: float, radius: float = 60.0) -> dict[str, An
         after[chain[-1]] = None  # the tower ends in a merger belted into the kept box, not a new box
     joints = [m for m in line.values() if "ConveyorAttachment" in m["class"]]
     # Its own belts: each starts at an output of the Miner or of a piece of the line (a belt's location is its start).
-    outs = [c for m in [miner, *line.values()] for c in m.get("connections", []) if c["dir"] == "out" and c.get("connected")]
+    outs = [c for m in [miner, *line.values()] if m is not keep  # Dec 30: the kept box's own belt out (to the RIP
+            for c in m.get("connections", []) if c["dir"] == "out" and c.get("connected")]  # Assembler) was taken down
     found = call("find_buildables", name="ConveyorBelt", near_x=miner["x"], near_y=miner["y"], near_z=miner["z"],
                  radius_m=radius + 60, limit=400)
     belt_starts = [i for i in found.get("items", []) if "ConveyorBelt" in i["class"]
                    and any(math.dist((i["x"], i["y"], i["z"]), (c["cx"], c["cy"], c["cz"])) < 1.0 for c in outs)]
-    return {"miner": miner, "minerOut": out, "chain": chain, "stages": [prods[p] for p in chain],
+    lifts = call("find_buildables", name="ConveyorLift", near_x=miner["x"], near_y=miner["y"], near_z=miner["z"],
+                 radius_m=radius + 60, limit=200).get("items", [])
+    lifts = [i for i in lifts if any(math.dist((i["x"], i["y"]), (c["cx"], c["cy"])) < 4.0 and abs(i["z"] - c["cz"]) < 2.5
+                                     for c in outs)]  # a tower's lifts stand on its floors' outputs (the game moves them ~2 m)
+    return {"lifts": lifts, "miner": miner, "minerOut": out, "chain": chain, "stages": [prods[p] for p in chain],
             "boxAfter": {p: after.get(p) for p in chain}, "boxes": boxes, "joints": joints, "belts": belt_starts,
             "keep": keep}
 
@@ -159,7 +167,7 @@ def teardown(call: Call, base: dict[str, Any]) -> dict[str, Any]:
     _d = call
 
     def call(tool: str, **kw: Any) -> dict[str, Any]:  # noqa: F811 (dismantle with force when building is free)
-        if tool == "dismantle" and free:
+        if tool == "dismantle" and free and "Miner" not in str(kw.get("name", "")):  # never force a Miner off its node
             kw["force"] = True
         return _d(tool, **kw)
     for b in base["belts"]:
@@ -167,6 +175,9 @@ def teardown(call: Call, base: dict[str, Any]) -> dict[str, Any]:
         gone += 1 if r.get("dismantled") else 0
         if not r.get("dismantled"):
             problems.append(f"belt at ({b['x']:.0f}, {b['y']:.0f}): {r.get('error')}")
+    for li in base.get("lifts", []):
+        r = call("dismantle", x=li["x"], y=li["y"], z=li["z"], radius_m=1.0, name="ConveyorLift")
+        gone += 1 if r.get("dismantled") else 0
     for j in base["joints"]:
         r = call("dismantle", x=j["x"], y=j["y"], z=j["z"], radius_m=1.0, name="ConveyorAttachment")
         gone += 1 if r.get("dismantled") else 0
@@ -241,11 +252,16 @@ class Builder:
     def deck(self, k: int, nu: int, nv: int, pad: list[list[float]] | None = None) -> None:
         top = self.z1 + k * FLOOR_H
         items = []
+        c = self.f.xy(nu * CELL / 2, nv * CELL / 2)
+        have = [(t["x"], t["y"]) for t in self.call("lightweight_list", x=c[0], y=c[1], radius_m=math.hypot(nu, nv) * CELL / 2 + 4)
+                .get("items", []) if abs(t["z"] - (top - 0.5)) < 0.4]  # a resumed build: floor already there
         for i in range(nu):
             for j in range(nv):
                 x, y = self.f.xy(i * CELL + CELL / 2, j * CELL + CELL / 2)
                 if k == 0 and pad and any(abs(px - x) < 3 and abs(py - y) < 3 for px, py in pad):
                     continue  # the old pad's tile is floor 1 here
+                if any(abs(hx - x) < 1 and abs(hy - y) < 1 for hx, hy in have):
+                    continue
                 items.append({"query": DECK_Q, "x": x, "y": y, "z": top - 0.5, "flat_z": top - 0.5, "at_z": True})
         r = self.call("build_many", items=items)
         self.counts["foundations"] += int(r.get("built", 0))
@@ -275,7 +291,7 @@ class Builder:
         return min(ms, key=lambda m: math.dist((m["x"], m["y"], m["z"]), (at["x"], at["y"], at["z"])), default=None)
 
     def belt(self, a: dict[str, float], b: dict[str, float]) -> bool:
-        r = self.call("build_belt", from_x=a["cx"], from_y=a["cy"], from_z=a["cz"], to_x=b["cx"], to_y=b["cy"],
+        r = self.call("build_belt", query=BELT_Q, from_x=a["cx"], from_y=a["cy"], from_z=a["cz"], to_x=b["cx"], to_y=b["cy"],
                       to_z=b["cz"], radius_m=1.0)
         if self.note(f"belt to ({b['cx']:.0f}, {b['cy']:.0f})", r):
             self.counts["belts"] += 1

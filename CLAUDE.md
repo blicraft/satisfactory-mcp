@@ -69,6 +69,16 @@ An AI bot for Satisfactory that works with any LLM.
   Teardown forces dismantles when No Build Cost is on (a full inventory blocked them and the old line kept the ore).
   Rows on a tile seam fall through (Smelter rows were 10 m apart): plan_floors nudges them. Built: rod tower at
   (-1689..-1665, -310..-286) on the old walled pad (walls removed; reload needed), iron ingot deck at (-2571, -261).
+- Full-node towers (Dec 30, Steve: "rebuild the factories with the pure iron nodes to be more efficient"; he chose
+  rods + plates, Smart Plating tower left as is): `factory.efficient` / Rusty step "efficient". A Pure Mk.1 Miner =
+  120 ore/min = 4 Smelters, Mk.2 belts/lifts (`belts.set_tier(2)`). Rod tower (-1908..-1868, -292..-236): 4 smelters,
+  4+4 rod constructors (floor 2 passes spare ingots up), ore by a 12-belt Mk.2 run with a lift bridge over the HUB
+  ore belt at (-1702, -252), rods down a lift at (-1890, -294.5) and 19 belts to a landing merger at the rod box.
+  Plate tower at (-1444, -428): 4 smelters, 4 plate constructors, ore from the old line's first splitter (-1525, -476).
+  Lessons: NEVER force-dismantle a Miner (the node then refuses any Miner; reload fixed it); a full inventory
+  refuses refund dismantles, so belts.Run undo now forces (half-runs were left standing and blocked later runs);
+  a belt's loose end always stands on a ground pole (no raised hops), cross a belt with merger + lift; 4 machines
+  need a merger row (a merger has 3 inputs); keep a kept box's out belt; removed tiles still collide until reload.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

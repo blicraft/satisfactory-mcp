@@ -21,6 +21,16 @@ HOP_M = 40.0  # the game allows about 56 m; 40 leaves room for the curve
 APPROACH_M = 7.0  # the last belt comes straight at the input from this far in front of it
 CLIFF_STEP_M = 3.0  # ground changing more than this between samples 2 m apart is a cliff, not a slope
 LIFT_QUERY = "Conveyor Lift Mk.1"
+BELT_QUERY = "Conveyor Belt Mk.1"
+
+
+def set_tier(mk: int) -> None:
+    """Mk.1 (60/min) or Mk.2 (120/min) belts and lifts for everything built from here on (Dec 30: a Pure node's
+    Mk.1 Miner gives 120 ore/min, twice what a Mk.1 belt carries)."""
+    global LIFT_QUERY, BELT_QUERY
+    LIFT_QUERY, BELT_QUERY = f"Conveyor Lift Mk.{mk}", f"Conveyor Belt Mk.{mk}"
+    from . import tower
+    tower.LIFT_Q, tower.BELT_Q = LIFT_QUERY, BELT_QUERY
 MAX_HOPS = 30
 FEED_M = 25.0  # a feed box stands this close to its Assembler
 SOURCE_M = 1200.0
@@ -98,7 +108,11 @@ class Run:
     def _remove(self, kind: str, p: dict[str, float]) -> None:
         name = {"belt": "ConveyorBelt", "merger": "Merger", "lift": "ConveyorLift", "pole": "ConveyorPole"}[kind]
         r = {"belt": 0.6, "pole": 2.5}.get(kind, 1.5)
-        self.call("dismantle", x=p["x"], y=p["y"], z=p["z"], radius_m=r, name=name)
+        # force: a full inventory refused these "refund" dismantles and left half-runs standing (Dec 30); only
+        # belts, poles, mergers and lifts come down here, never a Miner (a forced Miner removal broke its node)
+        got = self.call("dismantle", x=p["x"], y=p["y"], z=p["z"], radius_m=r, name=name, force=True)
+        if not got.get("dismantled"):
+            self.log.append(f"couldn't take the {kind} at ({p['x']:.0f}, {p['y']:.0f}) down again: {got.get('error')}")
 
     def back_to(self, n: int) -> None:
         """Take pieces off again until n are left."""
@@ -109,7 +123,7 @@ class Run:
         self.back_to(0)
 
     def belt(self, s: dict[str, float], to: dict[str, float], radius: float = 1.0) -> bool:
-        r = self.call("build_belt", from_x=s["x"], from_y=s["y"], from_z=s["z"], to_x=to["x"], to_y=to["y"],
+        r = self.call("build_belt", query=BELT_QUERY, from_x=s["x"], from_y=s["y"], from_z=s["z"], to_x=to["x"], to_y=to["y"],
                       to_z=to["z"], radius_m=radius)
         if "built" not in r:
             self.log.append(f"belt: {r.get('reasons') or r.get('error')}")
@@ -174,8 +188,8 @@ class Run:
         belt's loose end, the new belt must have joined it (the mod says joinedStart)."""
         if not self.spot_clear(x, y):
             return None
-        z = _ground(self.call, x, y, s["z"])
-        r = self.call("build_belt", from_x=s["x"], from_y=s["y"], from_z=s["z"], to_x=x, to_y=y, to_z=z, radius_m=1.0)
+        z = _ground(self.call, x, y, s["z"])  # the game stands the loose end's pole on the ground whatever z says
+        r = self.call("build_belt", query=BELT_QUERY, from_x=s["x"], from_y=s["y"], from_z=s["z"], to_x=x, to_y=y, to_z=z, radius_m=1.0)
         if "built" not in r:
             self.log.append(f"belt: {r.get('reasons') or r.get('error')}")
             return None
@@ -548,7 +562,7 @@ def tap(call: Call, box: dict[str, Any], toward: dict[str, float]) -> tuple[dict
     if i and not i.get("connected"):
         # The belt from the box was left ending loose at the splitter (Dec 29): a fresh one from the box joins.
         call("dismantle", x=o["cx"], y=o["cy"], z=o["cz"], radius_m=0.4, name="ConveyorBelt")
-        call("build_belt", from_x=o["cx"], from_y=o["cy"], from_z=o["cz"], to_x=i["cx"], to_y=i["cy"], to_z=i["cz"],
+        call("build_belt", query=BELT_QUERY, from_x=o["cx"], from_y=o["cy"], from_z=o["cz"], to_x=i["cx"], to_y=i["cy"], to_z=i["cz"],
              radius_m=0.6)
         sp = _conns(call, r["at"]["x"], r["at"]["y"], r["at"]["z"], "Splitter", 3.0) or sp
     # a side output only: the front one carries on to what the box fed before

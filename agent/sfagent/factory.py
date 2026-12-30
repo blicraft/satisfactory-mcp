@@ -13,7 +13,7 @@ from __future__ import annotations
 import math
 from typing import Any, Callable
 
-from . import belts
+from . import belts, tower
 from .tower import CELL, FLOOR_H, HALL, Builder, Frame
 
 Call = Callable[..., dict[str, Any]]
@@ -46,8 +46,8 @@ def _near(cs: list[dict[str, Any]], to: dict[str, Any]) -> dict[str, Any] | None
 
 
 class Tower:
-    def __init__(self, call: Call, frame: Frame, z1: float) -> None:
-        self.call, self.f, self.z1 = call, frame, z1
+    def __init__(self, call: Call, frame: Frame, z1: float, nv: int = NV) -> None:
+        self.call, self.f, self.z1, self.nv = call, frame, z1, nv
         self.B = Builder(call, frame, z1)
         self.L = NU * CELL
 
@@ -62,7 +62,7 @@ class Tower:
         B, top = self.B, self.z1 + k * FLOOR_H
         mir = (lambda p: p) if k % 2 == 0 else (lambda p: self.L - p)
         du = 1.0 if k % 2 == 0 else -1.0
-        B.deck(k, NU, NV)
+        B.deck(k, NU, self.nv)
         v = HALL + 6.0
         made: dict[str, list[dict[str, Any]]] = {}  # stream -> machines (or a pass port) feeding it
         passes: dict[str, dict[str, Any]] = {}
@@ -108,12 +108,35 @@ class Tower:
                             if B.belt(port, tgt):
                                 free_in = [c for c in free_in if c is not tgt]
             outs = g["out"] if isinstance(g["out"], list) else [g["out"]] * len(ms)
+            if len(ms) >= 3 and not isinstance(g["out"], list):
+                # Dec 30: 4 smelters into one hallway merger (3 inputs) crashed the build. A merger row along the
+                # outputs, chained toward the hallway, gives the group one output.
+                u_g = u_m + PORT_OUT[cls] + 4.0
+                mer = [B.put("Conveyor Merger", mir(u_g), vv, top, (0.0, -1.0), "machines", attach=True) for vv in vs]
+                if all(mer):
+                    for i in reversed(range(len(mer))):
+                        mo = (_free(self.fresh(ms[i]), "out") or [None])[0]
+                        mi = self.fresh(mer[i])
+                        if mo:
+                            B.belt(mo, _near(_free(mi, "in"), mo))
+                        if i + 1 < len(mer):
+                            up = (_free(self.fresh(mer[i + 1]), "out") or [None])[0]
+                            mi = self.fresh(mer[i])
+                            if up:
+                                B.belt(up, _near(_free(mi, "in"), up))
+                    made.setdefault(g["out"], []).append(mer[0])
+                    v += 2.0
+                    continue
             for m, name in zip(ms, outs):
                 made.setdefault(name, []).append(m)
             v += 2.0
+        for name in spec.get("carry", []):  # a stream from below joins what this floor makes of it (rods + rods)
+            if arriving.get(name):
+                made.setdefault(name, []).append(arriving[name])
         # Each stream made here leaves through a merger at the hallway edge (its own slot along u).
         leaving: dict[str, dict[str, float]] = {}
-        slots = iter(SLOTS)
+        sh = (k // 2) % 2 * 2  # floors 1 and 3 face the same way: their lifts must not stand in the same spot
+        slots = iter(SLOTS[sh:] + SLOTS[:sh])
         for name, srcs in [*made.items(), *((n, [p]) for n, p in passes.items())]:
             u_e = next(slots)
             end = B.put("Conveyor Merger", mir(u_e), 1.5, top, (0.0, -1.0), "machines", attach=True)
@@ -123,8 +146,21 @@ class Tower:
             for src in srcs:
                 o = src if "cx" in src and "class" not in src else (_free(self.fresh(src), "out") or [None])[0]
                 end = self.fresh(end)
-                if o:
-                    B.belt(o, _near(_free(end, "in"), o))
+                tgt = _near(_free(end, "in"), o) if o else None
+                if o and tgt and src is o and math.dist((o["cx"], o["cy"]), (tgt["cx"], tgt["cy"])) > 30.0:
+                    # a pass from the far end of a long splitter row: one belt was "too long" (Dec 30), so the
+                    # first hop ends on a pole in the lane past the splitters, the second goes into the merger
+                    lx, ly = self.f.xy(mir(6.0), (o["cx"] - self.f.ox) * self.f.v[0] + (o["cy"] - self.f.oy) * self.f.v[1] - 18.0)
+                    r = self.call("build_belt", query=tower.BELT_Q, from_x=o["cx"], from_y=o["cy"], from_z=o["cz"],
+                                  to_x=lx, to_y=ly, to_z=o["cz"], radius_m=1.0)
+                    fe = r.get("freeEnd")
+                    if fe and B.note("pass hop", r):
+                        B.pieces.append(("belt", "ConveyorBelt", {"x": o["cx"], "y": o["cy"], "z": o["cz"]}))
+                        o = {"cx": fe["x"], "cy": fe["y"], "cz": fe["z"]}
+                if o and tgt:
+                    B.belt(o, tgt)
+                elif o:
+                    B.problems.append(f"{name}: no free input left on the hallway merger")
             out = _free(self.fresh(end), "out")
             if out:
                 leaving[name] = out[0]
@@ -142,12 +178,12 @@ class Tower:
 
 
 def find_site(call: Call, near: tuple[float, float], avoid: list[tuple[float, float]] | None = None,
-              floors: int = 5) -> dict[str, Any] | None:
+              floors: int = 5, nv: int = NV, max_r: int = 160) -> dict[str, Any] | None:
     """A clear, fairly level 48 x 56 m patch on the world grid within ~150 m of near: no buildables, no foundations,
     not water. Returns {"ox", "oy", "z1"}."""
-    w, h = NU * CELL + 8, NV * CELL + 8
+    w, h = NU * CELL + 8, nv * CELL + 8
     best = None
-    for r in range(0, 160, 16):
+    for r in range(0, max_r, 16):
         for a in range(0, 360, 30 if r else 360):
             cx = round((near[0] + r * math.cos(math.radians(a))) / CELL) * CELL
             cy = round((near[1] + r * math.sin(math.radians(a))) / CELL) * CELL
@@ -170,13 +206,134 @@ def find_site(call: Call, near: tuple[float, float], avoid: list[tuple[float, fl
 
 
 def build(call: Call, spec: list[dict[str, Any]], frame: Frame, z1: float,
-          first: dict[str, dict[str, float]]) -> dict[str, Any]:
+          first: dict[str, dict[str, float]], nv: int = NV) -> dict[str, Any]:
     """Build every floor; first: stream -> free output already reaching floor 1 (none: belt the ore in later)."""
-    T = Tower(call, frame, z1)
+    T = Tower(call, frame, z1, nv)
     arriving = dict(first)
     leaving: dict[str, dict[str, float]] = {}
     for k, fl in enumerate(spec):
         leaving = T.floor(k, fl, arriving)
         if k + 1 < len(spec):
             arriving = T.up(k, leaving)
-    return {"leaving": leaving, **T.B.counts, "problems": T.B.problems, "pieces": T.B.pieces}
+    return {"leaving": leaving, **T.B.counts, "problems": T.B.problems, "pieces": T.B.pieces, "tower": T}
+
+
+# ---- Dec 30: "rebuild the factories with the pure iron nodes to be more efficient" ----
+# A Pure node with a Mk.1 Miner gives 120 ore/min: 4 Smelters (30/min each), all on Mk.2 belts (120/min).
+EFFICIENT = {
+    "Iron Rod": [  # 120 ingots -> 8 rod Constructors (15/min each) = 120 rods, over two floors
+        {"groups": [{"cls": "Smelter", "product": "Iron Ingot", "n": 4, "in": ["ore"], "out": "ingot"}]},
+        {"groups": [{"cls": "Constructor", "product": "Iron Rod", "n": 4, "in": ["ingot"], "out": "rod", "pass": "ingot2"}]},
+        {"groups": [{"cls": "Constructor", "product": "Iron Rod", "n": 4, "in": ["ingot2"], "out": "rod"}], "carry": ["rod"]},
+    ],
+    "Iron Plate": [  # 120 ingots -> 4 plate Constructors (30 ingots -> 20 plates each) = 80 plates
+        {"groups": [{"cls": "Smelter", "product": "Iron Ingot", "n": 4, "in": ["ore"], "out": "ingot"}]},
+        {"groups": [{"cls": "Constructor", "product": "Iron Plate", "n": 4, "in": ["ingot"], "out": "plate"}]},
+    ],
+}
+NV_EFFICIENT = 7  # 4 machines in a row along v: 14 + 3 x 11 + room for the last one
+
+
+def efficient(call: Call, near: tuple[float, float], product: str) -> dict[str, Any]:
+    """Take the ore line on the Pure node nearest `near` (up to its product box, which stays with whatever it
+    feeds) down and build it again on the nearest clear patch as a full-node tower; belt the Miner in and the
+    product back into the kept box."""
+    from . import tower
+    import json
+    from pathlib import Path
+    spec = EFFICIENT[product]
+    keepf = Path.home() / ".sfagent" / f"efficient_{product.split()[-1].lower()}.json"
+    base = tower.survey(call, near[0], near[1], upto=product)
+    if not base and keepf.exists():  # resume: the old line is already down
+        base = json.loads(keepf.read_text())
+        base.update(belts=[], joints=[], boxes=[], lifts=[], stages=[])
+    if not base:
+        return {"error": f"I found no Miner line near ({near[0]:.0f}, {near[1]:.0f})"}
+    if "refuse" in base:
+        return {"error": "I left that line as it is: " + base["refuse"]}
+    keep = base.get("keep") or (base["boxAfter"].get(product))
+    if not keep:
+        return {"error": f"the {product} line has no box at its end to feed"}
+    miner = base["miner"]
+    site = base.get("site") or (find_site(call, (miner["x"], miner["y"]), floors=len(spec), nv=NV_EFFICIENT)
+            or find_site(call, (miner["x"], miner["y"]), floors=len(spec), nv=NV_EFFICIENT, max_r=320))
+    if not site:
+        return {"error": "no clear, level 48 x 64 m patch within 300 m of the Miner"}
+    keepf.parent.mkdir(parents=True, exist_ok=True)
+    keepf.write_text(json.dumps({k: base[k] for k in ("miner", "minerOut", "chain", "keep", "boxAfter") if k in base}
+                                | {"site": base.get("site") or site}))
+    site = base.get("site") or site
+    if base["stages"]:
+        call("save_game", name=f"MCP before efficient {product.split()[-1].lower()}")
+    if not base.get("keep"):  # the end box stays even if it's empty: the new tower feeds it
+        base["boxes"] = [b for b in base["boxes"] if b is not keep]
+    # Dec 30: the plate Miner's output faced a passing belt's merger, so no new belt could leave it: keep the
+    # line's first splitter (and the belt into it) and start the long belt from one of its free outputs.
+    first = None
+    peer = (base.get("minerOut") or {}).get("peer")
+    if peer and "Attachment" in peer.get("class", "") and base.get("joints"):
+        first = min(base["joints"], key=lambda j: math.dist((j["x"], j["y"], j["z"]), (peer["x"], peer["y"], peer["z"])))
+        base["joints"] = [j for j in base["joints"] if j is not first]
+        mo0 = base["minerOut"]
+        base["belts"] = [b for b in base["belts"] if math.dist((b["x"], b["y"], b["z"]), (mo0["cx"], mo0["cy"], mo0["cz"])) > 1.0]
+    td = tower.teardown(call, base)
+    belts.set_tier(2)
+    try:
+        frame = Frame(site["ox"], site["oy"], (1.0, 0.0), (0.0, 1.0))
+        r = build(call, spec, frame, site["z1"], {}, nv=NV_EFFICIENT)
+        T: Tower = r.pop("tower")
+        probs = list(td["problems"]) + list(r["problems"])
+        # ore in: the Miner's free output -> floor 1's first splitter (long belt, Mk.2)
+        mo = belts._port(T.fresh(miner), "out") if not first else {"cx": 0.0, "cy": 0.0, "cz": 0.0}
+        f1 = [m for m in T.B.pieces if m[0] == "machines" and "Splitter" in m[1]]
+        spl0 = T.fresh({"x": f1[0][2]["x"], "y": f1[0][2]["y"], "z": f1[0][2]["z"]}) if f1 else None
+        si = (_free(spl0, "in") or [None])[0] if spl0 else None
+        if mo and si:
+            pos = lambda c: {"x": c["cx"], "y": c["cy"], "z": c["cz"]}
+            # a landing merger in the hallway in line with the splitter row: the long belt ends on flat deck, then
+            # one straight belt goes in (the long belt straight into the splitter was too steep / boxed in)
+            lu = (si["cx"] - frame.ox) * frame.u[0] + (si["cy"] - frame.oy) * frame.u[1]
+            land = T.B.put("Conveyor Merger", lu, 4.0, site["z1"], (0.0, 1.0), "machines", attach=True)
+            if land:
+                land = T.fresh(land)
+                lo = (belts._port(land, "out"))
+                if lo and T.B.belt(lo, si):
+                    back = min(_free(T.fresh(land), "in"), key=lambda c: (c["cy"] - land["y"]) * frame.v[1]
+                               + (c["cx"] - land["x"]) * frame.v[0])
+                    spl0, si = land, back
+            srcs = [(mo, miner)] if not first else [(c, first) for c in _free(T.fresh(first), "out")]
+            o = {"error": "no free output to start from"}
+            for c, owner in srcs:
+                o = belts.run(call, pos(c), pos(si), belts._facing(spl0, si), belts._facing(owner, c))
+                if "error" not in o:
+                    break
+            if "error" in o:
+                probs.append("ore belt: " + o["error"])
+        else:
+            probs.append("ore belt: no free Miner output or floor 1 splitter")
+        # product out: the top merger -> a lift down -> long belt into the kept box
+        out = r["leaving"].get(spec[-1]["groups"][0]["out"])
+        kb = T.fresh(keep)
+        ki = (_free(kb, "in") or [None])[0]
+        if out and ki:
+            R = belts.Run(call)
+            g = belts._ground(call, out["cx"], out["cy"] - 3.0, site["z1"])
+            foot = R.lift({"x": out["cx"], "y": out["cy"], "z": out["cz"]}, g + 1.0)
+            if not foot:
+                probs.append("lift down: " + "; ".join(R.log[-2:]))
+            else:
+                o = belts.run(call, foot, {"x": ki["cx"], "y": ki["cy"], "z": ki["cz"]}, belts._facing(kb, ki), (0.0, -1.0))
+                if "error" in o:
+                    probs.append("belt to the box: " + o["error"])
+        else:
+            probs.append("no free input on the kept box" if out else "the top floor made nothing to send")
+    finally:
+        belts.set_tier(1)
+    n = sum(g["n"] for fl in spec for g in fl["groups"])
+    keepf.unlink(missing_ok=True)
+    report = (f"Rebuilt the {product} line on the Pure node at ({miner['x']:.0f}, {miner['y']:.0f}) as a "
+              f"{len(spec)}-floor tower at ({site['ox']:.0f}, {site['oy']:.0f}): {n} machines using all 120 ore/min, "
+              f"Mk.2 belts, into the box at ({keep['x']:.0f}, {keep['y']:.0f}).")
+    if probs:
+        report += f" {len(probs)} problems: " + "; ".join(probs[:4])
+    return {"report": report, "problems": probs, "pieces": r["pieces"], "removed": td["removed"]}

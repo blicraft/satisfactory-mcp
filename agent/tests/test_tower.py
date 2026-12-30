@@ -26,3 +26,9 @@ def test_rebuild_orders_parse():
 def test_smelter_rows_stay_off_the_seams():
     floors = tower.plan_floors(["Iron Ingot"], [3], ["Smelter"], {})
     assert all(v % tower.CELL != 0 for v in floors[0]["vs"])
+
+
+def test_efficient_order_parses():
+    from sfagent.crew import EFFICIENT_RE
+    assert EFFICIENT_RE.search("rusty rebuild the factories with the pure iron nodes to be more efficient")
+    assert not EFFICIENT_RE.search("rusty rebuild this line")
