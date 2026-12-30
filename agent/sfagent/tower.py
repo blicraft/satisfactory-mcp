@@ -153,6 +153,15 @@ def teardown(call: Call, base: dict[str, Any]) -> dict[str, Any]:
     """Take the old line down, each piece by its own spot: belts, splitters/mergers, machines; boxes only if empty.
     The Miner stays on its node."""
     gone, kept, problems = 0, [], []
+    # Dec 30: a full inventory stopped every machine's dismantle ("no room for the refund"), so the old line stayed
+    # and kept the Miner's ore. With No Build Cost the refund isn't needed: force, and what doesn't fit is dropped.
+    free = bool((call("get_progress").get("gameSettings") or {}).get("noBuildCost"))
+    _d = call
+
+    def call(tool: str, **kw: Any) -> dict[str, Any]:  # noqa: F811 (dismantle with force when building is free)
+        if tool == "dismantle" and free:
+            kw["force"] = True
+        return _d(tool, **kw)
     for b in base["belts"]:
         r = call("dismantle", x=b["x"], y=b["y"], z=b["z"], radius_m=0.6, name="ConveyorBelt")
         gone += 1 if r.get("dismantled") else 0
@@ -204,6 +213,7 @@ def plan_floors(chain: list[str], counts: list[int], classes: list[str], boxes: 
         u_m = u_s + 4.0 + PORT_IN[cls]
         u_g = u_m + PORT_OUT[cls] + 4.0  # merger row
         vs = [HALL + 6.0 + i * ROW[cls] for i in range(n)]
+        vs = [v + 1.0 if v % CELL == 0 else v for v in vs]  # Dec 30: Smelter rows (10 m) put the 2nd on a seam (fell through)
         floors.append({"product": prod, "class": cls, "n": n, "uS": u_s, "uM": u_m, "uG": u_g, "uO": u_g if n > 1 else 30.0,  # a merger row ends straight into the box (3 m off was too tight)
                        "vs": vs, "box": boxes.get(prod, False), "last": k == len(chain) - 1})
     return floors
@@ -465,7 +475,8 @@ def build_tower(call: Call, base: dict[str, Any], where: dict[str, Any]) -> dict
             dst = (_free(kb, "in") or [None])[0]
             if src and dst:
                 from . import belts
-                r = belts.run(call, src, dst, belts._facing(kb, dst), (-v[0], -v[1]))
+                pos = lambda c: {"x": c["cx"], "y": c["cy"], "z": c["cz"]}
+                r = belts.run(call, pos(src), pos(dst), belts._facing(kb, dst), (-v[0], -v[1]))
                 if "error" in r:
                     B.problems.append(f"belt back to the box at ({kb['x']:.0f}, {kb['y']:.0f}): {r['error']}")
             else:

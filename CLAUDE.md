@@ -63,6 +63,12 @@ An AI bot for Satisfactory that works with any LLM.
   N smart plating" -> `sfagent/quota.py` (count across elevator phases, then pause the makers and everything upstream
   via mod `set_paused`; "resume smart plating"). get_machine_status returns at most 100 machines per call.
   Space Elevator Phase 2 had 1000/1000 Smart Plating on Dec 30; the 20 Smart Plating machines are paused.
+- Dec 30 rebuilds: "rebuild this/that line" with no product = the line by the player, as a tower (unless Rusty built
+  a line within 100 m or in the last 30 min); it once rebuilt Rusty's last line 950 m away, flat, twice. A tower
+  keeps an end box that feeds things outside (the HUB rod box feeds Rotor + Modular Frame) and belts back into it.
+  Teardown forces dismantles when No Build Cost is on (a full inventory blocked them and the old line kept the ore).
+  Rows on a tile seam fall through (Smelter rows were 10 m apart): plan_floors nudges them. Built: rod tower at
+  (-1689..-1665, -310..-286) on the old walled pad (walls removed; reload needed), iron ingot deck at (-2571, -261).
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

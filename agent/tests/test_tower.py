@@ -21,3 +21,8 @@ def test_rebuild_orders_parse():
     assert tower.REBUILD_RE.search(said)
     assert not tower.REBUILD_RE.search("belt screws to the rotor")
     assert not tower.REBUILD_RE.search("build a wire line")
+
+
+def test_smelter_rows_stay_off_the_seams():
+    floors = tower.plan_floors(["Iron Ingot"], [3], ["Smelter"], {})
+    assert all(v % tower.CELL != 0 for v in floors[0]["vs"])
