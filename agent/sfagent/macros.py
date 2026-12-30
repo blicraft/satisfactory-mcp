@@ -391,11 +391,35 @@ def _side_conn(m: dict[str, Any], direction: str, near: dict[str, Any] | None) -
     return min(cs, key=lambda c: math.dist((c["cx"], c["cy"]), (near["cx"], near["cy"])))
 
 
-def _belt(call: Call, a: dict[str, Any], b: dict[str, Any], a_out: int = 0, b_in: int = 0) -> dict[str, Any]:
-    o, i = _conn(a, "out", a_out), _conn(b, "in", b_in)
-    if "Attachment" in a.get("class", "") and i:  # splitter -> machine: the opening nearest the machine's input
+def side_ports(att: dict[str, Any], direction: str, spots: list[dict[str, Any]]) -> list[dict[str, Any] | None]:
+    """A splitter's outputs / merger's inputs for a whole row of machines (spots: each machine's port), matched by
+    side: the machines' left-to-right order across the line keeps the ports' order, so no two belts cross. Picking
+    the nearest port one machine at a time crossed them (Dec 30, Steve: "rusty is still crossing over lines": the
+    east machine's belt looped over the middle one into the merger's west input; the distances differed by 0.1 m)."""
+    ports = [c for c in att.get("connections", []) if c["dir"] == direction]
+    other = [c for c in att.get("connections", []) if c["dir"] != direction]
+    if not ports or not other or len(spots) > len(ports):
+        return [None] * len(spots)
+    mx, my = sum(c["cx"] for c in ports) / len(ports), sum(c["cy"] for c in ports) / len(ports)
+    fx, fy = mx - other[0]["cx"], my - other[0]["cy"]  # along the flow (in -> outs, or ins -> out reversed)
+    side = lambda p: (p.get("cx", p.get("x", 0.0)) - att["x"]) * -fy + (p.get("cy", p.get("y", 0.0)) - att["y"]) * fx
+    from itertools import combinations
+    order = sorted(range(len(spots)), key=lambda k: side(spots[k]))
+    best = min(combinations(sorted(ports, key=side), len(spots)),
+               key=lambda ps: sum(abs(side(p) - side(spots[k])) for p, k in zip(ps, order)))
+    out: list[dict[str, Any] | None] = [None] * len(spots)
+    for p, k in zip(best, order):
+        out[k] = p
+    return out
+
+
+def _belt(call: Call, a: dict[str, Any], b: dict[str, Any], a_out: int = 0, b_in: int = 0,
+          o: dict[str, Any] | None = None, i: dict[str, Any] | None = None) -> dict[str, Any]:
+    picked_o, picked_i = o is not None, i is not None  # given by side_ports: keep them
+    o, i = o or _conn(a, "out", a_out), i or _conn(b, "in", b_in)
+    if "Attachment" in a.get("class", "") and i and not picked_o:  # splitter -> machine: nearest opening
         o = _side_conn(a, "out", i) or o
-    if "Attachment" in b.get("class", "") and o:  # machine -> merger: the opening nearest the machine's output
+    if "Attachment" in b.get("class", "") and o and not picked_i:  # machine -> merger: nearest opening
         i = _side_conn(b, "in", o) or i
     if not o or not i:
         return _err("missing connector", frm=a.get("class"), to=b.get("class"))
@@ -995,9 +1019,9 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
                 {"dir": "out", "cx": lx, "cy": ly, "cz": bz + float(lr.get("liftHeight", 0))}]}
             src = lifted  # the miner's belt goes on after the top one (see below)
 
-    def belt(a, b, a_out=0, b_in=0):  # walk to each belt first (a bot with a body)
+    def belt(a, b, a_out=0, b_in=0, o=None, i=None):  # walk to each belt first (a bot with a body)
         walker.near((a["x"] + b["x"]) / 2, (a["y"] + b["y"]) / 2, z0)
-        return _belt(call, a, b, a_out, b_in)
+        return _belt(call, a, b, a_out, b_in, o, i)
 
     for n_row, (row, sp, mg) in enumerate(zip(stage_ms, splitters, mergers)):
         if len(row) == 1:
@@ -1005,12 +1029,15 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
             src = row[0]
         else:
             belts.append(belt(src, sp))
+            last_row = split_end and n_row == len(stage_ms) - 1
+            outs = side_ports(sp, "out", [_conn(m, "in") or m for m in row])
+            ins = [None] * len(row) if last_row else side_ports(mg, "in", [_conn(m, "out") or m for m in row])
             for k, m in enumerate(row):
-                belts.append(belt(sp, m, a_out=k))
-                if split_end and n_row == len(stage_ms) - 1:
+                belts.append(belt(sp, m, a_out=k, o=outs[k]))
+                if last_row:
                     belts.append(belt(m, boxes[k]))  # its own container
                 else:
-                    belts.append(belt(m, mg, b_in=k))
+                    belts.append(belt(m, mg, b_in=k, i=ins[k]))
             src = mg
     if not split_end:
         last = belt(src, storage)
