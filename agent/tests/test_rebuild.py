@@ -54,11 +54,13 @@ def test_rebuild_suggests_first_then_takes_down_only_its_own_pieces_and_builds_a
     assert {p["cls"] for p in line["pieces"]} >= {"Build_MinerMk1_C", "Build_SmelterMk1_C"}
 
 
-def test_rebuild_with_nothing_built_says_so(tmp_path):
+def test_rebuild_with_nothing_of_mine_near_means_the_line_by_the_player_as_a_tower(tmp_path):
+    # Dec 30: "rusty rebuild this line" by the HUB rebuilt Rusty's last line 950 m away instead, twice.
     w, crew = setup(tmp_path)
     w.say("Steve", "Rusty, rebuild that line")
     crew.poll()
-    assert "I only rebuild lines I built" in said(w)[-1]
+    crew.run_pending()
+    assert any("tower" in t for t in said(w)), said(w)
 
 
 def test_do_it_with_no_plan_waiting_does_not_guess(tmp_path):

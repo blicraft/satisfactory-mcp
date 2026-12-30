@@ -78,6 +78,7 @@ def survey(call: Call, x: float, y: float, radius: float = 60.0) -> dict[str, An
         return by_key[k]
 
     line: dict[tuple[int, int, int], dict[str, Any]] = {}
+    keep: dict[str, Any] | None = None
     todo = [c["peer"] for c in miner["connections"] if c["dir"] == "out" and c.get("peer")]
     while todo:
         m = node(todo.pop())
@@ -91,9 +92,12 @@ def survey(call: Call, x: float, y: float, radius: float = 60.0) -> dict[str, An
             peers = [c["peer"] for c in m["connections"] if c["dir"] == "out" and c.get("peer")]
             nxt = [node(p) for p in peers]
             if any(n is None or n["class"] not in QUERY for n in nxt):
-                where = ", ".join(n["class"].replace("Build_", "").replace("_C", "") for n in nxt if n)
-                return {"refuse": f"its box at ({m['x']:.0f}, {m['y']:.0f}) feeds {where or 'something'} outside "
-                                  "the line, and a rebuild would cut that off"}
+                # Dec 30: it feeds something outside (a long belt to another line): keep this box and what it feeds,
+                # and belt the tower's output back into it. Only the line's end box may do this (checked below).
+                if keep is not None:
+                    return {"refuse": "two of its boxes feed things outside the line"}
+                keep = m
+                continue
             todo += peers
         else:
             todo += [c["peer"] for c in m["connections"] if c["dir"] == "out" and c.get("peer")]
@@ -123,6 +127,12 @@ def survey(call: Call, x: float, y: float, radius: float = 60.0) -> dict[str, An
             feeder = by_key.get(_key(up)) if up else None
         if feeder is not None and feeder.get("recipeProducts"):
             after[feeder["recipeProducts"][0]["item"]] = b
+    if keep is not None and after.get(chain[-1]) is not keep:
+        return {"refuse": f"its box at ({keep['x']:.0f}, {keep['y']:.0f}) feeds something outside the line, and it "
+                          "isn't the line's last box, so a rebuild would cut that off"}
+    if keep is not None:
+        boxes = [b for b in boxes if b is not keep]
+        after[chain[-1]] = None  # the tower ends in a merger belted into the kept box, not a new box
     joints = [m for m in line.values() if "ConveyorAttachment" in m["class"]]
     # Its own belts: each starts at an output of the Miner or of a piece of the line (a belt's location is its start).
     outs = [c for m in [miner, *line.values()] for c in m.get("connections", []) if c["dir"] == "out" and c.get("connected")]
@@ -131,7 +141,8 @@ def survey(call: Call, x: float, y: float, radius: float = 60.0) -> dict[str, An
     belt_starts = [i for i in found.get("items", []) if "ConveyorBelt" in i["class"]
                    and any(math.dist((i["x"], i["y"], i["z"]), (c["cx"], c["cy"], c["cz"])) < 1.0 for c in outs)]
     return {"miner": miner, "minerOut": out, "chain": chain, "stages": [prods[p] for p in chain],
-            "boxAfter": {p: after.get(p) for p in chain}, "boxes": boxes, "joints": joints, "belts": belt_starts}
+            "boxAfter": {p: after.get(p) for p in chain}, "boxes": boxes, "joints": joints, "belts": belt_starts,
+            "keep": keep}
 
 
 def _held(box: dict[str, Any]) -> int:
@@ -301,6 +312,27 @@ def _floors(base: dict[str, Any]) -> list[dict[str, Any]]:
     return plan_floors(base["chain"], counts, classes, {p: b is not None for p, b in base["boxAfter"].items()})
 
 
+def _clear_box(call: Call, f: "Frame", i: dict[str, Any], base: dict[str, Any]) -> bool:
+    """A loose box (nothing belted to it, e.g. one Rusty filled from Steve's inventory, Dec 30) standing well clear
+    of every machine, splitter, merger and belt row the tower will have, and of the hallway: it may stay."""
+    if "StorageContainer" not in i["class"]:
+        return False
+    got = call("get_machine_status", near_x=i["x"], near_y=i["y"], near_z=i["z"], radius_m=1.5, limit=1).get("machines", [])
+    if not got or any(c.get("connected") for c in got[0].get("connections", [])):
+        return False
+    du, dv = i["x"] - f.ox, i["y"] - f.oy
+    u, v = du * f.u[0] + dv * f.u[1], du * f.v[0] + dv * f.v[1]
+    L = deck_size(_floors(base))[0] * CELL
+    for k, fl in enumerate(_floors(base)):
+        us = [fl["uS"], fl["uM"], fl["uG"], fl["uO"]]
+        us += [L - x for x in us] if k % 2 else []
+        if any(math.dist((u, v), (uu, vv)) < 7.0 for uu in us for vv in fl["vs"]):
+            return False
+    o = base["minerOut"]
+    vo = (o["cx"] - f.ox) * f.v[0] + (o["cy"] - f.oy) * f.v[1]
+    return v > HALL + 2.0 and math.dist((u, v), (0.0, vo)) > 8.0  # not in the hallway or the Miner's belt's way
+
+
 def site(call: Call, base: dict[str, Any]) -> dict[str, Any]:
     """Where the tower goes, chosen BEFORE anything is taken down: the side of the Miner's output with nothing
     standing in the way (other machines, belts, foundations; the line's own pieces will be gone) and no rock coming
@@ -331,9 +363,11 @@ def site(call: Call, base: dict[str, Any]) -> dict[str, Any]:
         top = z1 + len(_floors(base)) * FLOOR_H
         blockers = [i for i in items if x0 <= i["x"] <= x1 and y0 <= i["y"] <= y1 and z1 - 6 <= i["z"] <= top
                     and "Miner" not in i["class"] and _key(i) not in own
-                    and (round(i["x"]), round(i["y"])) not in own_belts and "PowerLine" not in i["class"]]
+                    and (round(i["x"]), round(i["y"])) not in own_belts and "PowerLine" not in i["class"]
+                    and not _clear_box(call, f, i, base)]
         tiles = [t for t in call("lightweight_list", x=cx, y=cy, radius_m=r + 2).get("items", [])
-                 if x0 <= t["x"] <= x1 and y0 <= t["y"] <= y1 and z1 - 6 <= t["z"] <= top]
+                 if x0 <= t["x"] <= x1 and y0 <= t["y"] <= y1 and z1 - 6 <= t["z"] <= top
+                 and not ("8x4" in t["cls"] and "Foundation" in t["cls"] and t["z"] + 2.0 < z1 - 1.0)]  # below the deck
         pad: list[list[float]] = []
         if tiles:  # a flat foundation pad on the ground (the old line stood on one): it becomes floor 1
             # A tile's top from its own height (8x1: 0.5 m over its centre); a probe hit crates lying on it.
@@ -417,11 +451,25 @@ def build_tower(call: Call, base: dict[str, Any], where: dict[str, Any]) -> dict
                         B.belt(last_out, _near(_free(m_i, "in"), last_out))
                     last_out = _free(m_i, "out")[0]
         # the hallway end: a box (the old line kept one here, or it's the end product) or a merger, at the edge
-        end = B.put(BOX_Q if (fl["box"] or fl["last"]) else "Conveyor Merger", mir(fl["uO"]),
-                    4.5 if (fl["box"] or fl["last"]) else 1.5, top, (0.0, -1.0),
-                    "boxes" if (fl["box"] or fl["last"]) else "machines", attach=not (fl["box"] or fl["last"]))
+        boxed = fl["box"] or (fl["last"] and not base.get("keep"))
+        end = B.put(BOX_Q if boxed else "Conveyor Merger", mir(fl["uO"]), 4.5 if boxed else 1.5, top, (0.0, -1.0),
+                    "boxes" if boxed else "machines", attach=not boxed)
         if end and last_out:
             B.belt(last_out, _near(_free(end, "in"), last_out))
+        if fl["last"] and base.get("keep") and end:  # back into the old line's box, which feeds things outside
+            kb = base["keep"]
+            kb = (call("get_machine_status", near_x=kb["x"], near_y=kb["y"], near_z=kb["z"], radius_m=1.5,
+                       limit=1).get("machines") or [kb])[0]
+            src = (_free(B.call("get_machine_status", near_x=end["x"], near_y=end["y"], near_z=end["z"],
+                                radius_m=1.5, limit=1)["machines"][0], "out") or [None])[0]
+            dst = (_free(kb, "in") or [None])[0]
+            if src and dst:
+                from . import belts
+                r = belts.run(call, src, dst, belts._facing(kb, dst), (-v[0], -v[1]))
+                if "error" in r:
+                    B.problems.append(f"belt back to the box at ({kb['x']:.0f}, {kb['y']:.0f}): {r['error']}")
+            else:
+                B.problems.append(f"belt back to the box at ({kb['x']:.0f}, {kb['y']:.0f}): no free opening")
         # power: a pole in the hallway, wired to the floor below (floor 1: to the nearest grid)
         pole = B.put(POLE_Q, mir(20.0), 1.0, top, (1.0, 0.0), "poles", attach=True)
         if pole:

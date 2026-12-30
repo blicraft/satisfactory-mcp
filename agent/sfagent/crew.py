@@ -241,9 +241,22 @@ class Crew:
         name = re.sub(r"\s+(line|setup|one)$", "", r.group(1) or "", flags=re.I)
         product = line_product(name) if name else None
         me = self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0})
+        near = self.lines.latest(me["x"], me["y"], within_m=100) if self.lines is not None else None
+        if near is None and self.lines is not None:  # "that line" just after building it, wherever it went
+            last = self.lines.latest(me["x"], me["y"], within_m=5000)
+            if last and time.time() * 1000 - last["id"] < 30 * 60 * 1000:
+                near = last
+        if not product and near is None:  # Dec 30: "rebuild this line" is the one by the player, built vertical (Steve's rule); it
+            # once took "the last line I built" 950 m away and rebuilt that one flat, twice.
+            self._assign(Order(bot, "rebuild the ore line by you as a tower (smelters on floor 1, a hallway on each floor)",
+                               m["sender"], m["id"],
+                               steps=[advisor.Step("take the old line down and build it as a tower by its Miner",
+                                                   "tower", {"near": [me["x"], me["y"]]})]))
+            return True
         # "that line" is the one built last; "the iron rod line" the last of those. Lines can be far from the
         # player (the best free node may be 1 km out), so anything within 5 km.
-        line = self.lines.latest(me["x"], me["y"], product=product, within_m=5000) if self.lines is not None else None
+        line = near if not product else (self.lines.latest(me["x"], me["y"], product=product, within_m=5000)
+                                         if self.lines is not None else None)
         if not line:
             self.say(bot, "I only rebuild lines I built (I keep a list), and none is within 5 km of you. "
                           "Tell me what to build and I'll build it fresh.")
