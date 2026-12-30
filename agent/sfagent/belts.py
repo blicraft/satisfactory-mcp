@@ -121,6 +121,8 @@ class Run:
     def joint(self, s: dict[str, float], x: float, y: float, u: tuple[float, float]) -> dict[str, float] | None:
         """A merger at (x, y) facing along u, belted from s; its output, or None (and nothing left standing)."""
         n = len(self.pieces)
+        if not self.spot_clear(x, y):
+            return None
         z = _ground(self.call, x, y, s["z"])
         yaw = math.degrees(math.atan2(u[1], u[0])) % 360  # a merger's items flow along its +x
         r = self.call("build", query=JOINT_QUERY, x=x, y=y, z=z, yaw=yaw, snap=False)
@@ -139,6 +141,13 @@ class Run:
             self.back_to(n)
             return None
         return {"x": out["cx"], "y": out["cy"], "z": out["cz"]}
+
+    def spot_clear(self, x: float, y: float) -> bool:
+        """Nothing standing within 2 m (a belt, a machine): a merger put down on a belt splices itself into it."""
+        g = self.call("ground_grid", x0=x - 2, y0=y - 2, x1=x + 2, y1=y + 2, step_m=1.0)
+        if "error" in g:
+            return True
+        return all(f is not None and t is not None and t - f <= STAND_M for f, t in zip(g["floor"], g["top"]))
 
     def hop(self, s: dict[str, float], goal: tuple[float, float], length: float) -> dict[str, float] | None:
         """One belt from s toward goal into a merger; to one side or shorter if that spot won't take it."""
@@ -279,7 +288,7 @@ class _Stuck(Exception):
 
 # ---- the route, planned on a height map first (the greedy hops ran along a plateau edge into dead ends) ----
 
-STEP_M = 4.0
+STEP_M = 2.0  # 4 m missed belts: a merger then spliced itself into the Rotor's screw belt (Dec 29)
 PLAN_HOP_M = 36.0
 BELT_SLOPE = 0.5  # rise per metre a hop may take (the game refuses belts much steeper: "too steep")
 LIFT_MIN_M = 4.0  # a step bigger than this between neighbouring cells is a cliff: a lift there
@@ -480,6 +489,51 @@ def source_box(call: Call, item: str, dst: dict[str, Any]) -> dict[str, Any] | N
     return picked
 
 
+TAP_M = 600.0  # a box this much nearer than any free one gets a splitter on its output belt instead
+
+
+def tap_box(call: Call, item: str, dst: dict[str, Any]) -> dict[str, Any] | None:
+    """The nearest container holding item whose output already feeds something (Dec 29: the Rotor line's rod box,
+    290 m from the frame Assembler, where the only free rods were 1 km off)."""
+    st = call("list_storages", near_x=dst["x"], near_y=dst["y"], near_z=dst["z"], radius_m=SOURCE_M, limit=200)
+    cands = sorted(((math.dist((b["x"], b["y"]), (dst["x"], dst["y"])), b) for b in st.get("storages", [])
+                    if sum(int(it["count"]) for it in b.get("items", []) if it["item"] == item) >= 200
+                    and math.dist((b["x"], b["y"]), (dst["x"], dst["y"])) > 1), key=lambda c: c[0])
+    for _, b in cands[:8]:
+        m = _conns(call, b["x"], b["y"], b["z"], "StorageContainer", 2.0)
+        o = _port(m, "out") if m else None
+        if o and o.get("connected"):
+            return m
+    return None
+
+
+def tap(call: Call, box: dict[str, Any], toward: dict[str, float]) -> tuple[dict[str, float], tuple[float, float]] | None:
+    """A splitter on the belt out of box; its free side output nearest toward, and the way it faces."""
+    o = _port(box, "out")
+    fx, fy = _facing(box, o)
+    x, y = o["cx"] + fx * 2.5, o["cy"] + fy * 2.5
+    r = call("build", query="Conveyor Splitter", x=x, y=y, z=o["cz"], yaw=math.degrees(math.atan2(fy, fx)) % 360)
+    if "built" not in r:
+        return None
+    sp = _conns(call, r["at"]["x"], r["at"]["y"], r["at"]["z"], "Splitter", 3.0)
+    if not sp:
+        return None
+    i = _port(sp, "in")
+    if i and not i.get("connected"):
+        # The belt from the box was left ending loose at the splitter (Dec 29): a fresh one from the box joins.
+        call("dismantle", x=o["cx"], y=o["cy"], z=o["cz"], radius_m=0.4, name="ConveyorBelt")
+        call("build_belt", from_x=o["cx"], from_y=o["cy"], from_z=o["cz"], to_x=i["cx"], to_y=i["cy"], to_z=i["cz"],
+             radius_m=0.6)
+        sp = _conns(call, r["at"]["x"], r["at"]["y"], r["at"]["z"], "Splitter", 3.0) or sp
+    # a side output only: the front one carries on to what the box fed before
+    outs = [c for c in sp.get("connections", []) if c["dir"] == "out" and not c.get("connected")
+            and abs((c["cx"] - sp["x"]) * fx + (c["cy"] - sp["y"]) * fy) < 0.5]
+    if not outs:
+        return None
+    c = min(outs, key=lambda c: math.dist((c["cx"], c["cy"]), (toward["x"], toward["y"])))
+    return {"x": c["cx"], "y": c["cy"], "z": c["cz"]}, _facing(sp, c)
+
+
 def parse_order(text: str) -> tuple[str, str] | None:
     """'belt screws to the reinforced plate assembler' -> ('Screws', 'Reinforced Iron Plate'), else None."""
     from .assembly import ASSEMBLER, product_for
@@ -500,11 +554,22 @@ def belt_item(call: Call, item: str, product: str) -> dict[str, Any]:
     if not box:
         return {"error": f"I can't find a {item} box with a free input next to a {product} Assembler"}
     src = source_box(call, item, box)
-    if not src:
-        return {"error": f"no container with {item} and a free output within {SOURCE_M:.0f} m of that Assembler"}
-    i, o = _port(box, "in"), _port(src, "out")
+    i = _port(box, "in")
     dst = {"x": i["cx"], "y": i["cy"], "z": i["cz"]}
-    r = run(call, {"x": o["cx"], "y": o["cy"], "z": o["cz"]}, dst, _facing(box, i), _facing(src, o))
+    near = tap_box(call, item, box)
+    far = src is None or math.dist((src["x"], src["y"]), (box["x"], box["y"])) > TAP_M
+    if near and (far and math.dist((near["x"], near["y"]), (box["x"], box["y"])) < TAP_M):
+        t = tap(call, near, dst)
+        if not t:
+            return {"error": f"I couldn't put a splitter on the belt out of the {item} box at ({near['x']:.0f}, {near['y']:.0f})"}
+        start, facing = t
+        src = near
+    elif src:
+        o = _port(src, "out")
+        start, facing = {"x": o["cx"], "y": o["cy"], "z": o["cz"]}, _facing(src, o)
+    else:
+        return {"error": f"no container with {item} within {SOURCE_M:.0f} m of that Assembler"}
+    r = run(call, start, dst, _facing(box, i), facing)
     if "error" in r:
         return r
     d = math.dist((src["x"], src["y"]), (box["x"], box["y"]))

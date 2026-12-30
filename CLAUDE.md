@@ -159,6 +159,15 @@ starter project.
   runs north-south; foundations can float, so a node on a rock gets a floor at the miner's height; never put items in
   a box whose output feeds something (an emptied Assembler input box got Limestone).
 
+- Long belts (Dec 29 evening, `sfagent/belts.py`, Rusty: "belt screws to the reinforced plate assembler"): the route
+  is planned on a 2 m height map (mod tool ground_grid), cut into hops of up to 36 m, each hop ending at a Conveyor
+  Merger on the ground; a lift hangs from a merger's output at a cliff (down: the lift's base is at the top). Built:
+  plateau screws -> RIP Assembler screw box (360 m); Rotor rod box -> splitter -> Modular Frame rod box (290 m).
+  Learned the hard way: belts ending free on poles are NOT joined by the game when the next belt starts there; joining
+  them via AFGBuildableSubsystem Remove/AddConveyor crashed the factory tick (removed, never do it again). A merger
+  put down on a belt splices itself in (it took the Rotor's screw belt once): check the spot first. A splitter put on
+  a box's output belt left the box's half unjoined: rebuild that short belt from the box.
+
 ## Next stages, in order
 
 ### Stage A: models and benchmark (Steve chose "both, then benchmark")
