@@ -60,12 +60,21 @@ def start(call: Call, item: str, n: int) -> str:
             f"It has {paid}/{need} for this phase now.")
 
 
+def _at(call: Call, x: float, y: float, z: float) -> dict[str, Any] | None:
+    got = call("get_machine_status", near_x=x, near_y=y, near_z=z, radius_m=1.5, limit=3).get("machines", [])
+    return min(got, key=lambda m: abs(m["x"] - x) + abs(m["y"] - y) + abs(m["z"] - z), default=None)
+
+
 def makers(call: Call, item: str) -> list[dict[str, Any]]:
-    """Every machine making item, plus every machine upstream of those."""
-    ms = call("get_machine_status", limit=500).get("machines", [])
-    key = lambda m: (round(m["x"], 1), round(m["y"], 1), round(m["z"], 1))
-    by = {key(m): m for m in ms}
-    todo = [m for m in ms if any(p["item"] == item for p in m.get("recipeProducts") or [])]
+    """Every machine making item, plus every machine upstream of those (machine status lists at most 100 per call,
+    so: Assemblers/Manufacturers from list_buildables, then one machine at a time up the belts)."""
+    todo = []
+    for b in call("list_buildables", max=5000).get("items", []):
+        if "Assembler" in b["class"] or "Manufacturer" in b["class"]:
+            m = _at(call, b["x"], b["y"], b["z"])
+            if m and any(p["item"] == item for p in m.get("recipeProducts") or []):
+                todo.append(m)
+    key = lambda m: (round(m["x"]), round(m["y"]), round(m["z"]))
     seen: dict[tuple, dict[str, Any]] = {}
     while todo:
         m = todo.pop()
@@ -74,14 +83,10 @@ def makers(call: Call, item: str) -> list[dict[str, Any]]:
         seen[key(m)] = m
         for c in m.get("connections", []):
             p = c.get("peer")
-            if c["dir"] != "in" or not p:
-                continue
-            up = by.get((round(p["x"], 1), round(p["y"], 1), round(p["z"], 1)))
-            if up is None:  # rounded differently: nearest within 1 m
-                up = min(ms, key=lambda q: abs(q["x"] - p["x"]) + abs(q["y"] - p["y"]) + abs(q["z"] - p["z"]))
-                if abs(up["x"] - p["x"]) + abs(up["y"] - p["y"]) + abs(up["z"] - p["z"]) > 1.0:
-                    continue
-            todo.append(up)
+            if c["dir"] == "in" and p and (round(p["x"]), round(p["y"]), round(p["z"])) not in seen:
+                up = _at(call, p["x"], p["y"], p["z"])
+                if up:
+                    todo.append(up)
     return [m for m in seen.values() if "recipeProducts" in m]
 
 

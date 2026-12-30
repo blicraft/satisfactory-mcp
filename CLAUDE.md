@@ -57,6 +57,12 @@ An AI bot for Satisfactory that works with any LLM.
   Lessons: a ground probe hits instance-drawn mergers/splitters (lift foot landed at 35 m; probe off to the side);
   a 1-4 m shore step needs a short lift (LIFT_MIN_M now 2); Mk.1 lift went 56 m fine; wire a splitter row even
   before its input exists.
+- Dec 30: Rusty must be started with the key loaded from the user env (`$env:ANTHROPIC_API_KEY =
+  [Environment]::GetEnvironmentVariable('ANTHROPIC_API_KEY','User')` before Start-Process); Claude Code's shell lacks
+  it. Kill every `*sfagent.exe*crew*` process before starting one (a failed kill once left 7 Rustys). "Shut down once
+  N smart plating" -> `sfagent/quota.py` (count across elevator phases, then pause the makers and everything upstream
+  via mod `set_paused`; "resume smart plating"). get_machine_status returns at most 100 machines per call.
+  Space Elevator Phase 2 had 1000/1000 Smart Plating on Dec 30; the 20 Smart Plating machines are paused.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

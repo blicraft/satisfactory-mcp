@@ -71,6 +71,35 @@
   }
  },
  {
+  "name": "set_paused",
+  "description": "Pause (or resume) every production machine (smelters, constructors, assemblers...) within radius_m of x,y,z (meters), like the machine's own standby switch. Args: x, y, z, radius_m (default 20), paused (default true).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x": {
+     "type": "number"
+    },
+    "y": {
+     "type": "number"
+    },
+    "z": {
+     "type": "number"
+    },
+    "radius_m": {
+     "type": "number"
+    },
+    "paused": {
+     "type": "boolean"
+    }
+   },
+   "required": [
+    "x",
+    "y",
+    "z"
+   ]
+  }
+ },
+ {
   "name": "set_recipe",
   "description": "Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).",
   "inputSchema": {
@@ -707,7 +736,7 @@
  },
  {
   "name": "get_progress",
-  "description": "What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, milestoneCost (item, need, paid at the HUB), unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).",
+  "description": "What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, milestoneCost (item, need, paid at the HUB), elevator (phase, cost: item/need/paid for the Space Elevator phase being worked toward), unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).",
   "inputSchema": {
    "type": "object",
    "properties": {
