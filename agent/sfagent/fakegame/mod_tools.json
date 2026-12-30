@@ -675,7 +675,7 @@
  },
  {
   "name": "get_machine_status",
-  "description": "Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).",
+  "description": "Factories near point: class, location, current recipe products, connections (in/out, connected, item on output, peer: the factory at the far end through belts and lifts), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).",
   "inputSchema": {
    "type": "object",
    "properties": {

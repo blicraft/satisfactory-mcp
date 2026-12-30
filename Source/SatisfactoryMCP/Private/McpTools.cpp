@@ -42,6 +42,7 @@
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGSplineHologram.h"
 #include "Buildables/FGBuildableConveyorBelt.h"
+#include "Buildables/FGBuildableConveyorBase.h"
 #include "Hologram/FGWireHologram.h"
 #include "Hologram/FGResourceExtractorHologram.h"
 #include "Hologram/FGConveyorLiftHologram.h"
@@ -3220,6 +3221,31 @@ namespace
 			CJ->SetNumberField(TEXT("cy"), C->GetComponentLocation().Y / 100.0);
 			CJ->SetNumberField(TEXT("cz"), C->GetComponentLocation().Z / 100.0);
 					CJ->SetBoolField(TEXT("connected"), C->IsConnected());
+					// peer: the factory at the far end, through any belts and lifts in between (Rusty's tower
+					// survey follows a line by this; "everything within 50 m" once took down the Rotor's boxes).
+					if (UFGFactoryConnectionComponent* P = C->GetConnection())
+					{
+						int32 Via = 0;
+						while (P && Via < 40)
+						{
+							AFGBuildableConveyorBase* CB = Cast<AFGBuildableConveyorBase>(P->GetOuterBuildable());
+							if (!CB) break;
+							UFGFactoryConnectionComponent* Far = (P == CB->GetConnection0()) ? CB->GetConnection1() : CB->GetConnection0();
+							P = Far ? Far->GetConnection() : nullptr;
+							++Via;
+						}
+						if (P && P->GetOuterBuildable())
+						{
+							const FVector PL = P->GetOuterBuildable()->GetActorLocation();
+							TSharedRef<FJsonObject> PJ = MakeShared<FJsonObject>();
+							PJ->SetStringField(TEXT("class"), P->GetOuterBuildable()->GetClass()->GetName());
+							PJ->SetNumberField(TEXT("x"), PL.X / 100.0);
+							PJ->SetNumberField(TEXT("y"), PL.Y / 100.0);
+							PJ->SetNumberField(TEXT("z"), PL.Z / 100.0);
+							PJ->SetNumberField(TEXT("belts"), Via);
+							CJ->SetObjectField(TEXT("peer"), PJ);
+						}
+					}
 					if (C->GetDirection() == EFactoryConnectionDirection::FCD_OUTPUT)
 					{
 						TArray<FInventoryItem> Peeked;
@@ -5093,7 +5119,7 @@ FString FMcpTools::GetToolsListJson()
 	static const TCHAR* ToolsJsonB = LR"json(
 	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Fair play: refuses a line longer than the game allows (wireMaxM in power_check) or to a connector with no free slot (a Power Pole Mk.1 takes 4 wires). Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"wire_chain","description":"Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Fair play: no span longer than the game allows. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"},"spacing_m":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
-	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
+	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output, peer: the factory at the far end through belts and lifts), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
 	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, milestoneCost (item, need, paid at the HUB), unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
 	{"name":"todo","description":"The game's To Do list (the player's shopping list): put buildings (or parts such as Cable) on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building or part name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["add","ensure","remove","list"]},"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"amount":{"type":"integer"}},"required":["query"]}}}}},
 	{"name":"get_chat_messages","description":"In-game chat after since_id, oldest first: id, sender, text, type (player, custom for bots, system, ada), worldTimeSeconds. Poll every few seconds. Args: since_id (default 0), limit (default 50).","inputSchema":{"type":"object","properties":{"since_id":{"type":"integer"},"limit":{"type":"integer"}}}},

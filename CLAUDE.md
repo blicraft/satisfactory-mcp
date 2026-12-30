@@ -38,6 +38,12 @@ An AI bot for Satisfactory that works with any LLM.
   Lessons: build at_z (aims from 3 m above z, past machines) or the aim hits the floor above / a tree; never aim
   at a tile seam (falls through); a removed foundation keeps collision and shows until a reload; pick the side
   with no rock poking up (a rock spire once ran through two floors). Pilot: copper line at (-1480, -312), works.
+  The survey follows belts (connection peers, mod) and refuses a line whose box feeds anything outside it; the
+  site is checked before teardown (nothing in the way; an old ground pad becomes floor 1).
+- Rusty first (Dec 29): anything Steve asks for goes through Rusty in game chat. When it fails, Claude Code
+  reads the chat, works out why, fixes Rusty or the mod, restarts Rusty (it runs as `sfagent crew --bot
+  Rusty=... --tools simple --token-file ...`; restart it after every code change, or it keeps the old code)
+  and has Rusty try again, until it works. Repair damage first (a save from just before is cleanest; ask).
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

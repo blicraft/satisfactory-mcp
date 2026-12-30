@@ -44,36 +44,92 @@ REBUILD_RE = re.compile(r"\b(?:re)?build\b.*\bvertical|\bvertical\b.*\b(?:base|t
 
 # ---- what is there ----
 
-def survey(call: Call, x: float, y: float, radius: float = 50.0) -> dict[str, Any] | None:
-    """The ore line nearest (x, y): its Miner, the machines per stage in chain order, its boxes, belts and
-    splitters/mergers. None when there's no Miner with machines around it."""
+def _key(m: dict[str, Any]) -> tuple[int, int, int]:
+    return (round(m["x"]), round(m["y"]), round(m["z"]))
+
+
+def survey(call: Call, x: float, y: float, radius: float = 60.0) -> dict[str, Any] | None:
+    """The ore line from the Miner nearest (x, y), found by following its belts (each connection's peer, from the
+    mod): the machines per stage, its splitters/mergers, its boxes and its own belts. Nothing else nearby counts
+    (Dec 29: "everything within 50 m" took down the Rotor's boxes and the start of the rods belt).
+    {"refuse": why} when taking it down would cut something outside the line."""
     ms = call("get_machine_status", near_x=x, near_y=y, near_z=0, radius_m=radius, limit=100).get("machines", [])
     miners = [m for m in ms if "Miner" in m["class"]]
     if not miners:
         return None
     miner = min(miners, key=lambda m: math.dist((m["x"], m["y"]), (x, y)))
+    out = next((c for c in miner.get("connections", []) if c["dir"] == "out"), None)
+    if out is None or not out.get("connected"):
+        return None
+    if any("peer" not in c for m in ms for c in m.get("connections", []) if c.get("connected")):
+        return {"refuse": "the mod is too old to follow belts (no peer on connections)"}
+    by_key: dict[tuple[int, int, int], dict[str, Any]] = {}
+
+    def node(peer: dict[str, Any]) -> dict[str, Any] | None:
+        k = _key(peer)
+        if k not in by_key:
+            got = call("get_machine_status", near_x=peer["x"], near_y=peer["y"], near_z=peer["z"], radius_m=1.0,
+                       limit=3).get("machines", [])
+            hit = min(got, key=lambda m: math.dist((m["x"], m["y"], m["z"]), (peer["x"], peer["y"], peer["z"])),
+                      default=None)
+            if hit is None:
+                return None
+            by_key[k] = hit
+        return by_key[k]
+
+    line: dict[tuple[int, int, int], dict[str, Any]] = {}
+    todo = [c["peer"] for c in miner["connections"] if c["dir"] == "out" and c.get("peer")]
+    while todo:
+        m = node(todo.pop())
+        if m is None or _key(m) in line:
+            continue
+        cls = m["class"]
+        if not (cls in QUERY or "ConveyorAttachment" in cls or "StorageContainer" in cls):
+            return {"refuse": f"the line runs into a {cls.replace('Build_', '').replace('_C', '')}, which I won't take down"}
+        line[_key(m)] = m
+        if "StorageContainer" in cls:  # go on past a box only into the line's next machines
+            peers = [c["peer"] for c in m["connections"] if c["dir"] == "out" and c.get("peer")]
+            nxt = [node(p) for p in peers]
+            if any(n is None or n["class"] not in QUERY for n in nxt):
+                where = ", ".join(n["class"].replace("Build_", "").replace("_C", "") for n in nxt if n)
+                return {"refuse": f"its box at ({m['x']:.0f}, {m['y']:.0f}) feeds {where or 'something'} outside "
+                                  "the line, and a rebuild would cut that off"}
+            todo += peers
+        else:
+            todo += [c["peer"] for c in m["connections"] if c["dir"] == "out" and c.get("peer")]
+    # Nothing outside may feed into the line (another line merging in, a box topping it up).
+    mk = _key(miner)
+    for m in line.values():
+        for c in m["connections"]:
+            if c["dir"] == "in" and c.get("peer") and _key(c["peer"]) not in line and _key(c["peer"]) != mk:
+                return {"refuse": f"something outside the line feeds into it at ({m['x']:.0f}, {m['y']:.0f})"}
     prods: dict[str, list[dict[str, Any]]] = {}
-    for m in ms:
+    for m in line.values():
         if m["class"] in QUERY and m.get("recipeProducts"):
             prods.setdefault(m["recipeProducts"][0]["item"], []).append(m)
     chain = max((chain_for(p) or [] for p in prods), key=len, default=[])
-    if not chain or any(p not in prods for p in chain):
-        return None
-    boxes = [m for m in ms if "StorageContainer" in m["class"]]
+    if not chain or any(p not in prods for p in chain) or len(prods) != len(chain):
+        return {"refuse": "its machines don't make one chain from the ore (" + ", ".join(prods) + ")"}
+    if any(len(prods[p]) > MAX_PER_FLOOR for p in chain):
+        return {"refuse": f"a stage has more than {MAX_PER_FLOOR} machines; I can't split a stage over floors yet"}
+    boxes = [m for m in line.values() if "StorageContainer" in m["class"]]
     after: dict[str, dict[str, Any]] = {}
-    for b in boxes:
-        held = set(b.get("storedItems") or {})  # {item: count}
-        for p in chain:
-            if p in held:
-                after[p] = b
-    joints = [m for m in ms if "ConveyorAttachment" in m["class"]]
-    # The line's own belts only: each starts at an output of one of its pieces (a belt's location is its start).
-    outs = [c for m in [miner, *joints, *boxes, *(m for p in chain for m in prods[p])]
-            for c in m.get("connections", []) if c["dir"] == "out"]
-    found = call("find_buildables", near_x=x, near_y=y, near_z=0, radius_m=radius + 30, limit=400)
+    for b in boxes:  # which stage a box sits after: what feeds it
+        src = next((c["peer"] for c in b["connections"] if c["dir"] == "in" and c.get("peer")), None)
+        seen, feeder = set(), by_key.get(_key(src)) if src else None
+        while feeder is not None and feeder["class"] not in QUERY and _key(feeder) not in seen:
+            seen.add(_key(feeder))
+            up = next((c["peer"] for c in feeder["connections"] if c["dir"] == "in" and c.get("peer")), None)
+            feeder = by_key.get(_key(up)) if up else None
+        if feeder is not None and feeder.get("recipeProducts"):
+            after[feeder["recipeProducts"][0]["item"]] = b
+    joints = [m for m in line.values() if "ConveyorAttachment" in m["class"]]
+    # Its own belts: each starts at an output of the Miner or of a piece of the line (a belt's location is its start).
+    outs = [c for m in [miner, *line.values()] for c in m.get("connections", []) if c["dir"] == "out" and c.get("connected")]
+    found = call("find_buildables", name="ConveyorBelt", near_x=miner["x"], near_y=miner["y"], near_z=miner["z"],
+                 radius_m=radius + 60, limit=400)
     belt_starts = [i for i in found.get("items", []) if "ConveyorBelt" in i["class"]
-                   and any(math.dist((i["x"], i["y"], i["z"]), (c["cx"], c["cy"], c["cz"])) < 1.5 for c in outs)]
-    out = next((c for c in miner.get("connections", []) if c["dir"] == "out"), None)
+                   and any(math.dist((i["x"], i["y"], i["z"]), (c["cx"], c["cy"], c["cz"])) < 1.0 for c in outs)]
     return {"miner": miner, "minerOut": out, "chain": chain, "stages": [prods[p] for p in chain],
             "boxAfter": {p: after.get(p) for p in chain}, "boxes": boxes, "joints": joints, "belts": belt_starts}
 
@@ -161,12 +217,14 @@ class Builder:
         self.problems.append(f"{what}: {r.get('reasons') or r.get('error')}")
         return False
 
-    def deck(self, k: int, nu: int, nv: int) -> None:
+    def deck(self, k: int, nu: int, nv: int, pad: list[list[float]] | None = None) -> None:
         top = self.z1 + k * FLOOR_H
         items = []
         for i in range(nu):
             for j in range(nv):
                 x, y = self.f.xy(i * CELL + CELL / 2, j * CELL + CELL / 2)
+                if k == 0 and pad and any(abs(px - x) < 3 and abs(py - y) < 3 for px, py in pad):
+                    continue  # the old pad's tile is floor 1 here
                 items.append({"query": DECK_Q, "x": x, "y": y, "z": top - 0.5, "flat_z": top - 0.5, "at_z": True})
         r = self.call("build_many", items=items)
         self.counts["foundations"] += int(r.get("built", 0))
@@ -223,41 +281,97 @@ def _near(cs: list[dict[str, Any]], to: dict[str, Any]) -> dict[str, Any] | None
     return min(cs, key=lambda c: math.dist((c["cx"], c["cy"]), (to["cx"], to["cy"])), default=None)
 
 
-def build_tower(call: Call, base: dict[str, Any], side: int = 0) -> dict[str, Any]:
-    """The new tower beside the Miner (after teardown). side: which way the floors reach across (+1/-1)."""
+def _frame(base: dict[str, Any], side: int) -> Frame:
     miner, out = base["miner"], base["minerOut"]
     ux, uy = out["cx"] - miner["x"], out["cy"] - miner["y"]
     n = math.hypot(ux, uy) or 1.0
     u = (round(ux / n), round(uy / n))  # floors run on from the Miner, on the world grid
-    if not side:  # the lower side (Steve's copper line: a 36 m hill on one side)
-        side = min((1, -1), key=lambda sd: _top_ground(call, out, u, sd))
     v = (-u[1] * side, u[0] * side)
-    # The deck's start edge: the first grid line 2 m past the Miner's output; its hallway edge on the output's line.
-    def edge(p: float, d: int) -> float:
+
+    def edge(p: float, d: int) -> float:  # the deck's start: the first grid line 2 m past the Miner's output
         return (math.ceil if d > 0 else math.floor)((p + 2.0 * d) / CELL) * CELL
     ou = edge(out["cx"] if u[0] else out["cy"], u[0] or u[1])
-    ov = round((out["cy"] if u[0] else out["cx"]) / CELL) * CELL
-    ox, oy = (ou, ov) if u[0] else (ov, ou)
-    f = Frame(ox, oy, u, v)
+    ov = round((out["cy"] if u[0] else out["cx"]) / CELL) * CELL  # the hallway edge on the output's line
+    return Frame(*((ou, ov) if u[0] else (ov, ou)), u, v)
+
+
+def _floors(base: dict[str, Any]) -> list[dict[str, Any]]:
     classes = [QUERY[s[0]["class"]] for s in base["stages"]]
     counts = [min(len(s), MAX_PER_FLOOR) for s in base["stages"]]
-    floors = plan_floors(base["chain"], counts, classes, {p: b is not None for p, b in base["boxAfter"].items()})
-    nu, nv = deck_size(floors)
-    g = call("ground_grid", x0=min(f.xy(0, 0)[0], f.xy(nu * CELL, nv * CELL)[0]),
-             y0=min(f.xy(0, 0)[1], f.xy(nu * CELL, nv * CELL)[1]),
-             x1=max(f.xy(0, 0)[0], f.xy(nu * CELL, nv * CELL)[0]),
-             y1=max(f.xy(0, 0)[1], f.xy(nu * CELL, nv * CELL)[1]), step_m=2.0)
-    ground = sorted(z for z in g.get("floor", []) if z is not None)
-    # Most of the ground, not its highest point (a 31 m reading once put the first floor 36 m over the Miner),
-    # and never far above the Miner's output: its belt must climb onto floor 1.
-    z1 = math.ceil(ground[int(len(ground) * 0.9)]) + 0.5 if ground else out["cz"] + 1.0
-    z1 = min(z1, math.floor(out["cz"] + 7.0) + 0.5)
+    return plan_floors(base["chain"], counts, classes, {p: b is not None for p, b in base["boxAfter"].items()})
+
+
+def site(call: Call, base: dict[str, Any]) -> dict[str, Any]:
+    """Where the tower goes, chosen BEFORE anything is taken down: the side of the Miner's output with nothing
+    standing in the way (other machines, belts, foundations; the line's own pieces will be gone) and no rock coming
+    up through floor 1 (by the HUB a Smelter didn't fit; a rock spire once ran through two floors).
+    {"side", "z1", "nu", "nv"} or {"refuse": why}."""
+    nu, nv = deck_size(_floors(base))
+    own = {_key(m) for m in [*base["boxes"], *base["joints"], *(m for st in base["stages"] for m in st)]}
+    own_belts = {(round(b["x"]), round(b["y"])) for b in base["belts"]}
+    out = base["minerOut"]
+    best = None
+    for side in (1, -1):
+        f = _frame(base, side)
+        (ax, ay), (bx, by) = f.xy(-2, -4), f.xy(nu * CELL + 2, nv * CELL + 2)  # the lifts stand just off the edge
+        x0, x1, y0, y1 = min(ax, bx), max(ax, bx), min(ay, by), max(ay, by)
+        g = call("ground_grid", x0=x0, y0=y0, x1=x1, y1=y1, step_m=2.0)
+        mine = [(m["x"], m["y"]) for m in [*base["boxes"], *base["joints"], *(m for st in base["stages"] for m in st)]]
+        nx_, st_ = g.get("nx", 1), g.get("step", 2.0)
+        ground = sorted(z for k, z in enumerate(g.get("floor", [])) if z is not None  # not the line's own pieces
+                        and not any(math.dist((g["x0"] + (k % nx_) * st_, g["y0"] + (k // nx_) * st_), p) < 3.0 for p in mine))
+        if not ground:
+            continue
+        z1 = math.ceil(ground[int(len(ground) * 0.9)]) + 0.5
+        z1 = min(z1, math.floor(out["cz"] + 7.0) + 0.5)  # the Miner's belt must climb onto floor 1
+        rock = sum(1 for z in ground if z > z1 + 2.0)
+        cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
+        r = math.hypot(x1 - x0, y1 - y0) / 2
+        items = call("find_buildables", near_x=cx, near_y=cy, near_z=z1, radius_m=r + 2, limit=400).get("items", [])
+        top = z1 + len(_floors(base)) * FLOOR_H
+        blockers = [i for i in items if x0 <= i["x"] <= x1 and y0 <= i["y"] <= y1 and z1 - 6 <= i["z"] <= top
+                    and "Miner" not in i["class"] and _key(i) not in own
+                    and (round(i["x"]), round(i["y"])) not in own_belts and "PowerLine" not in i["class"]]
+        tiles = [t for t in call("lightweight_list", x=cx, y=cy, radius_m=r + 2).get("items", [])
+                 if x0 <= t["x"] <= x1 and y0 <= t["y"] <= y1 and z1 - 6 <= t["z"] <= top]
+        pad: list[list[float]] = []
+        if tiles:  # a flat foundation pad on the ground (the old line stood on one): it becomes floor 1
+            # A tile's top from its own height (8x1: 0.5 m over its centre); a probe hit crates lying on it.
+            tops = [t["z"] + {"8x1": 0.5, "8x2": 1.0, "8x4": 2.0}.get(next((k for k in ("8x1", "8x2", "8x4") if k in t["cls"]), "8x1"), 0.5)
+                    for t in tiles]
+            if tops and max(tops) - min(tops) < 0.6 and max(tops) <= out["cz"] + 8.0:
+                z1 = round(max(tops), 2)
+                rock = sum(1 for z in ground if z > z1 + 2.0)
+                pad = [[t["x"], t["y"]] for t in tiles]
+                tiles = []
+        score = (len(blockers) + len(tiles), rock)
+        if best is None or score < best[0]:
+            best = (score, {"side": side, "z1": z1, "nu": nu, "nv": nv, "pad": pad,
+                            "blockers": [b["class"].replace("Build_", "").replace("_C", "") for b in blockers][:4]
+                                        + (["foundations"] if tiles else [])})
+    if best is None:
+        return {"refuse": "I couldn't read the ground by the Miner"}
+    (busy, rock), s = best
+    if busy:
+        return {"refuse": "there's no clear spot for the tower by the Miner (in the way: " + ", ".join(s["blockers"]) + ")"}
+    if rock > 6:
+        return {"refuse": "rock or a hillside comes up where the tower would stand, on both sides of the Miner"}
+    return s
+
+
+def build_tower(call: Call, base: dict[str, Any], where: dict[str, Any]) -> dict[str, Any]:
+    """The new tower beside the Miner (after teardown), at the site() picked."""
+    out = base["minerOut"]
+    f = _frame(base, where["side"])
+    u, v, ox, oy = f.u, f.v, f.ox, f.oy
+    floors = _floors(base)
+    nu, nv, z1 = where["nu"], where["nv"], where["z1"]
     B = Builder(call, f, z1)
     feed = out  # the free output that carries this floor's input
     poles: list[dict[str, Any]] = []
     for k, fl in enumerate(floors):
         top = z1 + k * FLOOR_H
-        B.deck(k, nu, nv)
+        B.deck(k, nu, nv, where.get("pad"))
         L = nu * CELL
         mir = (lambda p: p) if k % 2 == 0 else (lambda p: L - p)
         du = 1.0 if k % 2 == 0 else -1.0
@@ -393,11 +507,17 @@ def rebuild(call: Call, near: tuple[float, float], resume: bool = False) -> dict
         base = survey(call, *near)
         if not base:
             return {"error": "I found no Miner line near you to rebuild (a Miner with smelters and constructors)"}
+        if "refuse" in base:
+            return {"error": "I left that line as it is: " + base["refuse"]}
+        where = site(call, base)
+        if "refuse" in where:
+            return {"error": "I left that line as it is: " + where["refuse"]}
+        base["site"] = where
         SURVEY_FILE.parent.mkdir(parents=True, exist_ok=True)
         SURVEY_FILE.write_text(json.dumps(base))
         call("save_game", name="MCP before tower")
         td = teardown(call, base)
-    r = build_tower(call, base)
+    r = build_tower(call, base, base.get("site") or site(call, base))
     names = " -> ".join(base["chain"])
     floors = ", ".join(f"floor {k + 1}: {len(s)} {QUERY[s[0]['class']]}" for k, s in enumerate(base["stages"]))
     kept = "".join(f"; the old box at ({b['x']:.0f}, {b['y']:.0f}) still holds items, so I left it standing"

@@ -236,7 +236,7 @@ class Crew:
     def _rebuild(self, bot: str, text: str, m: dict[str, Any]) -> bool:
         """'rebuild that line': suggest taking down the nearest line a bot built and building it again; wait for a yes."""
         r = REBUILD_RE.match(text.strip())
-        if not r:
+        if not r or tower.REBUILD_RE.search(text):  # "rebuild this base vertical" is a tower, not the flat line again
             return False
         name = re.sub(r"\s+(line|setup|one)$", "", r.group(1) or "", flags=re.I)
         product = line_product(name) if name else None
