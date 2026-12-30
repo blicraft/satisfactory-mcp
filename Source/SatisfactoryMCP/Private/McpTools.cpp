@@ -41,6 +41,7 @@
 #include "Hologram/FGHologram.h"
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGSplineHologram.h"
+#include "Buildables/FGBuildableConveyorBelt.h"
 #include "Hologram/FGWireHologram.h"
 #include "Hologram/FGResourceExtractorHologram.h"
 #include "Hologram/FGConveyorLiftHologram.h"
@@ -561,21 +562,88 @@ namespace
 		{
 			return {true, TEXT("{\"error\":\"no active game world\"}")};
 		}
+		bool bSkip = false;  // skip_machines: see through machines, boxes, belts (floors still count)
+		Args->TryGetBoolField(TEXT("skip_machines"), bSkip);
 		FString Result;
-		RunOnGameThread([&World, X, Y, &Result]()
+		RunOnGameThread([&World, X, Y, bSkip, &Result]()
 		{
 			FHitResult Hit;
 			const FVector Start(X * 100.0, Y * 100.0, 50000.0);
 			const FVector End(X * 100.0, Y * 100.0, -50000.0);
 			FCollisionQueryParams Q(SCENE_QUERY_STAT(McpGroundZ), false);
-			if (World->LineTraceSingleByChannel(Hit, Start, End, ECC_WorldStatic, Q))
+			bool bHit = World->LineTraceSingleByChannel(Hit, Start, End, ECC_WorldStatic, Q);
+			// A long belt's planner read a box's lid as a cliff (Dec 29): trace again past buildable actors.
+			for (int32 k = 0; bSkip && bHit && k < 12 && Hit.GetActor() && Hit.GetActor()->IsA(AFGBuildable::StaticClass()); ++k)
 			{
-				Result = FString::Printf(TEXT("{\"groundZ_m\":%.2f}"), Hit.ImpactPoint.Z / 100.0);
+				Q.AddIgnoredActor(Hit.GetActor());
+				bHit = World->LineTraceSingleByChannel(Hit, Start, End, ECC_WorldStatic, Q);
+			}
+			if (bHit)
+			{
+				Result = FString::Printf(TEXT("{\"groundZ_m\":%.2f,\"hit\":\"%s\"}"), Hit.ImpactPoint.Z / 100.0,
+					Hit.GetActor() ? *Hit.GetActor()->GetClass()->GetName() : TEXT("?"));
 			}
 			else
 			{
 				Result = TEXT("{\"groundZ_m\":null}");
 			}
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
+	// Heights over an area in one call, for planning a long belt (Dec 29): floor = terrain or foundations (machines,
+	// boxes and belts seen through), top = the first thing hit, so top above floor means something stands there.
+	FMcpToolResult ToolGroundGrid(const TSharedPtr<FJsonObject>& Args)
+	{
+		double X0 = 0, Y0 = 0, X1 = 0, Y1 = 0, Step = 4.0;
+		if (!Args->TryGetNumberField(TEXT("x0"), X0) || !Args->TryGetNumberField(TEXT("y0"), Y0) ||
+			!Args->TryGetNumberField(TEXT("x1"), X1) || !Args->TryGetNumberField(TEXT("y1"), Y1))
+		{
+			return {true, TEXT("{\"error\":\"x0,y0,x1,y1 (meters) required\"}")};
+		}
+		Args->TryGetNumberField(TEXT("step_m"), Step);
+		Step = FMath::Max(1.0, Step);
+		if (X1 < X0) Swap(X0, X1);
+		if (Y1 < Y0) Swap(Y0, Y1);
+		const int32 NX = FMath::FloorToInt((X1 - X0) / Step) + 1, NY = FMath::FloorToInt((Y1 - Y0) / Step) + 1;
+		if ((int64)NX * NY > 40000)
+		{
+			return {true, FString::Printf(TEXT("{\"error\":\"too many samples (%d x %d, at most 40000): use a bigger step_m\"}"), NX, NY)};
+		}
+		UWorld* World = GetGameWorld();
+		if (!World)
+		{
+			return {true, TEXT("{\"error\":\"no active game world\"}")};
+		}
+		FString Result;
+		RunOnGameThread([&World, X0, Y0, Step, NX, NY, &Result]()
+		{
+			FString Floor, Top;
+			Floor.Reserve(NX * NY * 7);
+			Top.Reserve(NX * NY * 7);
+			for (int32 j = 0; j < NY; ++j)
+			{
+				for (int32 i = 0; i < NX; ++i)
+				{
+					const FVector Start((X0 + i * Step) * 100.0, (Y0 + j * Step) * 100.0, 50000.0);
+					const FVector End(Start.X, Start.Y, -50000.0);
+					FCollisionQueryParams Q(SCENE_QUERY_STAT(McpGroundGrid), false);
+					FHitResult Hit;
+					bool bHit = World->LineTraceSingleByChannel(Hit, Start, End, ECC_WorldStatic, Q);
+					const FString T = bHit ? FString::Printf(TEXT("%.1f"), Hit.ImpactPoint.Z / 100.0) : TEXT("null");
+					for (int32 k = 0; bHit && k < 12 && Hit.GetActor() && Hit.GetActor()->IsA(AFGBuildable::StaticClass()); ++k)
+					{
+						Q.AddIgnoredActor(Hit.GetActor());
+						bHit = World->LineTraceSingleByChannel(Hit, Start, End, ECC_WorldStatic, Q);
+					}
+					const FString F = bHit ? FString::Printf(TEXT("%.1f"), Hit.ImpactPoint.Z / 100.0) : TEXT("null");
+					const TCHAR* Sep = (i == 0 && j == 0) ? TEXT("") : TEXT(",");
+					Floor += Sep + F;
+					Top += Sep + T;
+				}
+			}
+			Result = FString::Printf(TEXT("{\"x0\":%.2f,\"y0\":%.2f,\"step\":%.2f,\"nx\":%d,\"ny\":%d,\"floor\":[%s],\"top\":[%s]}"),
+				X0, Y0, Step, NX, NY, *Floor, *Top);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -2518,7 +2586,9 @@ namespace
 				if (bFreeEnd)  // where the next belt of a long run starts: this belt's own loose output, on its pole
 				{
 					FString EInfo;
-					if (UFGFactoryConnectionComponent* E = FindConnectorNear(World, B, 800.0, true, EInfo); E && !E->IsConnected())
+					// Only a belt's own loose end counts (a nearby lift's or machine's free output once came back here).
+					UFGFactoryConnectionComponent* E = FindConnectorNear(World, B, 300.0, true, EInfo);
+					if (E && !E->IsConnected() && E->GetOuterBuildable() && E->GetOuterBuildable()->IsA(AFGBuildableConveyorBelt::StaticClass()))
 					{
 						const FVector EL = E->GetComponentLocation();
 						FreeEnd = FString::Printf(TEXT(",\"freeEnd\":{\"x\":%.2f,\"y\":%.2f,\"z\":%.2f}"), EL.X / 100.0, EL.Y / 100.0, EL.Z / 100.0);
@@ -4957,7 +5027,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters). Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"set_recipe","description":"Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z","product"]}},
-	{"name":"get_ground_z","description":"Terrain/building surface Z (meters) at x,y via down-ward trace. Args: x,y (meters).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"}},"required":["x","y"]}},
+	{"name":"get_ground_z","description":"Terrain/building surface Z (meters) at x,y via down-ward trace; hit = what it landed on. Args: x,y (meters), skip_machines (bool: see through machines, containers and belts; floors still count).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"skip_machines":{"type":"boolean"}},"required":["x","y"]}},
 	{"name":"resource_node","description":"Inspect nearest resource node: occupied flag, fix_miner assigns the node to a nearby spawned miner (vanilla SetResourceNode path). Args: x, y (meters), radius_m (default 40), clear_occupied (bool), fix_miner (bool), step (int, diagnostics).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius_m":{"type":"number"},"clear_occupied":{"type":"boolean"},"fix_miner":{"type":"boolean"}},"required":["x","y"]}},
 	{"name":"get_resource_nodes","description":"Resource nodes: resource name, purity (Impure/Normal/Pure), kind (node, or deposit: hand-mining only, no Miner), location in meters. Args: limit (default 60).","inputSchema":{"type":"object","properties":{"limit":{"type":"integer"}}}},
 	{"name":"list_recipes","description":"Game crafting/build recipes (products + ingredients with display names; buildable recipes marked with hologram class). Args: item (substring filter on product names, e.g. 'conveyor'), limit (default 40).","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"limit":{"type":"integer"}}}},
@@ -4974,6 +5044,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's other end, the build gun's second click; at a free belt end or port the lift snaps onto it, and from an output with a lower top_z it carries items down), snap (bool, default true: splitters/mergers snap onto the nearest belt; false places one on the floor), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"top_z":{"type":"number"},"snap":{"type":"boolean"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
 	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)). No input connector near to_*: the belt ends free on a conveyor pole (the game allows about 56 m a belt); the result's freeEnd is where the next belt of a long run starts.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
+	{"name":"ground_grid","description":"Heights over an area in one call (planning long belts): row by row from x0,y0, nx per row. floor = terrain or foundations with machines, containers and belts seen through; top = the first thing hit (top above floor: something stands there). Args: x0,y0,x1,y1 (meters), step_m (default 4; at most 40000 samples).","inputSchema":{"type":"object","properties":{"x0":{"type":"number"},"y0":{"type":"number"},"x1":{"type":"number"},"y1":{"type":"number"},"step_m":{"type":"number"}},"required":["x0","y0","x1","y1"]}},
 )json";
 	static const TCHAR* ToolsJsonB = LR"json(
 	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Fair play: refuses a line longer than the game allows (wireMaxM in power_check) or to a connector with no free slot (a Power Pole Mk.1 takes 4 wires). Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
@@ -5124,6 +5195,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("set_recipe"))
 	{
 		return ToolSetRecipe(Args);
+	}
+	if (ToolName == TEXT("ground_grid"))
+	{
+		return ToolGroundGrid(Args);
 	}
 	if (ToolName == TEXT("get_ground_z"))
 	{

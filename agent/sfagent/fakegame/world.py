@@ -510,6 +510,17 @@ class FakeWorld:
         self._event(a, "build", id=-1 - f["idx"], cls=FOUNDATION_CLS, query=FOUNDATION_PRODUCT, x=x, y=y, z=z, yaw=f["yaw"], node=None)
         return {"built": FOUNDATION_CLS, "at": at, "yaw": f["yaw"], "children": 0, "extraCostDeducted": 0}
 
+    def t_ground_grid(self, a):
+        x0, x1 = sorted((float(a["x0"]), float(a["x1"])))
+        y0, y1 = sorted((float(a["y0"]), float(a["y1"])))
+        step = max(1.0, float(a.get("step_m", 4)))
+        nx, ny = int((x1 - x0) // step) + 1, int((y1 - y0) // step) + 1
+        if nx * ny > 40000:
+            return {"error": "too many samples"}
+        floor = [self.t_get_ground_z({"x": x0 + i * step, "y": y0 + j * step})["groundZ_m"]
+                 for j in range(ny) for i in range(nx)]
+        return {"x0": x0, "y0": y0, "step": step, "nx": nx, "ny": ny, "floor": floor, "top": list(floor)}
+
     def t_lightweight_list(self, a):
         x, y = float(a["x"]), float(a["y"])
         r = float(a.get("radius_m", 50))

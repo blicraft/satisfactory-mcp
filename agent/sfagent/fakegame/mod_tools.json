@@ -102,7 +102,7 @@
  },
  {
   "name": "get_ground_z",
-  "description": "Terrain/building surface Z (meters) at x,y via down-ward trace. Args: x,y (meters).",
+  "description": "Terrain/building surface Z (meters) at x,y via down-ward trace; hit = what it landed on. Args: x,y (meters), skip_machines (bool: see through machines, containers and belts; floors still count).",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -111,6 +111,9 @@
     },
     "y": {
      "type": "number"
+    },
+    "skip_machines": {
+     "type": "boolean"
     }
    },
    "required": [
@@ -383,7 +386,7 @@
  },
  {
   "name": "build",
-  "description": "Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's top, the build gun's second click), snap (bool, default true: splitters/mergers snap onto the nearest belt; false places one on the floor), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).",
+  "description": "Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's other end, the build gun's second click; at a free belt end or port the lift snaps onto it, and from an output with a lower top_z it carries items down), snap (bool, default true: splitters/mergers snap onto the nearest belt; false places one on the floor), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -428,7 +431,7 @@
  },
  {
   "name": "build_belt",
-  "description": "Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)).",
+  "description": "Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)). No input connector near to_*: the belt ends free on a conveyor pole (the game allows about 56 m a belt); the result's freeEnd is where the next belt of a long run starts.",
   "inputSchema": {
    "type": "object",
    "properties": {
@@ -544,6 +547,36 @@
    },
    "required": [
     "items"
+   ]
+  }
+ },
+ {
+  "name": "ground_grid",
+  "description": "Heights over an area in one call (planning long belts): row by row from x0,y0, nx per row. floor = terrain or foundations with machines, containers and belts seen through; top = the first thing hit (top above floor: something stands there). Args: x0,y0,x1,y1 (meters), step_m (default 4; at most 40000 samples).",
+  "inputSchema": {
+   "type": "object",
+   "properties": {
+    "x0": {
+     "type": "number"
+    },
+    "y0": {
+     "type": "number"
+    },
+    "x1": {
+     "type": "number"
+    },
+    "y1": {
+     "type": "number"
+    },
+    "step_m": {
+     "type": "number"
+    }
+   },
+   "required": [
+    "x0",
+    "y0",
+    "x1",
+    "y1"
    ]
   }
  },
