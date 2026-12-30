@@ -106,6 +106,11 @@ An AI bot for Satisfactory that works with any LLM.
   poles, boxes rebuilt with out facing +v. Lessons: Steve's typo "framwork" (FACTORY_RE now "versatile fra\w*");
   a hand-mining rock on a node: mine it with hands; check get_game_info worldTimeSeconds before debugging "nothing
   moves" (the game was paused in a menu).
+- Crossed belts (Dec 30, Steve: "rusty is still crossing over lines"): build_production_line picked each merger input
+  nearest to one machine at a time; the distances tied within 0.1 m and the east machine got the west input, its belt
+  looping over the middle one. macros.side_ports now matches a whole row to ports by side. scripts/fix_crossed.py
+  re-belts crossed side belts in the newest 4 lines (fixed 4 mergers: rod, wire, 2 plate). See the game: scripts/
+  playtest.py screenshot() captures the game window. devcycle/.tokpath is a /c/... path: turn it into C:/ for Rusty.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 
