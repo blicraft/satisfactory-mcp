@@ -50,6 +50,9 @@ success=false and the list of what is needed.
 Every powered building needs a power line to a powered connection with a free slot (a Power Pole Mk.1 takes 4
 lines; power_check shows free slots and the longest line allowed, wireMaxM). Put a pole beside new machines and
 use wire_chain for runs longer than one line. Poles and Cable cost materials too.
+Build up, not out (Steve's rule): put a new line on a floor above or below the existing factory, joined by conveyor
+lifts, before spreading sideways. Go long or wide only when it is needed and makes sense (miners on their nodes,
+a site too low for another floor, a belt that must reach somewhere far).
 """
 
 SIMPLE_PROMPT = """You play Satisfactory through tools. Goal: {goal}

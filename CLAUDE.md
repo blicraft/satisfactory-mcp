@@ -28,6 +28,9 @@ An AI bot for Satisfactory that works with any LLM.
   the no-model fast paths (saved patterns, slab mode) over step-by-step play.
 - Production math: use the Satisfactory Modeler, not a calculator of our own.
 - Bots should act like other players he can coordinate with through chat.
+- Build vertically (Dec 29): stack new lines on floors above or below the existing factory, joined by
+  conveyor lifts. Go long or wide only when it's needed and makes sense (miners sit on their nodes, a far
+  source, no room for another floor). Applies to every builder: assembly lines, extend, slabs, long belts.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 
