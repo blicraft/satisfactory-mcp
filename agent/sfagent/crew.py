@@ -21,7 +21,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import advisor, assembly, belts, extend, research, storage, tower
+from . import quota, advisor, assembly, belts, extend, research, storage, tower
 from .gamedata import RAW_RESOURCES, RECIPES
 from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there, take_down
 from .macros import build_production_line, needs_short, where
@@ -438,6 +438,15 @@ class Crew:
                                steps=[advisor.Step(f"add a machine making {target} after the line's box", "extend_line",
                                                    {"product": target, **({"near": [float(at.group(1)), float(at.group(2))]} if at else {})})]))
             return True
+        q = quota.parse(t)
+        if q:  # "shut the factories down once 1000 smart plating are in the elevator": a watch, no model
+            self.say(bot, quota.start(self._call, *q))
+            return True
+        r = quota.RESUME_RE.search(t)
+        if r and not quota.parse(t):
+            item = quota.ITEMS[r.group(1).split()[0].lower()]
+            self.say(bot, f"Resumed {quota.pause(self._call, item, paused=False)} machines making {item}.")
+            return True
         if assembly.ELEVATOR_RE.search(t):  # "make smart plating for the space elevator": a cell feeding it, no model
             part = "Smart Plating"
             self._assign(Order(bot, f"build an Assembler making {part} beside the Space Elevator", m["sender"], m["id"],
@@ -619,6 +628,9 @@ class Crew:
             return
         bot = next(iter(self.workers))
         msgs, plan = self.progress.check(self._call, bot, self.lines.all() if self.lines is not None else None)
+        q = quota.check(self._call)
+        if q:
+            msgs = [*msgs, q]
         for m in msgs:
             self.say(bot, m)
         if plan and bot not in self.pending:

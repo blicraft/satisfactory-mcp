@@ -472,6 +472,50 @@ namespace
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
 
+	FMcpToolResult ToolSetPaused(const TSharedPtr<FJsonObject>& Args)
+	{
+		double X = 0, Y = 0, Z = 0, Radius = 20.0;
+		bool bPaused = true;
+		if (!Args->TryGetNumberField(TEXT("x"), X) || !Args->TryGetNumberField(TEXT("y"), Y) || !Args->TryGetNumberField(TEXT("z"), Z))
+		{
+			return {true, TEXT("{\"error\":\"x,y,z (meters) required\"}")};
+		}
+		Args->TryGetNumberField(TEXT("radius_m"), Radius);
+		Args->TryGetBoolField(TEXT("paused"), bPaused);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, X, Y, Z, Radius, bPaused, &Result]()
+		{
+			const FVector C(X * 100.0, Y * 100.0, Z * 100.0);
+			int32 N = 0;
+			TArray<TSharedPtr<FJsonValue>> Arr;
+			for (TActorIterator<AFGBuildableManufacturer> It(World); It; ++It)
+			{
+				if (!*It || !IsValid(*It)) continue;
+				if (FVector::Dist((*It)->GetActorLocation(), C) > Radius * 100.0) continue;
+				(*It)->SetIsProductionPaused(bPaused);
+				++N;
+				if (Arr.Num() < 40)
+				{
+					const FVector L = (*It)->GetActorLocation() / 100.0;
+					TSharedRef<FJsonObject> O = MakeShared<FJsonObject>();
+					O->SetStringField(TEXT("class"), (*It)->GetClass()->GetName());
+					O->SetNumberField(TEXT("x"), FMath::RoundToDouble(L.X * 10) / 10);
+					O->SetNumberField(TEXT("y"), FMath::RoundToDouble(L.Y * 10) / 10);
+					O->SetNumberField(TEXT("z"), FMath::RoundToDouble(L.Z * 10) / 10);
+					Arr.Add(MakeShared<FJsonValueObject>(O));
+				}
+			}
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			Root->SetBoolField(TEXT("paused"), bPaused);
+			Root->SetNumberField(TEXT("count"), N);
+			Root->SetArrayField(TEXT("machines"), Arr);
+			Result = FinishJson(Root);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
 	FMcpToolResult ToolSetRecipe(const TSharedPtr<FJsonObject>& Args)
 	{
 		double X = 0, Y = 0, Z = 0;
@@ -3397,6 +3441,27 @@ namespace
 			Pw->SetNumberField(TEXT("availableMW"), FMath::RoundToDouble(CapMW * 10.0) / 10.0);
 			Pw->SetNumberField(TEXT("usedMW"), FMath::RoundToDouble(UseMW * 10.0) / 10.0);
 			Root->SetObjectField(TEXT("power"), Pw);
+			// Space Elevator: what the phase it is working toward still needs.
+			if (AFGGamePhaseManager* PM = AFGGamePhaseManager::Get(World))
+			{
+				TSharedRef<FJsonObject> El = MakeShared<FJsonObject>();
+				El->SetNumberField(TEXT("phase"), PM->GetGamePhaseIndexFromGamePhase(PM->GetCurrentGamePhase()));
+				El->SetBoolField(TEXT("hasTarget"), PM->GetTargetGamePhase() != nullptr);
+				TArray<FRemainingPhaseCost> Rem;
+				PM->GetRemainingPhaseCosts(Rem);
+				TArray<TSharedPtr<FJsonValue>> Arr;
+				for (const FRemainingPhaseCost& C : Rem)
+				{
+					if (!C.ItemClass) continue;
+					TSharedRef<FJsonObject> O = MakeShared<FJsonObject>();
+					O->SetStringField(TEXT("item"), UFGItemDescriptor::GetItemName(C.ItemClass).ToString());
+					O->SetNumberField(TEXT("need"), C.TotalCost);
+					O->SetNumberField(TEXT("paid"), C.TotalCost - C.RemainingCost);
+					Arr.Add(MakeShared<FJsonValueObject>(O));
+				}
+				El->SetArrayField(TEXT("cost"), Arr);
+				Root->SetObjectField(TEXT("elevator"), El);
+			}
 			Result = FinishJson(Root);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -5096,6 +5161,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_buildables_summary","description":"Histogram of all built objects grouped by class name, sorted by count.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters). Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
+	{"name":"set_paused","description":"Pause (or resume) every production machine (smelters, constructors, assemblers...) within radius_m of x,y,z (meters), like the machine's own standby switch. Args: x, y, z, radius_m (default 20), paused (default true).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"paused":{"type":"boolean"}},"required":["x","y","z"]}},
 	{"name":"set_recipe","description":"Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z","product"]}},
 	{"name":"get_ground_z","description":"Terrain/building surface Z (meters) at x,y via down-ward trace; hit = what it landed on. Args: x,y (meters), skip_machines (bool: see through machines, containers and belts; floors still count).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"skip_machines":{"type":"boolean"}},"required":["x","y"]}},
 	{"name":"resource_node","description":"Inspect nearest resource node: occupied flag, fix_miner assigns the node to a nearby spawned miner (vanilla SetResourceNode path). Args: x, y (meters), radius_m (default 40), clear_occupied (bool), fix_miner (bool), step (int, diagnostics).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius_m":{"type":"number"},"clear_occupied":{"type":"boolean"},"fix_miner":{"type":"boolean"}},"required":["x","y"]}},
@@ -5120,7 +5186,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"wire","description":"Run a power line like a player: wire hologram snaps between the power connector near x1,y1,z1 and the one near x2,y2,z2 (machine<->pole or pole<->pole), then verifies both ends share one power circuit. Fair play: refuses a line longer than the game allows (wireMaxM in power_check) or to a connector with no free slot (a Power Pole Mk.1 takes 4 wires). Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"wire_chain","description":"Auto power line between two connectors: spawns vanilla power poles every spacing_m (default 25) along the straight line and wires pole<->pole with native Connect(); reuses existing connectors on the way. Fair play: no span longer than the game allows. Args: x1,y1,z1,x2,y2,z2 (meters), r1,r2 search radius m, spacing_m.","inputSchema":{"type":"object","properties":{"x1":{"type":"number"},"y1":{"type":"number"},"z1":{"type":"number"},"x2":{"type":"number"},"y2":{"type":"number"},"z2":{"type":"number"},"r1":{"type":"number"},"r2":{"type":"number"},"spacing_m":{"type":"number"}},"required":["x1","y1","z1","x2","y2","z2"]}},
 	{"name":"get_machine_status","description":"Factories near point: class, location, current recipe products, connections (in/out, connected, item on output, peer: the factory at the far end through belts and lifts), producing, productivity (0-1), hasPower, storedItems for storage; noPower is true when the No Power game setting is on. Args: near_x,near_y,near_z,radius_m (default 50), class substring filter, limit (default 15).","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"class":{"type":"string"},"limit":{"type":"integer"}},"required":["near_x","near_y","near_z"]}},
-	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, milestoneCost (item, need, paid at the HUB), unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
+	{"name":"get_progress","description":"What the player can do now: fairPlay flag, gameSettings (noBuildCost, noPower), activeMilestone, milestoneCost (item, need, paid at the HUB), elevator (phase, cost: item/need/paid for the Space Elevator phase being worked toward), unlockedBuildings, unlockedItemRecipes, inventory (item: count), power (generators, running, availableMW, usedMW). In fair play, building refuses what is locked or unaffordable and says what is needed. Args: filter (optional name substring for the unlock lists).","inputSchema":{"type":"object","properties":{"filter":{"type":"string"}}}},
 	{"name":"todo","description":"The game's To Do list (the player's shopping list): put buildings (or parts such as Cable) on it so the game itself shows the total materials and what the player already has. mode: add (default, adds amount), ensure (raise to at least amount, for repeat requests), remove (take amount off, e.g. once built) or list. items: [{query: building or part name, amount}]. Locked buildings can't go on the list (say what unlocks them instead). Returns changed entries, the list and its totalCost.","inputSchema":{"type":"object","properties":{"mode":{"type":"string","enum":["add","ensure","remove","list"]},"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"amount":{"type":"integer"}},"required":["query"]}}}}},
 	{"name":"get_chat_messages","description":"In-game chat after since_id, oldest first: id, sender, text, type (player, custom for bots, system, ada), worldTimeSeconds. Poll every few seconds. Args: since_id (default 0), limit (default 50).","inputSchema":{"type":"object","properties":{"since_id":{"type":"integer"},"limit":{"type":"integer"}}}},
 	{"name":"send_chat_message","description":"Post a chat message that every player sees. Args: sender (a bot name), text.","inputSchema":{"type":"object","properties":{"sender":{"type":"string"},"text":{"type":"string"}},"required":["sender","text"]}},
@@ -5261,6 +5327,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("list_recipes"))
 	{
 		return ToolListRecipes(Args);
+	}
+	if (ToolName == TEXT("set_paused"))
+	{
+		return ToolSetPaused(Args);
 	}
 	if (ToolName == TEXT("set_recipe"))
 	{
