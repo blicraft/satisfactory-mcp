@@ -117,6 +117,14 @@ An AI bot for Satisfactory that works with any LLM.
   (an S-curve, flat at both openings), and the rows move 4 m at a time until every piece stands on the pad.
   scripts/belt_clips.py checks the newest lines (tile top = tile z + 0.5). Fixed in game: plate splitter moved onto
   the pad at (-1667.3, -282.6). Rod and wire lines checked clean.
+- Reinforced Iron Plate tower (Dec 30, Steve: "I asked rusty to make a reinforced iron plate line and I just got a plate
+  line"): RIP orders went to the model, which built plate + screw lines and no Assembler. Now FACTORY_RE routes "make a
+  reinforced iron plate line" / "I need 100 RIP" to build_factory -> factory.fresh(RIP) (not "...in my inventory" or
+  "here"). Spec FRESH[RIP]: 4 smelters; 2 rod (pass ingots); 4 screw (2 streams, ingots carried); 4 plate (2 streams,
+  screws carried); 2 RIP Assemblers = 10/min. Built at (-1572, -468) on Pure iron (-1525, -458) (a node with only an
+  idle Miner counts as free). Fixed in game: one screw stream lifted floor 3 -> 5 straight; the product lift down stood
+  on floor 1's lift (same slot), now it stops at floor 3 into a box at (-1537, -457, 31.5). Tower.floor now skips
+  slots within 5 m of an arriving lift and (top floor) slots over a lower floor's merger.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

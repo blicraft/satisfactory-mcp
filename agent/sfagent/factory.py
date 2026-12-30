@@ -50,6 +50,8 @@ class Tower:
         self.call, self.f, self.z1, self.nv = call, frame, z1, nv
         self.mirror = True  # odd floors flow the other way (a zigzag); the steel tower keeps every floor the same
         self.slot: dict[int, Any] = {}  # floor -> where its first stream leaves (the steel tower plans its lifts)
+        self.edge_xy: dict[int, list[tuple[float, float]]] = {}  # floor -> where its streams leave (merger spots)
+        self.last: int | None = None  # the top floor (its product goes down past every floor below)
         self.B = Builder(call, frame, z1)
         self.L = NU * CELL
 
@@ -140,14 +142,25 @@ class Tower:
         leaving: dict[str, dict[str, float]] = {}
         sh = (k // 2) % 2 * 2 if self.mirror else k % len(SLOTS)  # lifts of floors facing the same way must not share a spot
         mine = self.slot.get(k, [])
-        slots = iter((list(mine) if isinstance(mine, (list, tuple)) else [mine]) + SLOTS[sh:] + SLOTS[:sh])
+        back = spec.get("back")  # leave off the far edge (the hallway edge is full of lifts)
+        v_e = self.nv * CELL - 1.5 if back else 1.5
+        # Dec 30 (RIP tower): a stream's merger 1 m from a lift arriving on this floor got no belt ("invalid shape"),
+        # and the top floor's lift down stood on floor 1's lift up (same slot): skip those slots when others are free.
+        arr_xy = [(p["cx"], p["cy"]) for p in arriving.values() if p]
+        below = [xy for kk, l in self.edge_xy.items() if kk < k for xy in l] if k == self.last else []
+        def ok(u: float) -> bool:
+            x, y = self.f.xy(mir(u), v_e)
+            return all(math.dist((x, y), a) >= 5.0 for a in arr_xy) and all(math.dist((x, y), b) >= 3.0 for b in below)
+        rest = SLOTS[sh:] + SLOTS[:sh]
+        slots = iter((list(mine) if isinstance(mine, (list, tuple)) else [mine]) + [u for u in rest if ok(u)]
+                     + [u for u in rest if not ok(u)])
         for name, srcs in [*made.items(), *((n, [p]) for n, p in passes.items())]:
             u_e = next(slots)
-            back = spec.get("back")  # leave off the far edge (the hallway edge is full of lifts)
-            end = B.put("Conveyor Merger", mir(u_e), self.nv * CELL - 1.5 if back else 1.5, top,
+            end = B.put("Conveyor Merger", mir(u_e), v_e, top,
                         (0.0, 1.0) if back else (0.0, -1.0), "machines", attach=True)
             if not end:
                 continue
+            self.edge_xy.setdefault(k, []).append(self.f.xy(mir(u_e), v_e))
             end = self.fresh(end)
             for src in srcs:
                 o = src if "cx" in src and "class" not in src else (_free(self.fresh(src), "out") or [None])[0]
@@ -215,6 +228,7 @@ def build(call: Call, spec: list[dict[str, Any]], frame: Frame, z1: float,
           first: dict[str, dict[str, float]], nv: int = NV) -> dict[str, Any]:
     """Build every floor; first: stream -> free output already reaching floor 1 (none: belt the ore in later)."""
     T = Tower(call, frame, z1, nv)
+    T.last = len(spec) - 1
     arriving = dict(first)
     leaving: dict[str, dict[str, float]] = {}
     for k, fl in enumerate(spec):
@@ -567,8 +581,10 @@ def fresh(call: Call, near: tuple[float, float], product: str) -> dict[str, Any]
     nodes = [n for n in call("get_resource_nodes", limit=1000).get("nodes", []) if n.get("kind") != "deposit"
              and "Iron" in str(n["resource"])]
     nodes.sort(key=lambda n: (n["purity"] != "Pure", math.dist((n["x"], n["y"]), near)))
-    node = next((n for n in nodes[:30] if math.dist((n["x"], n["y"]), near) < 800 and not call(
-        "get_machine_status", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4, limit=1).get("machines")), None)
+    def free(n: dict[str, Any]) -> bool:  # nothing on it, or only an idle Miner (its output not belted anywhere)
+        ms = call("get_machine_status", near_x=n["x"], near_y=n["y"], near_z=n["z"], radius_m=4, limit=2).get("machines", [])
+        return all("Miner" in m["class"] and not any(c.get("connected") for c in m.get("connections", [])) for m in ms)
+    node = next((n for n in nodes[:30] if math.dist((n["x"], n["y"]), near) < 800 and free(n)), None)
     if not node:
         return {"error": "no free iron node within 800 m of you"}
     miner = _miner_on(call, node)
