@@ -123,7 +123,8 @@ def main() -> None:
 
 
 STACK = {"Screw": 500, "Screws": 500, "Wire": 500, "Concrete": 500, "Iron Plate": 200, "Iron Rod": 200, "Cable": 200,
-         "Steel Beam": 200, "Steel Pipe": 200, "Modular Frame": 50, "Versatile Framework": 50, "Automated Wiring": 50}
+         "Steel Beam": 200, "Steel Pipe": 200, "Modular Frame": 50, "Versatile Framework": 50, "Automated Wiring": 50,
+         "Smart Plating": 50}
 
 
 def _full(box: dict) -> bool:
