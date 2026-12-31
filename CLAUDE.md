@@ -135,6 +135,57 @@ An AI bot for Satisfactory that works with any LLM.
   "clipping may occur" warning (soft disqualifier) like the build gun allows; for belts, lifts and conveyor poles it now
   refuses (McpTolerable in McpTools.cpp). Mod tool find_clipping (read-only) lists belts in the world that clip. Route
   around (poles, lifts, mergers) instead; when no route is clean, say so rather than build a clipping belt.
+  LESSON (Dec 30): a re-router took 25 clipping belts down and couldn't put them back: the refusal also blocks the
+  old route. Recovered by reloading "MCP before unclip". Never remove a belt unless the way back is proven (a
+  restore that may clip, e.g. build_belt allow_clip, or a clean dry run); stop at the first failed restore.
+  find_clipping noise: NodeMeshActor at a Miner's belt start, and belts on one splitter or merger touching within 2.5 m.
+- Coal power (Dec 30 night, Steve: "start building enough coal power capacity so that we can turn off unlimited power"): 8
+  Coal-Powered Generators (600 MW) on a deck at (-906, -1436), two rows of 4 facing each other. Each row has its own Normal
+  coal node (60/min = 4 x 15) and its own 2 Water Extractors at x -800..-808 (180 of 240 m3/min; a Mk.1 pipe carries 300).
+  Full load is about 520 MW, pumps and coal Miners included: add generators before adding much more. Pipes run on a strip 4 m
+  above the coal belts. `sfagent/power.py`: wire_area (a pole per two machines, floor by floor), trunk (pole line planned on
+  ground heights, reroutes round spots too steep). Every line is now wired; a NEW line needs wire_area + trunk too.
+  Mod tools build_pipe (both ends must join, or a loose end on a support) and pipe_check (openings, fuel, water).
+  Lessons: never put a piece exactly on a tile seam (falls through); a splitter spur must line up within 0.1 m; aim a pole at the
+  ground height with at_z; get_machine_status's radius counts height; the last generators in a row fill last.
+- Box-fed towers (Dec 31, Steve: "start using resources we have on hand so that the tower of containers is depleted"):
+  "Rusty, build a modular frame tower from the depot" / "build a rotor tower from the depot" -> `sfagent/boxfed.py` (no model).
+  Each floor is one straight cell (input boxes -> Assembler -> Assembler -> output box), filled from the containers through the
+  player's inventory; as few floors as finish the stock in ~5 h. Built: Modular Frame at (-1016, -1284), 3 floors, 6/min, ~849;
+  Rotor at (-996, -1188), 2 floors, 8/min, 960. A failed try leaves the boxes empty; the next order clears it and reuses its floors.
+  Lessons: factory CELL is 8 m, not 4; a container's middle must be 5 m from the deck's edge and ~7 m from the next one; place
+  every box before the belts. Orders from Claude go through scripts/overnight.py (chat sent by the mod isn't type=player).
+- Coal plant (Dec 31): 4 generators burn exactly what a Normal node gives, so a reload with empty generators has them
+  flicker. They run at 95% (570 MW) and were filled at 50% clock for 10 game minutes. Save "MCP coal primed" or newer.
+- Real costs and power (Dec 31, Steve turned No Build Cost and No Power off): `sfagent/supply.py`. Every build Rusty makes goes
+  through Agent._call_game; refused for lack of parts, it fetches them from the containers (never a box that feeds a machine,
+  never the 900 Modular Frames in RESERVE, kept for milestones) and retries. build_factory first checks parts and worst-case MW
+  (supply.full_load, 499 of 570). Scripts that call the mod directly don't get this: wrap with supply.stocked.
+  "Rusty, refill the versatile framework towers with the spare modular frames, keep 900" -> boxfed.refill (saves, restores clocks
+  from devcycle/clock_restore.json, shares the spare). Tower 2 had no output box (ground too steep), so it jammed: now at
+  (-1088, -447, 163). A container is 10 m long: two tiles.
+  Lessons: list_buildables stops at 1000 pieces, power_check at 30 consumers and 20 poles, list_storages at 25 unless limit is given
+  (max 200): never call something missing or unwired from those alone. Tile names have a narrow space: use tower.DECK_Q.
+- Rusty's orders that failed in chat (Dec 31) -> `sfagent/goals.py`: "get me the parts for <milestone>" (current one by default),
+  "automated wiring" (tower 2's top two Assemblers; Stator + Automated Wiring unlock with Advanced Steel Production, and Rusty
+  starts them by himself when it's done), "expand the coal plant" (says what it takes; Rusty can't build one yet).
+  Copper Sheet tower from the depot at (-1140, -1156), 2 floors, 20/min, ~2036: for Water Extractors and pipes.
+  Coal plant plan: Miner Mk.2 (same milestone; 10 Encased Industrial Beam each) doubles both Normal nodes to 120/min = 8 more
+  generators; needs Mk.2 belts from the Miners and new Water Extractors + pipes (a Mk.1 pipe is full at 300 m3/min).
+- Belt upgrades (Dec 31) -> `sfagent/upgrade.py`, no model. "upgrade all belts to their most efficient speed" (Steve: only the
+  belts that are too slow, no faster than needed; nothing is downgraded): mod tool conveyor_network (every belt run with the
+  machines at both ends and their rates), `flows` works out what each run carries. "upgrade the belts here / all belts to mk 3",
+  "upgrade the miners". Mod tool upgrade builds the better piece over the old one like the build gun.
+  Lessons: the old piece's neighbours must be freed and handed to the hologram (mSnappedConnectionComponents) BEFORE Construct,
+  or both ends come out loose; a lift hologram keeps both its end components at the foot, so a lift's ends go by slot (0 = foot).
+  Try a mod change on spare boxes and belts first, with a belt on top of a lift too. game_check.connect wants the token's text.
+- Understanding Steve (Dec 31: "Rusty should be able to read and understand basic commands then call on AI to help when it doesn't
+  fully understand") -> `sfagent/understand.py`. Clear orders run by the rules in crew.py, no AI. Anything else (no rule takes it, or
+  `unsure`: a question, "don't/but/instead", two orders in one, very long) gets one small AI call (~1,500 tokens) that answers with a
+  known order (run by the rules), a question, a remark, or a goal for step-by-step work. A guess that takes things down waits for
+  "yes". A ready-made job that fails gets a second AI look that suggests what to do. ADDING AN ORDER: add it to understand.KNOWN too
+  (a test checks the rules take every one). Encased Industrial Beam line from the depot: boxfed EIB, built at (-1044, -1316).
+  A machine that shows no power right after building: check worldTimeSeconds, the game may be paused.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

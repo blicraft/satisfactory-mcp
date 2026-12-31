@@ -181,7 +181,10 @@ def line_builder(resource, product, purity="Normal"):
 def test_crew_takes_chat_orders_and_works_side_by_side():
     w, router = setup()
     events = []
-    crew = Crew(router, {"Rusty": line_builder("Iron Ore", "Iron Ingot"),
+    build = line_builder("Iron Ore", "Iron Ingot")
+    # the first call only asks what the player meant (understand.py): no ready-made job for a named node
+    rusty = ScriptedChat(lambda m: Reply("{}") if "You are the ears" in str(m[0]["content"]) else build.policy(m))
+    crew = Crew(router, {"Rusty": rusty,
                          "Sparky": line_builder("Copper Ore", "Copper Ingot")}, on_event=events.append)
     crew.ensure_bots()
     assert set(w.bots) == {"Rusty", "Sparky"}

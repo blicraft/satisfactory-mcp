@@ -7,7 +7,7 @@ from __future__ import annotations
 import math
 from typing import Any, Callable
 
-from . import belts
+from . import supply, belts
 
 Call = Callable[..., dict[str, Any]]
 
@@ -39,9 +39,11 @@ TOOLS = [
                      "box), 'Automated Wiring' (the same tower plus Steel Pipe, Stator and Automated Wiring; wire and cable go "
                      "into its boxes), 'Steel Beam' (same without the last floor), 'Reinforced Iron Plate' (a Pure iron node -> "
                      "smelters, rods, screws, plates -> 2 Assemblers, 10/min, into a box), 'Iron Rod' or 'Iron Plate' (a Pure iron node "
-                     "at full rate). near_x/near_y: where to look for the nodes (default: the player)."),
+                     "at full rate). from_storage true: a tower fed from the storage containers instead of ore ('Modular Frame', 'Rotor', "
+                     "'Reinforced Iron Plate'). near_x/near_y: where to look for the nodes (default: the player)."),
      "inputSchema": {"type": "object", "properties": {
-         "product": {"type": "string"}, "near_x": {"type": "number"}, "near_y": {"type": "number"}},
+         "product": {"type": "string"}, "near_x": {"type": "number"}, "near_y": {"type": "number"},
+         "from_storage": {"type": "boolean"}},
          "required": ["product"]}},
 ]
 NAMES = {t["name"] for t in TOOLS}
@@ -114,11 +116,39 @@ def connect(call: Call, args: dict[str, Any]) -> dict[str, Any]:
         belts.set_tier(1)
 
 
+def _spec(product: str) -> list[dict[str, Any]] | None:
+    from . import factory
+    if "Wiring" in product:
+        return factory.steel_spec(factory.VF_AW)
+    if product in ("Versatile Framework", "Steel Beam"):
+        return factory.steel_spec(product)
+    if product.lower().startswith(("reinforced", "rip")):
+        return factory.FRESH[factory.RIP]
+    return factory.EFFICIENT.get(product)
+
+
 def build_factory(call: Call, args: dict[str, Any]) -> dict[str, Any]:
     from . import factory
     product = str(args.get("product", "")).strip().title()
     me = (call("get_player_state").get("positionMeters") or {"x": 0, "y": 0})
     near = (float(args.get("near_x", me["x"])), float(args.get("near_y", me["y"])))
+    if args.get("from_storage"):  # Dec 31: use up what's in the containers
+        from . import boxfed
+        if product not in boxfed.SPECS:
+            return {"error": f"from storage I can build: {', '.join(boxfed.SPECS)}"}
+        s = boxfed.SPECS[product]
+        k = len(s["stages"])
+        # a capped product that one floor makes in time needs only that floor's power and parts
+        n = 1 if s.get("max", 10**9) / s["rate"] <= boxfed.HOURS * 60 else boxfed.MAX_FLOORS
+        cls = s.get("cls", "Assembler")
+        pieces, mw = supply.tower_pieces([{"groups": [{"cls": cls, "n": k}], "boxes": dict.fromkeys(range(k + 2))}] * n,
+                                         (8 if k > 1 else 5) * boxfed.NV * n)
+        why = supply.check(call, pieces, mw)
+        return {"error": why} if why else boxfed.build(call, product, near)
+    if spec := _spec(product):
+        why = supply.check(call, *supply.tower_pieces(spec, 5 * 7 * len(spec)))
+        if why:
+            return {"error": why}
     if "Automated Wiring" in product or "Wiring" in product:
         return factory.steel(call, near, factory.VF_AW)
     if product in ("Versatile Framework", "Steel Beam"):

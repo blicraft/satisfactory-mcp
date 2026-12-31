@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import math
 import queue
+from collections import deque
 import re
 import threading
 import time
@@ -21,7 +22,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import clear, factory, quota, tools as tools_mod, advisor, assembly, belts, extend, research, storage, tower
+from . import goals, understand, upgrade, boxfed, clear, factory, quota, tools as tools_mod, advisor, assembly, belts, extend, research, storage, tower
 from .gamedata import RAW_RESOURCES, RECIPES
 from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there, take_down
 from .macros import build_production_line, needs_short, where
@@ -68,6 +69,7 @@ class Order:
     message_id: int
     steps: list | None = None  # an agreed advisor plan: carried out without a model
     line: dict | None = None  # build_production_line args: built straight away without a model
+    think: bool = False  # not clearly a known order: the AI says what was meant first
 
 
 @dataclass
@@ -173,6 +175,9 @@ class Crew:
         self.on_event = on_event or (lambda e: None)
         self.last_chat_id = 0
         self.pending: dict[str, advisor.Plan] = {}  # bot -> the plan it suggested, waiting for a yes
+        self.meant: dict[str, str] = {}  # bot -> the order the AI thinks was meant, waiting for a yes (it takes things down)
+        self.asked: set[str] = set()  # bots waiting for the answer to a question of theirs
+        self.history: deque[str] = deque(maxlen=14)  # the last chat lines, for the AI
         self._threads: list[threading.Thread] = []
         self._shutdown = threading.Event()
         self.progress = research.ProgressWatch()  # milestones and research: speaks up when something unlocks
@@ -190,6 +195,7 @@ class Crew:
         return data
 
     def say(self, bot: str, text: str) -> None:
+        self.history.append(f"{bot}: {text[:300]}")
         self._call("send_chat_message", sender=bot, text=text[:480])
         self.on_event({"event": "chat", "bot": bot, "text": text})
 
@@ -232,6 +238,9 @@ class Crew:
         bot, text = parsed
         low = text.lower().strip()
         targets = [bot] if bot else list(self.workers)
+        known = bool(m.get("known"))  # put into Rusty's own words by the AI: run it by the rules
+        if not known:
+            self.history.append(f"{m['sender']}: {m['text'][:300]}")
         if _strip_punct(low) in GREETINGS:
             b = bot or targets[0]
             self.say(b, f'Hi! Try: "{b}, what should I do next?", "{b}, build an iron ingot line", '
@@ -249,7 +258,23 @@ class Crew:
             return None
         if self._watch_command(bot or targets[0], text):
             return None
-        if self._advice(bot or targets[0], text, m):
+        b = bot or targets[0]
+        if not known:
+            guess = self.meant.pop(b, None)
+            if guess and _strip_punct(low) in advisor.YES:
+                return self.handle({**m, "text": f"{b}, {guess}", "known": True})
+            if guess and _strip_punct(low) in advisor.NO:
+                self.say(b, "OK, I'll leave it. Tell me in other words what you'd like.")
+                self.asked.add(b)
+                return None
+            answered = b in self.asked
+            self.asked.discard(b)
+            plan = self.pending.get(b)
+            if not (plan and advisor.pick(text, plan) is not None) and (guess or answered or understand.unsure(text)):
+                order = Order(b, text, m["sender"], m["id"], think=True)
+                self._assign(order)
+                return order
+        if self._advice(b, text, m):
             return None
         if self._teardown(bot or targets[0], text, m):
             return None
@@ -258,13 +283,56 @@ class Crew:
         if self._improve(bot or targets[0], text):
             return None
         order = Order(bot, text, m["sender"], m["id"])
-        b = BUILD_LINE_RE.match(text.strip())
-        product = line_product(b.group(1)) if b else None
+        bl = BUILD_LINE_RE.match(text.strip())
+        product = line_product(bl.group(1)) if bl else None
         if product:
-            order.line = {"product": product, **({"machines": int(b.group(2))} if b.group(2) else {}),
+            order.line = {"product": product, **({"machines": int(bl.group(2))} if bl.group(2) else {}),
                           **({"here": True} if re.search(r"\b(?:here|near me|nearby|close by|by me)\b", text, re.I) else {})}
+        if known and understand.risky(text) and not order.line:  # no rule took it: never work out a teardown step by step
+            self.say(b, f"I don't know a line like that that I built, so I'm leaving everything standing ({text}).")
+            return None
+        order.think = not (known or order.line or SLAB_RE.match(text.strip()) or self._pattern_for(text))
         self._assign(order)
         return order
+
+    def _understand(self, w: BotWorker, order: Order) -> AgentResult | None:
+        """What the player meant, by one small AI call. None: no ready-made job does it, so work it out step by step."""
+        try:
+            d, usage = understand.meaning(w.model, w.name, order.text, list(self.history)[:-1])
+        except Exception as e:
+            self.on_event({"event": "status", "text": f"understanding failed: {type(e).__name__}"})
+            return None
+        done = AgentResult(True, True, "", 1, 0, usage)
+        if d.get("order"):
+            if understand.risky(d["order"]):  # never act on a guess that takes things down
+                self.pending.pop(w.name, None)
+                self.meant[w.name] = d["order"]
+                self.say(w.name, f"Do you mean \"{d['order']}\"? Say \"{w.name}, yes\" or tell me what you'd like instead.")
+                return done
+            w.current = None
+            self.handle({"id": order.message_id, "sender": order.sender, "text": f"{w.name}, {d['order']}", "known": True})
+            return done
+        if d.get("ask"):
+            self.asked.add(w.name)
+        if d.get("ask") or d.get("say"):
+            self.say(w.name, d.get("ask") or d["say"])
+            return done
+        if d.get("free"):
+            order.text = d["free"]
+        return None
+
+    def _second_look(self, w: BotWorker, order: Order) -> None:
+        """A ready-made job went wrong: the AI reads what it said and suggests what to do. Nothing starts without a yes."""
+        try:
+            d, _ = understand.after_failure(w.model, w.name, order.text, list(self.history))
+        except Exception:
+            return
+        if d.get("say"):
+            text = d["say"]
+            if d.get("order") and w.name not in self.pending:
+                self.meant[w.name] = d["order"]
+                text += f" Shall I do \"{d['order']}\"? Say \"{w.name}, yes\"."
+            self.say(w.name, text)
 
     def _rebuild(self, bot: str, text: str, m: dict[str, Any]) -> bool:
         """'rebuild that line': suggest taking down the nearest line a bot built and building it again; wait for a yes."""
@@ -467,6 +535,24 @@ class Crew:
             self.say(bot, "I don't have a plan waiting (I forget plans when I restart). Ask me "
                           f'"{bot}, what should I do next?" or "{bot}, rebuild that line" first.')
             return True
+        ms = goals.named(t, self._call)
+        if ms is not None:  # "I need all the resources for the current milestone in my inventory" (Dec 31)
+            self._assign(Order(bot, f"get the parts for {ms or 'the current milestone'}", m["sender"], m["id"],
+                               steps=[advisor.Step("the milestone's parts into your inventory", "milestone_parts", {"name": ms})]))
+            return True
+        up = upgrade.parse(t)
+        if up:  # "start upgrading belts to meet higher production demand" (Dec 31)
+            where_ = "everywhere" if up["all"] else f"within {upgrade.NEAR_M:.0f} m of you" if not up["at"] else "there"
+            self._assign(Order(bot, f"upgrade the {up['what']} {where_}", m["sender"], m["id"],
+                               steps=[advisor.Step(f"{'faster belts where needed' if up['fit'] else 'better ' + up['what']} {where_}", "upgrade_pieces", up)]))
+            return True
+        if goals.WIRING_RE.search(t):
+            self._assign(Order(bot, "start Automated Wiring in tower 2", m["sender"], m["id"],
+                               steps=[advisor.Step("Automated Wiring in tower 2", "start_wiring", {})]))
+            return True
+        if goals.POWER_RE.search(t):
+            self.say(bot, goals.power_text(self._call))
+            return True
         if research.STATUS_RE.search(t) and not BUILD_LINE_RE.match(t):  # "how's the milestone going?"
             self.say(bot, research.status_text(self._call))
             return True
@@ -490,6 +576,20 @@ class Crew:
                                 "Elevator stay)", "clear_map", {"keep": [], "depot": me})
             self.pending[bot] = advisor.Plan("clearing the map", steps=[step])
             self.say(bot, f"1) {step.text}. I save first. Say \"{bot}, do it\" or \"{bot}, no\".")
+            return True
+        rf = boxfed.REFILL_RE.search(t)
+        if rf:  # "refill the towers with the spare modular frames, keep 900": no model (Dec 31)
+            self._assign(Order(bot, "refill the Versatile Framework towers", m["sender"], m["id"],
+                               steps=[advisor.Step(f"spare Modular Frames into the towers, {rf.group(1)} kept",
+                                                   "refill_towers", {"keep": int(rf.group(1))})]))
+            return True
+        stored = boxfed.product_of(t)
+        if stored:  # "build a modular frame tower from the depot": no ore, no model (Dec 31)
+            me = self._call("get_player_state").get("positionMeters") or {"x": 0, "y": 0}
+            self._assign(Order(bot, f"build {'an' if stored[0] in 'AEIOU' else 'a'} {stored} tower fed from the storage containers", m["sender"], m["id"],
+                               steps=[advisor.Step(f"{'an' if stored[0] in 'AEIOU' else 'a'} {stored} tower by the containers, its boxes filled from them",
+                                                   "build_factory", {"product": stored, "from_storage": True,
+                                                                     "near_x": me["x"], "near_y": me["y"]})]))
             return True
         f = FACTORY_RE.search(t)
         if f and not quota.parse(t) and not NOT_FACTORY_RE.search(t):  # "supply 1000 versatile framework": no model
@@ -609,6 +709,12 @@ class Crew:
 
     def run_job(self, w: BotWorker, order: Order) -> AgentResult:
         w.current, w.stop = order, threading.Event()
+        if order.think:
+            result = self._understand(w, order)
+            if result is not None:
+                w.results.append(result)
+                w.current = None
+                return result
         self.say(w.name, f"On it: {order.text}")
         self._call("bot_set_task", bot=w.name, task=order.text[:100])
         agent = Agent(self.router, w.model, order.text, bot=w.name, should_stop=w.stop.is_set, patterns=self.patterns, lines=self.lines,
@@ -627,6 +733,10 @@ class Crew:
                                             "elevator_cell": lambda args, c=agent._game_json: assembly.elevator_cell(c, args["product"]),
                                             "tower": lambda args, c=agent._game_json: tower.rebuild(c, tuple(args["near"])),
                                             "efficient": lambda args, c=agent._game_json: factory.efficient(c, tuple(args["near"]), args["product"]),
+                                            "milestone_parts": lambda args, c=agent._game_json: goals.fetch_parts(c, args["name"]),
+                                            "upgrade_pieces": lambda args, c=agent._game_json: upgrade.run(c, args["what"], args["tier"], args["all"], args["at"], fitted=args["fit"]),
+                                            "start_wiring": lambda args, c=agent._game_json: goals.wiring(c),
+                                            "refill_towers": lambda args, c=agent._game_json: boxfed.refill(c, int(args["keep"])),
                                             "build_factory": lambda args, c=agent._game_json: tools_mod.build_factory(c, args),
                                             "clear_map": lambda args, c=agent._game_json: clear.clear_map(c, [tuple(b) for b in args.get("keep", [])], args["depot"]),
                                             "belt_item": lambda args, c=agent._game_json: belts.belt_item(c, args["item"], args["product"]),
@@ -693,6 +803,9 @@ class Crew:
         if not result.finished:
             report = f"I ran out of steps. {report}"
         self.say(w.name, report)
+        if (order.steps or order.line) and not result.success and not w.stop.is_set() \
+                and not report.startswith("I can't build it yet"):  # that one already says what is needed
+            self._second_look(w, order)
         self._call("bot_set_task", bot=w.name, task="idle")
         w.current = None
         return result
@@ -711,12 +824,15 @@ class Crew:
             return
         bot = next(iter(self.workers))
         msgs, plan = self.progress.check(self._call, bot, self.lines.all() if self.lines is not None else None)
+        if any("Unlocked:" in x and goals.WIRING in x for x in msgs):  # the tower for it has been waiting (Dec 31)
+            r = goals.wiring(self._call)
+            msgs = [*msgs, r.get("report") or r["error"]]
         q = quota.check(self._call)
         if q:
             msgs = [*msgs, q]
         for m in msgs:
             self.say(bot, m)
-        if plan and bot not in self.pending:
+        if plan and bot not in self.pending and bot not in self.meant:
             self.pending[bot] = plan
             msg = plan.message(bot)
             while msg:

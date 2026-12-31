@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
-from . import macros, patterns as patterns_mod, slabs, tools as tools_mod
+from . import supply, macros, patterns as patterns_mod, slabs, tools as tools_mod
 from .llm import ChatModel, Reply, ToolCall
 from .mcp_client import ToolResult, ToolRouter
 
@@ -225,7 +225,22 @@ class Agent:
         field_ = self._bot_field(spec) if spec else None
         if field_:
             args[field_] = self.bot
-        return self.router.call(name, args)
+        r = self.router.call(name, args)
+        if name in supply.TOOLS and ("not enough materials" in r.text or "FGCDUnaffordable" in r.text):
+            try:  # Dec 31, real build costs: fetch what's short from the containers and try again
+                first = json.loads(r.text)
+            except json.JSONDecodeError:
+                return r
+            again = supply.stocked(self._raw_json, name, args, first)
+            return ToolResult(json.dumps(again), "error" in again)
+        return r
+
+    def _raw_json(self, _tool: str, **args) -> dict[str, Any]:
+        try:
+            data = json.loads(self.router.call(_tool, args).text)
+        except json.JSONDecodeError as e:
+            data = {"error": str(e)}
+        return data if isinstance(data, dict) else {"result": data}
 
     def _game_json(self, _tool: str, **args) -> dict[str, Any]:
         r = self._call_game(_tool, args)

@@ -25,6 +25,13 @@ MAKERS = ("Smelter", "Constructor", "Assembler", "Foundry", "Manufacturer", "Ref
 BOX_SLOTS = 24  # a Storage Container Mk.1 has 24 stacks
 
 
+# Clocks set on purpose by the other session (box-fed towers, Dec 31): never touch them here. Coal generators aren't
+# makers, so they're never in the scan.
+# Box-fed MF + Rotor towers, and VF towers 1 + 2 with their Miners: their readings follow box levels (frame shortages), not real need.
+HANDS_OFF = [((-1016.0, -1284.0), 45.0), ((-996.0, -1188.0), 35.0),
+             ((-1085.0, -1300.0), 60.0), ((-1100.0, -485.0), 45.0), ((-1874.0, -1165.0), 30.0)]
+
+
 def main() -> None:
     _, call = connect(open(sys.argv[1]).read().strip())
     args = [a for a in sys.argv[2:] if not a.startswith("--")]
@@ -90,7 +97,8 @@ def main() -> None:
             prev = (last.get("machines") or {}).get(key)
             steady = (prev is not None and not paused and t0 is not None and last.get("t") is not None
                       and t0 - last["t"] >= 300 and abs(prev - p) <= 0.10)
-            if apply and steady and not why and p > 0.0:
+            hands_off = any(math.dist((m["x"], m["y"]), c) < r for c, r in HANDS_OFF)
+            if apply and steady and not why and p > 0.0 and not hands_off:
                 want = min(100.0, max(1.0, math.ceil(clock * p + 5.0)))
                 if want < clock - 2:
                     r = call("set_clock", x=m["x"], y=m["y"], z=m["z"], percent=want, radius_m=1.0)

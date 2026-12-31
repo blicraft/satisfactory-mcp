@@ -18,6 +18,7 @@ BELT_RE = re.compile(r"^(?:please |can you |could you )?(?:belt|run a belt (?:of
                      r" (?:the |some |my )?([a-z][a-z .]*?) (?:in)?to (?:the |my )?(.+?)(?: assembler| box| machine)?"
                      r"(?: please)?[.!?]?$", re.I)
 HOP_M = 40.0  # the game allows about 56 m; 40 leaves room for the curve
+LIFT_STEP_M = 40.0  # Dec 31: one lift tops out below a 116 m cliff (tower 2); taller climbs stack lifts of at most this
 APPROACH_M = 7.0  # the last belt comes straight at the input from this far in front of it
 CLIFF_STEP_M = 3.0  # ground changing more than this between samples 2 m apart is a cliff, not a slope
 LIFT_QUERY = "Conveyor Lift Mk.1"
@@ -217,7 +218,8 @@ class Run:
                 if not e:
                     continue
                 top = after + 1.0 if down else after + 1.5
-                dry = self.call("build", query=LIFT_QUERY, x=e["x"], y=e["y"], z=e["z"], top_z=top, dry_run=True)
+                first = e["z"] + max(-LIFT_STEP_M, min(LIFT_STEP_M, top - e["z"]))  # where the first lift of a stack ends
+                dry = self.call("build", query=LIFT_QUERY, x=e["x"], y=e["y"], z=e["z"], top_z=first, dry_run=True)
                 g = _ground(self.call, dry["at"]["x"], dry["at"]["y"], before) if dry.get("valid") else None
                 if g is None or (down and g > before - 0.6 * (before - after)) or (not down and g > before + 2.0):
                     self.back_to(n)
@@ -235,7 +237,22 @@ class Run:
         return self.belt(s, dst)
 
     def lift(self, end: dict[str, float], to_z: float) -> dict[str, float] | None:
-        """A lift on a free port, its other end at to_z (down from a ledge, up from a cliff's foot)."""
+        """A lift on a free port, its other end at to_z (down from a ledge, up from a cliff's foot). Taller than
+        LIFT_STEP_M: lifts stacked one on the last one's free end (Dec 31, the 116 m cliff by tower 2)."""
+        n = len(self.pieces)
+        while abs(to_z - end["z"]) > LIFT_STEP_M + 0.5:
+            step = end["z"] + (LIFT_STEP_M if to_z > end["z"] else -LIFT_STEP_M)
+            nxt = self._lift1(end, step)
+            if not nxt:
+                self.back_to(n)
+                return None
+            end = nxt
+        got = self._lift1(end, to_z)
+        if not got:
+            self.back_to(n)
+        return got
+
+    def _lift1(self, end: dict[str, float], to_z: float) -> dict[str, float] | None:
         dry = self.call("build", query=LIFT_QUERY, x=end["x"], y=end["y"], z=end["z"], top_z=to_z, dry_run=True)
         if not dry.get("valid"):
             self.log.append(f"lift: {dry.get('reasons') or dry.get('error')}")

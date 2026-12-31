@@ -11,6 +11,7 @@ function that already fills in the acting bot, and a `wait(seconds)` function.
 from __future__ import annotations
 
 import math
+from collections import Counter
 from typing import Any, Callable
 
 from .gamedata import BELT_RATE, MACHINE_NAMES, PURITY_RATE, RAW_RESOURCES, RECIPES
@@ -332,10 +333,20 @@ def check_can_build(call: Call, pieces: list[str], power_mw: float, at: tuple[fl
         total[item] = total.get(item, 0) + n
     missing = [{"item": i, "need": n, "have": int(inv.get(i, 0))} for i, n in total.items() if inv.get(i, 0) < n]
     if missing and not (prog.get("gameSettings") or {}).get("noBuildCost"):  # No Build Cost: building is free
-        needs["missing"] = missing
+        from . import supply  # Dec 31: what the inventory lacks comes from the containers, if they hold all of it
+        lack = {m["item"]: m["need"] - m["have"] for m in missing}
+        short = supply.missing(call, Counter(), total)
+        if not short:
+            got = supply.fetch(call, lack, (at[0], at[1]))
+            short = {i: n - got.get(i, 0) for i, n in lack.items() if got.get(i, 0) < n}
+        if short:
+            needs["missing"] = missing
     if not (prog.get("gameSettings") or {}).get("noPower"):
         pw = prog.get("power") or {}
         spare = float(pw.get("availableMW", 0)) - float(pw.get("usedMW", 0))
+        if spare >= power_mw:  # Dec 31: idle lines (full boxes) draw nothing now but will again: count them all running
+            from . import supply
+            spare = min(spare, float(pw.get("availableMW", 0)) - max(supply.full_load(call), float(pw.get("usedMW", 0))))
         if spare < power_mw:
             needs["power"] = {"needMW": power_mw, "spareMW": round(max(0.0, spare), 1),
                               "running": pw.get("running", 0), "generators": pw.get("generators", 0)}

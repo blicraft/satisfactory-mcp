@@ -29,6 +29,7 @@
 #include "Resources/FGResourceDescriptor.h"
 #include "Resources/FGResourceNode.h"
 #include "Buildables/FGBuildableResourceExtractorBase.h"
+#include "Buildables/FGBuildableResourceExtractor.h"
 #include "FGBuildableSubsystem.h" // FNetConstructionID lives here
 #include "FGLightweightBuildableSubsystem.h"
 #include "FGGamePhaseManager.h"
@@ -37,12 +38,16 @@
 #include "FGFactoryConnectionComponent.h"
 #include "Hologram/FGConveyorAttachmentHologram.h"
 #include "Hologram/FGPipelineAttachmentHologram.h"
+#include "Hologram/FGPipelineHologram.h"
+#include "Buildables/FGBuildablePipeline.h"
+#include "FGPipeConnectionComponent.h"
 
 #include "Hologram/FGHologram.h"
 #include "Hologram/FGBuildableHologram.h"
 #include "Hologram/FGSplineHologram.h"
 #include "Buildables/FGBuildableConveyorBelt.h"
 #include "Buildables/FGBuildableConveyorBase.h"
+#include "Buildables/FGBuildableConveyorLift.h"
 #include "Hologram/FGWireHologram.h"
 #include "Hologram/FGResourceExtractorHologram.h"
 #include "Hologram/FGConveyorLiftHologram.h"
@@ -522,9 +527,14 @@ namespace
 	// Dec 30, Steve: "a belt should not clip with anything including other belts". The game lets a player build
 	// through a yellow "clipping may occur" warning (a soft disqualifier); the mod did too. For belts, lifts and
 	// conveyor poles that warning now blocks the build like a hard one. Initializing stays UI noise.
+	// build_belt allow_clip: ONLY to put a belt back exactly as it was (a reroute that found no clean path).
+	// Steve's rule covers new belts; callers must never use it for one. Set and cleared around one build_belt call.
+	static bool GMcpAllowClip = false;
+
 	static bool McpTolerable(TSubclassOf<UFGConstructDisqualifier> D, const AFGHologram* H)
 	{
 		if (!D) return false;
+		if (GMcpAllowClip && UFGConstructDisqualifier::GetIsSoftDisqualifier(D)) return true;
 		const FString N = LowerUnicode(D->GetName());
 		if (N.Contains(TEXT("initializing"))) return true;
 		if (!UFGConstructDisqualifier::GetIsSoftDisqualifier(D)) return false;
@@ -564,6 +574,7 @@ namespace
 				++Belts;
 				const float Len = Sp->GetSplineLength();
 				TSet<FString> Hits;
+				TArray<TSharedPtr<FJsonValue>> HitRows;  // the first hit with each thing, and how far along the belt
 				FVector First = FVector::ZeroVector;
 				FCollisionQueryParams Q(SCENE_QUERY_STAT(McpClip), false, Belt);
 				// The machines a belt is attached to are touched at its ends by design: not a clip.
@@ -585,10 +596,19 @@ namespace
 						if (Ends.Contains(A) && (D < 300.0f || D > Len - 300.0f)) continue;
 						FString Name = A->GetClass()->GetName();
 						if (A->IsA(APawn::StaticClass()) || Name.Contains(TEXT("Hologram")) || Name.Contains(TEXT("Character"))) continue;
+						// A merger or splitter at the belt's own end is drawn as an instance: touched there by design.
+						if (Name.Contains(TEXT("AbstractInstance")) && (D < 250.0f || D > Len - 250.0f)) continue;
 						if (Name.Contains(TEXT("Landscape")) || Name.Contains(TEXT("WorldGrid"))) Name = TEXT("ground");
 						else if (Name.Contains(TEXT("Lightweight")) || Name.Contains(TEXT("AbstractInstance"))) Name = TEXT("foundation/wall");
 						else if (Name.Contains(TEXT("StaticMeshActor"))) Name = TEXT("rock/terrain");
 						if (Hits.Num() == 0) First = P;
+						if (!Hits.Contains(Name))
+						{
+							TSharedRef<FJsonObject> HR = MakeShared<FJsonObject>();
+							HR->SetNumberField(TEXT("atM"), FMath::RoundToDouble(D / 10.0) / 10.0);
+							HR->SetStringField(TEXT("with"), Name);
+							HitRows.Add(MakeShared<FJsonValueObject>(HR));
+						}
 						Hits.Add(Name);
 					}
 				}
@@ -609,6 +629,13 @@ namespace
 				TArray<TSharedPtr<FJsonValue>> HA;
 				for (const FString& H : Hits) HA.Add(MakeShared<FJsonValueString>(H));
 				J->SetArrayField(TEXT("clipsWith"), HA);
+				J->SetArrayField(TEXT("hits"), HitRows);
+				const FVector E = Sp->GetLocationAtDistanceAlongSpline(Len, ESplineCoordinateSpace::World) / 100.0;
+				TSharedRef<FJsonObject> EJ = MakeShared<FJsonObject>();
+				EJ->SetNumberField(TEXT("x"), FMath::RoundToDouble(E.X * 10) / 10);
+				EJ->SetNumberField(TEXT("y"), FMath::RoundToDouble(E.Y * 10) / 10);
+				EJ->SetNumberField(TEXT("z"), FMath::RoundToDouble(E.Z * 10) / 10);
+				J->SetObjectField(TEXT("end"), EJ);
 				Out.Add(MakeShared<FJsonValueObject>(J));
 			}
 			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
@@ -1822,6 +1849,405 @@ namespace
 			bHasBuilt ? Built->GetActorRotation().Yaw : 0.f, Children.Num(), Deducted);
 	}
 
+	FMcpToolResult ToolUpgrade(const TSharedPtr<FJsonObject>& Args)
+	{
+		// Dec 31, Steve: "rusty needs the tools to upgrade belts". The build gun's own upgrade: aim the better piece at
+		// the old one, build it over it, let the game hand over items and connections, then dismantle the old one.
+		// The old piece only goes once the new one stands.
+		FString Query, NameFilter;
+		double X = 0, Y = 0, Z = 0, Radius = 1.0;
+		bool bDry = false;
+		if (!Args->TryGetStringField(TEXT("query"), Query) || Query.IsEmpty() || !Args->TryGetNumberField(TEXT("x"), X)
+			|| !Args->TryGetNumberField(TEXT("y"), Y) || !Args->TryGetNumberField(TEXT("z"), Z))
+		{
+			return {true, TEXT("{\"error\":\"query (the better piece, e.g. 'Conveyor Belt Mk.2') and x,y,z (meters, the old piece's spot) required\"}")};
+		}
+		Args->TryGetStringField(TEXT("name"), NameFilter);
+		Args->TryGetNumberField(TEXT("radius_m"), Radius);
+		Args->TryGetBoolField(TEXT("dry_run"), bDry);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, &Query, &NameFilter, X, Y, Z, Radius, bDry, &Result]()
+		{
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			auto Fail = [&](const FString& Why) { Root->SetStringField(TEXT("error"), Why); Result = FinishJson(Root); };
+			TSubclassOf<UFGRecipe> Recipe = nullptr;
+			FString Product;
+			TArray<FString> Near;
+			if (!ResolveBuildRecipe(Query, Recipe, Product, Near)) { Fail(TEXT("no buildable recipe matched")); return; }
+			const FString Block = FairPlayBlock(World, Recipe, Product);
+			if (!Block.IsEmpty()) { Result = Block; return; }
+
+			APlayerController* PC = World->GetFirstPlayerController();
+			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+			UFGInventoryComponent* Inv = Char ? Char->GetInventory() : nullptr;
+			const FVector C(X * 100.0, Y * 100.0, Z * 100.0);
+			AFGHologram* H = AFGHologram::SpawnHologramFromRecipe(Recipe, Char ? (AActor*)Char : (AActor*)World->GetWorldSettings(), C, Char);
+			if (!H) { Fail(TEXT("hologram spawn failed")); return; }
+
+			// The nearest old piece of the same kind.
+			UClass* Kind = H->IsA(AFGConveyorBeltHologram::StaticClass()) ? AFGBuildableConveyorBelt::StaticClass()
+				: H->IsA(AFGConveyorLiftHologram::StaticClass()) ? AFGBuildableConveyorLift::StaticClass()
+				: H->IsA(AFGPipelineHologram::StaticClass()) ? AFGBuildablePipeline::StaticClass()
+				: H->IsA(AFGResourceExtractorHologram::StaticClass()) ? AFGBuildableResourceExtractorBase::StaticClass() : nullptr;
+			if (!Kind) { H->Destroy(); Fail(TEXT("only belts, lifts, pipes and Miners can be upgraded here")); return; }
+			const FString F = LowerUnicode(NameFilter);
+			AFGBuildable* Old = nullptr;
+			double BestD = Radius * 100.0;
+			for (TActorIterator<AFGBuildable> It(World, Kind); It; ++It)
+			{
+				if (!*It || !IsValid(*It)) continue;
+				if (!F.IsEmpty() && !LowerUnicode((*It)->GetClass()->GetName()).Contains(F)) continue;
+				const double D = FVector::Dist((*It)->GetActorLocation(), C);
+				if (D <= BestD) { Old = *It; BestD = D; }
+			}
+			if (!Old) { H->Destroy(); Fail(TEXT("no piece of that kind within radius_m")); return; }
+			Root->SetStringField(TEXT("old"), Old->GetClass()->GetName());
+			if (Old->GetBuiltWithRecipe() == Recipe) { H->Destroy(); Root->SetBoolField(TEXT("already"), true); Fail(TEXT("it is already that one")); return; }
+
+			auto Links = [](AActor* A) -> int32
+			{
+				int32 N = 0;
+				TArray<UFGFactoryConnectionComponent*> Cs;
+				if (A && IsValid(A)) A->GetComponents(Cs);
+				for (UFGFactoryConnectionComponent* K : Cs) N += K && K->IsConnected() ? 1 : 0;
+				return N;
+			};
+			const int32 LinksBefore = Links(Old);
+
+			FVector Aim = Old->GetActorLocation(), Dir = FVector::UpVector;
+			if (AFGBuildableConveyorBase* Conv = Cast<AFGBuildableConveyorBase>(Old))
+			{
+				Conv->GetLocationAndDirectionAtOffset(Conv->GetLength() * 0.5f, Aim, Dir);
+			}
+			FHitResult Hit = MakePointHit(Aim, Old, FVector::UpVector);
+			Hit.TraceStart = Aim + FVector(0, 0, 300.0);
+			Hit.TraceEnd = Aim - FVector(0, 0, 100.0);
+			for (UActorComponent* K : Old->GetComponents())
+			{
+				if (UPrimitiveComponent* P = Cast<UPrimitiveComponent>(K)) { Hit.Component = P; break; }
+			}
+			if (!H->HasActorBegunPlay()) H->DispatchBeginPlay();
+			for (int32 t = 0; t < 10; ++t)
+			{
+				H->UpdateHologramPlacement(Hit);
+				H->ValidatePlacementAndCost(Inv);
+				if (H->GetUpgradedActor() == Old && H->CanConstruct()) break;
+				H->Tick(0.05f);
+			}
+			if (H->GetUpgradedActor() != Old)
+			{
+				H->Destroy();
+				Fail(TEXT("the game doesn't offer this as an upgrade of that piece"));
+				return;
+			}
+
+			const TArray<FItemAmount> Cost = H->GetCost(true);
+			const bool bFree = FreeBuilds(World);
+			TArray<TSharedPtr<FJsonValue>> Miss;
+			TSharedRef<FJsonObject> CostJ = MakeShared<FJsonObject>();
+			TMap<UClass*, int32> Before;
+			for (const FItemAmount& A : Cost)
+			{
+				if (!A.ItemClass) continue;
+				const int32 Have = Inv ? Inv->GetNumItems(A.ItemClass) : 0;
+				Before.Add(A.ItemClass, Have);
+				CostJ->SetNumberField(ItemName(A.ItemClass), A.Amount);
+				if (bFree || Have >= A.Amount) continue;
+				TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+				J->SetStringField(TEXT("item"), ItemName(A.ItemClass));
+				J->SetNumberField(TEXT("need"), A.Amount);
+				J->SetNumberField(TEXT("have"), Have);
+				Miss.Add(MakeShared<FJsonValueObject>(J));
+			}
+			Root->SetObjectField(TEXT("cost"), CostJ);
+			if (Miss.Num() > 0)
+			{
+				H->Destroy();
+				Root->SetArrayField(TEXT("missing"), Miss);
+				Fail(TEXT("not enough materials"));
+				return;
+			}
+			// Same shape in the same place, so a soft warning (clearance) is nothing new; hard refusals still count.
+			TArray<TSubclassOf<UFGConstructDisqualifier>> Dq;
+			H->GetConstructDisqualifiers(Dq);
+			bool bOk = true;
+			for (TSubclassOf<UFGConstructDisqualifier> D : Dq)
+			{
+				bOk &= D && (UFGConstructDisqualifier::GetIsSoftDisqualifier(D) || LowerUnicode(D->GetName()).Contains(TEXT("initializing")));
+			}
+			if (!Dq.IsEmpty()) Root->SetStringField(TEXT("reasons"), HoloDisqualifierText(H));
+			// What the old piece is joined to, and which end of the new one takes each over: a lift's end 0 is its foot
+			// (the hologram keeps its top end's component down there too, so its place says nothing); a belt's by place.
+			struct FEnd { FVector At; UFGFactoryConnectionComponent* Old; UFGFactoryConnectionComponent* Peer; int32 Slot; };
+			TArray<FEnd> Ends;
+			FObjectProperty* SnapP = FindFProperty<FObjectProperty>(H->GetClass(), TEXT("mSnappedConnectionComponents"));
+			FObjectProperty* OwnP = FindFProperty<FObjectProperty>(H->GetClass(), TEXT("mConnectionComponents"));
+			const bool bConv = Old->IsA(AFGBuildableConveyorBase::StaticClass());
+			bool bEndsReady = !bConv || (SnapP && OwnP && SnapP->ArrayDim == 2 && OwnP->ArrayDim == 2);
+			{
+				TArray<UFGFactoryConnectionComponent*> Cs;
+				Old->GetComponents(Cs);
+				int32 Used = 0;
+				for (UFGFactoryConnectionComponent* K : Cs)
+				{
+					if (!K || !K->IsConnected() || !K->GetConnection()) continue;
+					FEnd E{K->GetComponentLocation(), K, K->GetConnection(), -1};
+					if (bConv && bEndsReady)
+					{
+						if (Old->IsA(AFGBuildableConveyorLift::StaticClass()))
+						{
+							E.Slot = FVector::Dist(E.At, Old->GetActorLocation()) < 100.0 ? 0 : 1;
+						}
+						else
+						{
+							double Near2 = 100.0 * 100.0;
+							for (int32 i = 0; i < 2; ++i)
+							{
+								USceneComponent* Own = Cast<USceneComponent>(OwnP->GetObjectPropertyValue(OwnP->ContainerPtrToValuePtr<void>(H, i)));
+								const double D = Own ? FVector::DistSquared(Own->GetComponentLocation(), E.At) : 1e18;
+								if (D < Near2) { Near2 = D; E.Slot = i; }
+							}
+						}
+						if (E.Slot < 0 || (Used & (1 << E.Slot))) bEndsReady = false;
+						else Used |= 1 << E.Slot;
+					}
+					Ends.Add(E);
+				}
+			}
+			Root->SetBoolField(TEXT("endsReady"), bEndsReady);
+			if (!bEndsReady)
+			{
+				H->Destroy();
+				Fail(TEXT("can't tell which end of the new piece takes over which connection; nothing was changed"));
+				return;
+			}
+			if (bDry || !bOk)
+			{
+				H->Destroy();
+				Root->SetBoolField(TEXT("dryRun"), bDry);
+				Root->SetBoolField(TEXT("valid"), bOk);
+				if (!bOk) { Fail(TEXT("the game refuses this upgrade")); return; }
+				Result = FinishJson(Root);
+				return;
+			}
+			H->ResetConstructDisqualifiers();
+			H->SetPlacementMaterialState(EHologramMaterialState::HMS_OK);
+
+			if (UFunction* Fn = Old->FindFunction(FName(TEXT("PreUpgrade")))) Old->ProcessEvent(Fn, nullptr);
+			// Dec 31: the first try built the better belt with both ends unconnected (the old belt still held its
+			// neighbours). So free the neighbours and hand them to the hologram as its snapped ends: the game's own
+			// Construct then joins them before the belt reaches the belt subsystem (as build_belt does).
+			for (const FEnd& E : Ends)
+			{
+				if (E.Slot >= 0) SnapP->SetObjectPropertyValue(SnapP->ContainerPtrToValuePtr<void>(H, E.Slot), E.Peer);
+			}
+			for (const FEnd& E : Ends) E.Old->ClearConnection();
+			FNetConstructionID NetID;
+			if (AFGBuildableSubsystem* Sub = AFGBuildableSubsystem::Get(H)) NetID = Sub->GetNewNetConstructionID();
+			TArray<AActor*> Kids;
+			AFGBuildableHologram* BH = Cast<AFGBuildableHologram>(H);
+			AActor* New = BH ? BH->Construct(Kids, NetID) : H->Construct(Kids, NetID);
+			H->Destroy();
+			if (!New || !IsValid(New) || New == Old)
+			{
+				for (const FEnd& E : Ends) if (!E.Old->IsConnected() && !E.Peer->IsConnected()) E.Old->SetConnection(E.Peer);
+				Fail(TEXT("nothing was built; the old piece still stands"));
+				return;
+			}
+			Root->SetNumberField(TEXT("connectionsBuilt"), Links(New));
+
+			// Hand over what's on it.
+			if (UFunction* Fn = Old->FindFunction(FName(TEXT("Upgrade"))))
+			{
+				TArray<uint8> Buf;
+				Buf.SetNumZeroed(FMath::Max<int32>(Fn->ParmsSize, 1));
+				for (TFieldIterator<FProperty> It(Fn); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+				{
+					if (FObjectPropertyBase* OP = CastField<FObjectPropertyBase>(*It)) OP->SetObjectPropertyValue_InContainer(Buf.GetData(), New);
+				}
+				Old->ProcessEvent(Fn, Buf.GetData());
+			}
+			// The old one's price back, as the build gun does.
+			TArray<FInventoryStack> Refund;
+			if (UFunction* RF = Old->FindFunction(FName(TEXT("GetDismantleRefund"))))
+			{
+				TArray<uint8> Buf;
+				Buf.SetNumZeroed(FMath::Max<int32>(RF->ParmsSize, 1));
+				for (TFieldIterator<FProperty> It(RF); It && It->HasAnyPropertyFlags(CPF_Parm); ++It) It->InitializeValue_InContainer(Buf.GetData());
+				FArrayProperty* OutP = nullptr;
+				for (TFieldIterator<FProperty> It(RF); It && It->HasAnyPropertyFlags(CPF_Parm); ++It)
+				{
+					if (FArrayProperty* AP = CastField<FArrayProperty>(*It)) OutP = AP;
+					else if (FBoolProperty* BP = CastField<FBoolProperty>(*It)) BP->SetPropertyValue_InContainer(Buf.GetData(), bFree);
+				}
+				if (OutP)
+				{
+					Old->ProcessEvent(RF, Buf.GetData());
+					Refund = *OutP->ContainerPtrToValuePtr<TArray<FInventoryStack>>(Buf.GetData());
+				}
+				for (TFieldIterator<FProperty> It(RF); It && It->HasAnyPropertyFlags(CPF_Parm); ++It) It->DestroyValue_InContainer(Buf.GetData());
+			}
+			if (UFunction* Fn = Old->FindFunction(FName(TEXT("Dismantle")))) Old->ProcessEvent(Fn, nullptr);
+			if (IsValid(Old)) Old->K2_DestroyActor();
+			// An end still loose at a machine, splitter, merger or box: join it. Never belt to belt here (joining
+			// belts after they are built crashed the factory tick on Dec 29).
+			{
+				TArray<UFGFactoryConnectionComponent*> Cs;
+				New->GetComponents(Cs);
+				for (const FEnd& E : Ends)
+				{
+					if (E.Peer->IsConnected() || Cast<AFGBuildableConveyorBase>(E.Peer->GetOuterBuildable())) continue;
+					for (UFGFactoryConnectionComponent* K : Cs)
+					{
+						if (!K || K->IsConnected() || FVector::Dist(K->GetComponentLocation(), E.At) > 50.0) continue;
+						if (K->GetDirection() == E.Peer->GetDirection()) continue;
+						K->SetConnection(E.Peer);
+						Root->SetBoolField(TEXT("joinedAfter"), true);
+						break;
+					}
+				}
+			}
+
+			if (Inv && !bFree)
+			{
+				for (const FItemAmount& A : Cost)
+				{
+					if (!A.ItemClass) continue;
+					const int32 Removed = Before[A.ItemClass] - Inv->GetNumItems(A.ItemClass);
+					if (Removed < A.Amount) Inv->Remove(A.ItemClass, A.Amount - Removed);
+				}
+			}
+			TSharedRef<FJsonObject> RefJ = MakeShared<FJsonObject>();
+			TArray<FInventoryStack> Spill;
+			for (const FInventoryStack& S : Refund)
+			{
+				if (S.NumItems <= 0 || !S.Item.GetItemClass() || !Inv) continue;
+				const int32 Added = Inv->AddStack(S, true);
+				RefJ->SetNumberField(ItemName(S.Item.GetItemClass()), Added);
+				if (Added < S.NumItems) { FInventoryStack R = S; R.NumItems = S.NumItems - Added; Spill.Add(R); }
+			}
+			int32 SpillN = 0;
+			for (const FInventoryStack& S : Spill) SpillN += S.NumItems;
+			if (SpillN) Root->SetNumberField(TEXT("refundLost"), SpillN);
+			const FVector L = New->GetActorLocation() / 100.0;
+			Root->SetStringField(TEXT("built"), New->GetClass()->GetName());
+			Root->SetNumberField(TEXT("x"), L.X);
+			Root->SetNumberField(TEXT("y"), L.Y);
+			Root->SetNumberField(TEXT("z"), L.Z);
+			Root->SetObjectField(TEXT("refunded"), RefJ);
+			Root->SetNumberField(TEXT("connectionsBefore"), LinksBefore);
+			Root->SetNumberField(TEXT("connectionsAfter"), Links(New));
+			Result = FinishJson(Root);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
+	FMcpToolResult ToolConveyorNetwork(const TSharedPtr<FJsonObject>& Args)
+	{
+		// Dec 31, Steve: "upgrade all belts to their most efficient speed". Read-only: every building with a belt port,
+		// what it makes and takes a minute at its clock, and every belt run between two of them, piece by piece.
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, &Result]()
+		{
+			TMap<AFGBuildable*, int32> Ids;
+			TArray<AFGBuildable*> List;
+			for (TActorIterator<AFGBuildable> It(World); It; ++It)
+			{
+				AFGBuildable* B = *It;
+				if (!B || !IsValid(B) || B->IsA(AFGBuildableConveyorBase::StaticClass())) continue;
+				if (!B->FindComponentByClass<UFGFactoryConnectionComponent>()) continue;
+				Ids.Add(B, List.Num());
+				List.Add(B);
+			}
+			auto Put = [](TSharedRef<FJsonObject> J, AActor* A)
+			{
+				const FVector L = A->GetActorLocation();
+				J->SetStringField(TEXT("class"), A->GetClass()->GetName());
+				J->SetNumberField(TEXT("x"), FMath::RoundToDouble(L.X) / 100.0);
+				J->SetNumberField(TEXT("y"), FMath::RoundToDouble(L.Y) / 100.0);
+				J->SetNumberField(TEXT("z"), FMath::RoundToDouble(L.Z) / 100.0);
+			};
+			TArray<TSharedPtr<FJsonValue>> Nodes, Links;
+			for (int32 Id = 0; Id < List.Num(); ++Id)
+			{
+				AFGBuildable* B = List[Id];
+				TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+				Put(J, B);
+				TSharedRef<FJsonObject> Makes = MakeShared<FJsonObject>(), Takes = MakeShared<FJsonObject>();
+				if (AFGBuildableFactory* M = Cast<AFGBuildableFactory>(B))
+				{
+					J->SetNumberField(TEXT("clock"), M->GetPendingPotential());
+					if (M->IsProductionPaused()) J->SetBoolField(TEXT("paused"), true);
+				}
+				if (AFGBuildableManufacturer* Manu = Cast<AFGBuildableManufacturer>(B))
+				{
+					TSubclassOf<UFGRecipe> R = Manu->GetCurrentRecipe();
+					const UFGRecipe* CDO = R ? R.GetDefaultObject() : nullptr;
+					const double Dur = CDO ? CDO->GetManufacturingDuration() : 0.0;
+					if (CDO && Dur > 0.0)
+					{
+						const double PerMin = 60.0 / Dur * Manu->GetPendingPotential();
+						for (const FItemAmount& A : CDO->GetProducts()) Makes->SetNumberField(ItemName(A.ItemClass), A.Amount * PerMin);
+						for (const FItemAmount& A : CDO->GetIngredients()) Takes->SetNumberField(ItemName(A.ItemClass), A.Amount * PerMin);
+					}
+				}
+				else if (AFGBuildableResourceExtractor* Ex = Cast<AFGBuildableResourceExtractor>(B))
+				{
+					Makes->SetNumberField(TEXT("ore"), Ex->GetExtractionPerMinute());
+				}
+				else if (AFGBuildableStorage* Store = Cast<AFGBuildableStorage>(B))
+				{
+					J->SetBoolField(TEXT("storage"), true);
+					if (UFGInventoryComponent* Inv = Store->GetStorageInventory())
+					{
+						TArray<FInventoryStack> Stacks;
+						Inv->GetInventoryStacks(Stacks);
+						for (const FInventoryStack& S : Stacks)
+							if (S.HasItems()) Makes->SetNumberField(ItemName(S.Item.GetItemClass()), 0);
+					}
+				}
+				J->SetObjectField(TEXT("makes"), Makes);
+				J->SetObjectField(TEXT("takes"), Takes);
+				Nodes.Add(MakeShared<FJsonValueObject>(J));
+
+				TArray<UFGFactoryConnectionComponent*> Cs;
+				B->GetComponents(Cs);
+				for (UFGFactoryConnectionComponent* C : Cs)
+				{
+					if (!C || C->GetDirection() != EFactoryConnectionDirection::FCD_OUTPUT || !C->IsConnected()) continue;
+					TArray<TSharedPtr<FJsonValue>> Pieces;
+					UFGFactoryConnectionComponent* P = C->GetConnection();
+					while (P && Pieces.Num() < 2000)
+					{
+						AFGBuildableConveyorBase* CB = Cast<AFGBuildableConveyorBase>(P->GetOuterBuildable());
+						if (!CB) break;
+						TSharedRef<FJsonObject> PJ = MakeShared<FJsonObject>();
+						Put(PJ, CB);
+						Pieces.Add(MakeShared<FJsonValueObject>(PJ));
+						UFGFactoryConnectionComponent* Far = (P == CB->GetConnection0()) ? CB->GetConnection1() : CB->GetConnection0();
+						P = Far ? Far->GetConnection() : nullptr;
+					}
+					if (Pieces.IsEmpty()) continue;
+					const int32* To = P ? Ids.Find(P->GetOuterBuildable()) : nullptr;
+					TSharedRef<FJsonObject> LJ = MakeShared<FJsonObject>();
+					LJ->SetNumberField(TEXT("from"), Id);
+					LJ->SetNumberField(TEXT("to"), To ? *To : -1);
+					LJ->SetArrayField(TEXT("pieces"), Pieces);
+					Links.Add(MakeShared<FJsonValueObject>(LJ));
+				}
+			}
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			Root->SetArrayField(TEXT("nodes"), Nodes);
+			Root->SetArrayField(TEXT("links"), Links);
+			Result = FinishJson(Root);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
 	FMcpToolResult ToolResourceNode(const TSharedPtr<FJsonObject>& Args)
 	{
 		double X = 0, Y = 0, R = 40;
@@ -2585,7 +3011,19 @@ namespace
 			Items->Num(), N, Built, Failed, *Results)};
 	}
 
+	FMcpToolResult ToolBuildBeltInner(const TSharedPtr<FJsonObject>& Args);
+
 	FMcpToolResult ToolBuildBelt(const TSharedPtr<FJsonObject>& Args)
+	{
+		bool bAllow = false;
+		Args->TryGetBoolField(TEXT("allow_clip"), bAllow);
+		GMcpAllowClip = bAllow;
+		FMcpToolResult R = ToolBuildBeltInner(Args);
+		GMcpAllowClip = false;
+		return R;
+	}
+
+	FMcpToolResult ToolBuildBeltInner(const TSharedPtr<FJsonObject>& Args)
 	{
 		double FX = 0, FY = 0, FZ = 0, TX = 0, TY = 0, TZ = 0;
 		if (!Args->TryGetNumberField(TEXT("from_x"), FX) || !Args->TryGetNumberField(TEXT("from_y"), FY) || !Args->TryGetNumberField(TEXT("from_z"), FZ) ||
@@ -2845,6 +3283,193 @@ namespace
 				}
 				Result = Result.Left(Result.Len() - 1) + FString::Printf(TEXT(",\"product\":\"%s\",\"from\":%s,\"to\":%s%s%s}"), *ProductName, *AInfo, BInfo.IsEmpty() ? TEXT("null") : *BInfo, ModeNote.IsEmpty() ? TEXT("") : *FString::Printf(TEXT(",\"mode\":\"%s\""), *ModeNote), *FreeEnd);
 			}
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
+	// ---------- Pipes (Dec 30, coal power) ----------
+
+	FString PipeConnJson(UFGPipeConnectionComponentBase* C)
+	{
+		const FVector L = C->GetComponentLocation();
+		const FVector N = C->GetConnectorNormal();
+		const EPipeConnectionType T = C->GetPipeConnectionType();
+		const TCHAR* TN = T == EPipeConnectionType::PCT_CONSUMER ? TEXT("consumer") : T == EPipeConnectionType::PCT_PRODUCER ? TEXT("producer")
+			: T == EPipeConnectionType::PCT_ANY ? TEXT("any") : TEXT("snap_only");
+		AActor* O = C->GetOwner();
+		return FString::Printf(TEXT("{\"class\":\"%s\",\"x\":%.2f,\"y\":%.2f,\"z\":%.2f,\"nx\":%.2f,\"ny\":%.2f,\"nz\":%.2f,\"type\":\"%s\",\"connected\":%s}"),
+			O ? *O->GetClass()->GetName() : TEXT("?"), L.X / 100.0, L.Y / 100.0, L.Z / 100.0, N.X, N.Y, N.Z, TN, C->IsConnected() ? TEXT("true") : TEXT("false"));
+	}
+
+	// The nearest free fluid connector (hypertube connectors are another class and are left out).
+	UFGPipeConnectionComponent* FindPipeConnNear(UWorld* World, const FVector& P, double RadiusUU, bool bPipesOnly = false)
+	{
+		UFGPipeConnectionComponent* Best = nullptr;
+		double BestD = RadiusUU;
+		for (TActorIterator<AFGBuildable> It(World); It; ++It)
+		{
+			AFGBuildable* B = *It;
+			if (!B || !IsValid(B) || (bPipesOnly && !B->IsA(AFGBuildablePipeline::StaticClass()))) continue;
+			TArray<UFGPipeConnectionComponent*> Cs;
+			B->GetComponents<UFGPipeConnectionComponent>(Cs);
+			for (UFGPipeConnectionComponent* C : Cs)
+			{
+				if (!C || C->IsConnected() || C->GetPipeConnectionType() == EPipeConnectionType::PCT_SNAP_ONLY) continue;
+				const double D = FVector::Dist(C->GetComponentLocation(), P);
+				if (D <= BestD) { Best = C; BestD = D; }
+			}
+		}
+		return Best;
+	}
+
+	FMcpToolResult ToolPipeCheck(const TSharedPtr<FJsonObject>& Args)
+	{
+		double X = 0, Y = 0, R = 60.0;
+		if (!Args->TryGetNumberField(TEXT("near_x"), X) || !Args->TryGetNumberField(TEXT("near_y"), Y))
+			return {true, TEXT("{\"error\":\"near_x,near_y (meters) required\"}")};
+		Args->TryGetNumberField(TEXT("radius_m"), R);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, X, Y, R, &Result]()
+		{
+			const FVector2D C(X * 100.0, Y * 100.0);
+			FString Conns, Pipes, Gens;
+			auto Add = [](FString& S, const FString& Row) { if (!S.IsEmpty()) S += TEXT(","); S += Row; };
+			for (TActorIterator<AFGBuildable> It(World); It; ++It)
+			{
+				AFGBuildable* B = *It;
+				if (!B || !IsValid(B)) continue;
+				const FVector L = B->GetActorLocation();
+				if (FVector2D::Distance(FVector2D(L.X, L.Y), C) > R * 100.0) continue;
+				TArray<UFGPipeConnectionComponent*> Cs;
+				B->GetComponents<UFGPipeConnectionComponent>(Cs);
+				for (UFGPipeConnectionComponent* PC : Cs) if (PC) Add(Conns, PipeConnJson(PC));
+				if (AFGBuildablePipeline* Pipe = Cast<AFGBuildablePipeline>(B))
+					Add(Pipes, FString::Printf(TEXT("{\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"content\":%.2f,\"max\":%.2f}"),
+						L.X / 100.0, L.Y / 100.0, L.Z / 100.0, Pipe->GetIndicatorContent(), Pipe->GetMaxContent()));
+				if (AFGBuildableGeneratorFuel* G = Cast<AFGBuildableGeneratorFuel>(B))
+					Add(Gens, FString::Printf(TEXT("{\"class\":\"%s\",\"x\":%.1f,\"y\":%.1f,\"z\":%.1f,\"hasFuel\":%s,\"fuel\":%.3f,\"needsWater\":%s,\"hasWater\":%s,\"water\":%.3f}"),
+						*G->GetClass()->GetName(), L.X / 100.0, L.Y / 100.0, L.Z / 100.0, G->HasFuel() ? TEXT("true") : TEXT("false"), G->GetFuelAmount(),
+						G->GetRequiresSupplementalResource() ? TEXT("true") : TEXT("false"), G->HasSupplementalResource() ? TEXT("true") : TEXT("false"), G->GetSupplementalAmount()));
+			}
+			Result = FString::Printf(TEXT("{\"connectors\":[%s],\"pipes\":[%s],\"generators\":[%s]}"), *Conns, *Pipes, *Gens);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
+	FMcpToolResult ToolBuildPipe(const TSharedPtr<FJsonObject>& Args)
+	{
+		double FX = 0, FY = 0, FZ = 0, TX = 0, TY = 0, TZ = 0, Radius = 3.0;
+		if (!Args->TryGetNumberField(TEXT("from_x"), FX) || !Args->TryGetNumberField(TEXT("from_y"), FY) || !Args->TryGetNumberField(TEXT("from_z"), FZ) ||
+			!Args->TryGetNumberField(TEXT("to_x"), TX) || !Args->TryGetNumberField(TEXT("to_y"), TY) || !Args->TryGetNumberField(TEXT("to_z"), TZ))
+			return {true, TEXT("{\"error\":\"from_x,from_y,from_z,to_x,to_y,to_z (meters) required\"}")};
+		Args->TryGetNumberField(TEXT("radius_m"), Radius);
+		FString Query = TEXT("Pipeline Mk.1");
+		Args->TryGetStringField(TEXT("query"), Query);
+		bool bDry = false;
+		Args->TryGetBoolField(TEXT("dry_run"), bDry);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, FX, FY, FZ, TX, TY, TZ, Radius, &Query, bDry, &Result]()
+		{
+			const FVector A(FX * 100.0, FY * 100.0, FZ * 100.0), B(TX * 100.0, TY * 100.0, TZ * 100.0);
+			UFGPipeConnectionComponent* From = FindPipeConnNear(World, A, Radius * 100.0);
+			UFGPipeConnectionComponent* To = FindPipeConnNear(World, B, Radius * 100.0);
+			if (!From || From == To)
+			{
+				Result = TEXT("{\"error\":\"no free pipe connector at the start (or both ends are the same one)\"}");
+				return;
+			}
+			TSubclassOf<UFGRecipe> Recipe = nullptr;
+			FString ProductName;
+			TArray<FString> Near;
+			if (!ResolveBuildRecipe(Query, Recipe, ProductName, Near))
+			{
+				Result = FString::Printf(TEXT("{\"error\":\"no pipe recipe matched\",\"nearMatches\":\"%s\"}"), *FString::Join(Near, TEXT("; ")));
+				return;
+			}
+			const FString Block = FairPlayBlock(World, Recipe, ProductName);
+			if (!Block.IsEmpty()) { Result = Block; return; }
+			APlayerController* PC = World->GetFirstPlayerController();
+			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+			const FVector P0 = From->GetComponentLocation();
+			AFGHologram* H = AFGHologram::SpawnHologramFromRecipe(Recipe, Char ? (AActor*)Char : (AActor*)World->GetWorldSettings(), P0, Char);
+			if (!H || !H->IsA(AFGPipelineHologram::StaticClass()))
+			{
+				if (H) H->Destroy();
+				Result = FString::Printf(TEXT("{\"error\":\"'%s' is not a pipeline\"}"), *ProductName);
+				return;
+			}
+			if (!H->HasActorBegunPlay()) H->DispatchBeginPlay();
+			const FString FromInfo = PipeConnJson(From), ToInfo = To ? PipeConnJson(To) : FString(TEXT("null"));
+			FHitResult HitTo = To ? MakePointHit(To->GetComponentLocation(), Cast<AFGBuildable>(To->GetOwner()), To->GetConnectorNormal())
+				: MakePointHit(B, nullptr, FVector(0.f, 0.f, 1.f));
+			if (!To)  // a loose end stands on a pipeline support: aim at the real ground, like the build gun
+			{
+				FHitResult G;
+				FCollisionQueryParams Params(FName(TEXT("McpPipeEnd")));
+				Params.AddIgnoredActor(H);
+				for (ECollisionChannel Ch : { ECC_Visibility, ECC_WorldStatic })
+					if (World->LineTraceSingleByChannel(G, B + FVector(0, 0, 500.0), B - FVector(0, 0, 3000.0), Ch, Params)) { HitTo = G; break; }
+			}
+			H->UpdateHologramPlacement(MakePointHit(P0, Cast<AFGBuildable>(From->GetOwner()), From->GetConnectorNormal()));
+			bool bDone = false;
+			for (int32 i = 0; i < 10 && !bDone; ++i)
+			{
+				if (H->DoMultiStepPlacement(true)) { bDone = true; break; }
+				H->UpdateHologramPlacement(HitTo);
+				for (int32 t = 0; t < 20 && !bDone; ++t)
+				{
+					H->Tick(0.05f);
+					for (AFGHologram* Child : H->GetHologramChildren())
+					{
+						if (Child && !Child->HasActorBegunPlay()) Child->DispatchBeginPlay();
+						if (Child) Child->Tick(0.05f);
+					}
+					if (H->DoMultiStepPlacement(true)) bDone = true;
+					else H->UpdateHologramPlacement(HitTo);
+				}
+			}
+			if (!bDone)
+			{
+				bool bSoft = true;
+				TArray<TSubclassOf<UFGConstructDisqualifier>> Dq;
+				H->GetConstructDisqualifiers(Dq);
+				for (TSubclassOf<UFGConstructDisqualifier> D : Dq) bSoft &= D && McpTolerable(D, H);
+				const int32 Step = (int32)Cast<AFGSplineHologram>(H)->GetCurrentBuildStep();
+				if (!bSoft || Step < (int32)ESplineHologramBuildStep::SHBS_PlacePoleOrSnapEnding)
+				{
+					Result = FString::Printf(TEXT("{\"error\":\"pipe placement did not complete\",\"reasons\":\"%s\",\"step\":%d,\"from\":%s,\"to\":%s}"),
+						*HoloDisqualifierText(H), Step, *FromInfo, *ToInfo);
+					H->Destroy();
+					return;
+				}
+			}
+			// Both ends must be the connectors asked for, or the game's Construct would leave the pipe unjoined.
+			if (FObjectProperty* SP = FindFProperty<FObjectProperty>(H->GetClass(), TEXT("mSnappedConnectionComponents")))
+			{
+				UObject* S0 = SP->GetObjectPropertyValue(SP->ContainerPtrToValuePtr<void>(H, 0));
+				UObject* S1 = SP->GetObjectPropertyValue(SP->ContainerPtrToValuePtr<void>(H, 1));
+				if (S0 != From || (To && S1 != To))
+				{
+					H->Destroy();
+					Result = FString::Printf(TEXT("{\"error\":\"the pipe did not snap to %s\",\"from\":%s,\"to\":%s}"),
+						S0 != From ? TEXT("its start") : TEXT("its end"), *FromInfo, *ToInfo);
+					return;
+				}
+			}
+			Result = FinishHoloBuild(H, World, TEXT("build_pipe"), bDry);
+			FString Extra = FString::Printf(TEXT(",\"from\":%s,\"to\":%s"), *FromInfo, *ToInfo);
+			if (Result.StartsWith(TEXT("{\"built\"")))
+			{
+				Extra += FString::Printf(TEXT(",\"joinedStart\":%s"), From->IsConnected() ? TEXT("true") : TEXT("false"));
+				if (To) Extra += FString::Printf(TEXT(",\"joinedEnd\":%s"), To->IsConnected() ? TEXT("true") : TEXT("false"));
+				else if (UFGPipeConnectionComponent* E = FindPipeConnNear(World, B, 400.0, true))
+					Extra += FString::Printf(TEXT(",\"freeEnd\":%s"), *PipeConnJson(E));
+			}
+			if (Result.EndsWith(TEXT("}"))) Result = Result.Left(Result.Len() - 1) + Extra + TEXT("}");
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
@@ -5324,6 +5949,8 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters). Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"find_clipping","description":"Read-only: belts that clip anything (other belts, machines, lifts, poles, foundations, walls, the ground), found by testing a belt-sized box every 0.5 m along each belt (not the 1.2 m at each end). Args: x, y (meters, default 0,0), radius_m (default 150), limit (default 60). Returns belts, clipping, items [{x,y,z (belt start), lengthM, firstHit, clipsWith}].","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
+	{"name":"conveyor_network","description":"Read-only: every building with a belt port (nodes: class, x, y, z, clock, paused, makes and takes per minute, storage) and every belt run between two of them (links: from and to as node numbers, to -1 when it ends loose, pieces: the belts and lifts in order). No args.","inputSchema":{"type":"object","properties":{}}},
+	{"name":"upgrade","description":"Replace a belt, lift, pipe or Miner in place with a better one, like aiming the build gun at it: same shape, its items and connections kept, the old piece refunded, the new one paid from the player's inventory. The old piece only goes once the new one stands. Args: x, y, z (meters, the old piece's spot as find_buildables gives it), query (the better piece, e.g. 'Conveyor Belt Mk.2', 'Miner Mk.2'), name (optional class filter for the old piece), radius_m (default 1), dry_run. Returns built, cost, refunded, connectionsBefore/After.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"query":{"type":"string"},"name":{"type":"string"},"radius_m":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["x","y","z","query"]}},
 	{"name":"set_clock","description":"Set one machine's clock speed (its potential slider), like the game's own: 1-100% needs nothing, above 100% needs Power Shards and is clamped to what its shards allow. Underclock a machine that's short of input so it runs all the time at the same output. Args: x, y, z (meters, the machine's spot), percent, radius_m (default 1). Takes effect when its current cycle ends.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"percent":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y","z","percent"]}},
 	{"name":"set_paused","description":"Pause (or resume) every production machine (smelters, constructors, assemblers...) within radius_m of x,y,z (meters), like the machine's own standby switch. Args: x, y, z, radius_m (default 20), paused (default true).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"paused":{"type":"boolean"}},"required":["x","y","z"]}},
 	{"name":"set_recipe","description":"Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z","product"]}},
@@ -5342,7 +5969,9 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's other end, the build gun's second click; at a free belt end or port the lift snaps onto it, and from an output with a lower top_z it carries items down), snap (bool, default true: splitters/mergers snap onto the nearest belt; false places one on the floor), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"top_z":{"type":"number"},"snap":{"type":"boolean"},"top_turn":{"type":"number","description":"conveyor lift: turn its top opening by this many degrees (180 = back the other way)"},"at_z":{"type":"boolean","description":"aim from 3 m above z instead of 30 m: place on a chosen floor of a multi-floor building (a floor or tree higher up is ignored)"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
-	{"name":"build_belt","description":"Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)). No input connector near to_*: the belt ends free on a conveyor pole (the game allows about 56 m a belt); the result's freeEnd is where the next belt of a long run starts.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
+	{"name":"build_belt","description":"allow_clip (bool, default false): ONLY to restore a belt exactly as it was after a failed reroute; never for a new belt (no belt may clip). Lay a conveyor like a player: belt hologram snaps to OUTPUT connector near from_* and INPUT connector near to_*, game routes the spline (bends, inclines, support poles) and connects both ends itself. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (default 6), query (belt product name, default 'Conveyor Belt Mk1'), mode ('straight' = game orthogonal build mode, only 90-degree corners; 'curve' = free spline mode; both native in-game modes), via ([{x,y,z}] meters: intermediate anchors clicked before finishing, use with curve for multi-bend runs), max_steps (default 10), dry_run (bool)). No input connector near to_*: the belt ends free on a conveyor pole (the game allows about 56 m a belt); the result's freeEnd is where the next belt of a long run starts.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"mode":{"type":"string","enum":["straight","curve"]},"via":{"type":"array","items":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}}}},"max_steps":{"type":"integer"},"dry_run":{"type":"boolean"},"allow_clip":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
+	{"name":"build_pipe","description":"Build one pipeline like a player, from the free pipe connector near from_* to the one near to_* (both ends must snap). With no free connector at the end it stands loose on a pipeline support; start the next pipe at the returned freeEnd. Max about 56 m a pipe. Args: from_x,from_y,from_z,to_x,to_y,to_z (meters), radius_m (connector search, default 3), query (default 'Pipeline Mk.1'), dry_run.","inputSchema":{"type":"object","properties":{"from_x":{"type":"number"},"from_y":{"type":"number"},"from_z":{"type":"number"},"to_x":{"type":"number"},"to_y":{"type":"number"},"to_z":{"type":"number"},"radius_m":{"type":"number"},"query":{"type":"string"},"dry_run":{"type":"boolean"}},"required":["from_x","from_y","from_z","to_x","to_y","to_z"]}},
+	{"name":"pipe_check","description":"Read-only: pipe connectors (position, direction, consumer/producer/any, connected), pipe contents and generators' fuel and water (0..1) within radius_m (default 60) of near_x,near_y.","inputSchema":{"type":"object","properties":{"near_x":{"type":"number"},"near_y":{"type":"number"},"radius_m":{"type":"number"}},"required":["near_x","near_y"]}},
 	{"name":"build_many","description":"Batch build in one call: items[] where each item has the same fields as build (query,x,y,z,yaw,grid,flat_z,dry_run). Runs sequentially through the same hologram pipeline; returns per-item results plus built/failed counts.","inputSchema":{"type":"object","properties":{"items":{"type":"array","items":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}}},"required":["items"]}},
 	{"name":"ground_grid","description":"Heights over an area in one call (planning long belts): row by row from x0,y0, nx per row. floor = terrain or foundations with machines, containers and belts seen through; top = the first thing hit (top above floor: something stands there). Args: x0,y0,x1,y1 (meters), step_m (default 4; at most 40000 samples).","inputSchema":{"type":"object","properties":{"x0":{"type":"number"},"y0":{"type":"number"},"x1":{"type":"number"},"y1":{"type":"number"},"step_m":{"type":"number"}},"required":["x0","y0","x1","y1"]}},
 )json";
@@ -5500,6 +6129,14 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	{
 		return ToolFindClipping(Args);
 	}
+	if (ToolName == TEXT("conveyor_network"))
+	{
+		return ToolConveyorNetwork(Args);
+	}
+	if (ToolName == TEXT("upgrade"))
+	{
+		return ToolUpgrade(Args);
+	}
 	if (ToolName == TEXT("set_clock"))
 	{
 		return ToolSetClock(Args);
@@ -5518,6 +6155,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	}
 	if (ToolName == TEXT("build_many"))
 		return ToolBuildMany(Args);
+	if (ToolName == TEXT("build_pipe"))
+		return ToolBuildPipe(Args);
+	if (ToolName == TEXT("pipe_check"))
+		return ToolPipeCheck(Args);
 	if (ToolName == TEXT("build_belt"))
 	{
 		return ToolBuildBelt(Args);
