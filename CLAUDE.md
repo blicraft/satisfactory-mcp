@@ -125,6 +125,11 @@ An AI bot for Satisfactory that works with any LLM.
   idle Miner counts as free). Fixed in game: one screw stream lifted floor 3 -> 5 straight; the product lift down stood
   on floor 1's lift (same slot), now it stops at floor 3 into a box at (-1537, -457, 31.5). Tower.floor now skips
   slots within 5 m of an arriving lift and (top floor) slots over a lower floor's merger.
+- Bigger rod + plate towers (Dec 30 evening): concrete line at (-1334, -352); "rebuild the rod line on the pure iron node to
+  be bigger and more efficient" (naming rod or plate does only that line) -> rod tower (-1884, -308), plate tower
+  (-1940, -292), into the old boxes. Fixed: on_pad checks a machine's whole footprint (a Constructor hung over the Miner's
+  gap: "too uneven"); find_site counts the climb (it picked a plateau 33 m up); the belt planner samples at 1 m (it planned
+  through belts it couldn't see); efficient() gives the kept first belt the new tier (Mk.1 halved the node).
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

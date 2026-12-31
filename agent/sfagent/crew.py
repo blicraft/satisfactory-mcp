@@ -507,6 +507,9 @@ class Crew:
             return True
         if EFFICIENT_RE.search(t):  # "rebuild the factories on the pure iron nodes to be more efficient": no model
             steps, skipped = efficient_steps(self._call)
+            named = [p for p in factory.EFFICIENT if re.search(rf"\b{p.split()[-1]}s?\b", t, re.I)]
+            if named:  # "rebuild the rod line on the pure node ...": only that one
+                steps = [s for s in steps if s.args["product"] in named]
             for why in skipped:
                 self.say(bot, why)
             if steps:

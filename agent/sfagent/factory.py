@@ -196,32 +196,50 @@ class Tower:
         return arriving
 
 
+CLIMB_COST = 8.0  # find_site: a metre up or down from the Miner counts as this many metres of distance
+
+
 def find_site(call: Call, near: tuple[float, float], avoid: list[tuple[float, float]] | None = None,
-              floors: int = 5, nv: int = NV, max_r: int = 160) -> dict[str, Any] | None:
+              floors: int = 5, nv: int = NV, max_r: int = 160, z: float | None = None) -> dict[str, Any] | None:
     """A clear, fairly level 48 x 56 m patch on the world grid within ~150 m of near: no buildables, no foundations,
-    not water. Returns {"ox", "oy", "z1"}."""
+    not water. Returns {"ox", "oy", "z1"}. The nearest one; with z (the Miner's height), nearest counting the climb
+    (Dec 30: the first clear patch was on a plateau 33 m above the Miner, a cliff its ore belt had to climb)."""
     w, h = NU * CELL + 8, nv * CELL + 8
-    best = None
+
+    def clear(x0: float, y0: float, top: float) -> bool:
+        cx, cy = x0 + w / 2, y0 + h / 2
+        items = call("find_buildables", near_x=cx, near_y=cy, near_z=top, radius_m=math.hypot(w, h) / 2,
+                     limit=50).get("items", [])
+        if any(x0 <= i["x"] <= x0 + w and y0 <= i["y"] <= y0 + h for i in items):
+            return False
+        return not any(x0 <= t["x"] <= x0 + w and y0 <= t["y"] <= y0 + h
+                       for t in call("lightweight_list", x=cx, y=cy, radius_m=math.hypot(w, h) / 2).get("items", []))
+
+    found = []
+    seen = set()
     for r in range(0, max_r, 16):
         for a in range(0, 360, 30 if r else 360):
             cx = round((near[0] + r * math.cos(math.radians(a))) / CELL) * CELL
             cy = round((near[1] + r * math.sin(math.radians(a))) / CELL) * CELL
+            if (cx, cy) in seen:
+                continue
+            seen.add((cx, cy))
             x0, y0 = cx - w / 2, cy - h / 2
             g = call("ground_grid", x0=x0, y0=y0, x1=x0 + w, y1=y0 + h, step_m=4.0)
-            zs = sorted(z for z in g.get("floor", []) if z is not None)
+            zs = sorted(v for v in g.get("floor", []) if v is not None)
             if not zs or zs[0] < -21.0 or zs[-1] - zs[0] > 10.0:  # water, or a cliff
                 continue
-            items = call("find_buildables", near_x=cx, near_y=cy, near_z=zs[-1], radius_m=math.hypot(w, h) / 2,
-                         limit=50).get("items", [])
-            items = [i for i in items if x0 <= i["x"] <= x0 + w and y0 <= i["y"] <= y0 + h]
-            tiles = [t for t in call("lightweight_list", x=cx, y=cy, radius_m=math.hypot(w, h) / 2).get("items", [])
-                     if x0 <= t["x"] <= x0 + w and y0 <= t["y"] <= y0 + h]
-            if items or tiles:
-                continue
             z1 = math.ceil(zs[int(len(zs) * 0.9)]) + 0.5
-            best = {"ox": x0 + 4.0, "oy": y0 + 4.0, "z1": z1}
-            return best
-    return best
+            site = {"ox": x0 + 4.0, "oy": y0 + 4.0, "z1": z1}
+            if z is None:
+                if clear(x0, y0, zs[-1]):
+                    return site
+            else:
+                found.append((r + CLIMB_COST * abs(z1 - z), len(found), site, (x0, y0, zs[-1])))
+    for _score, _n, site, where in sorted(found, key=lambda f: f[:2]):
+        if clear(*where):
+            return site
+    return None
 
 
 def build(call: Call, spec: list[dict[str, Any]], frame: Frame, z1: float,
@@ -254,6 +272,25 @@ EFFICIENT = {
 NV_EFFICIENT = 7  # 4 machines in a row along v: 14 + 3 x 11 + room for the last one
 
 
+def faster_first_belt(call: Call, miner: dict[str, Any], splitter: dict[str, Any]) -> str | None:
+    """The kept belt from the Miner into the line's first splitter, again as the belt tier set now (Dec 30: it stayed
+    Mk.1, 60/min, and held a Pure node's 120 ore/min to half). A problem to report, or None."""
+    m = belts._conns(call, miner["x"], miner["y"], miner["z"], "Miner", 3.0)
+    out = next((c for c in (m or {}).get("connections", []) if c["dir"] == "out"), None)
+    if not out:
+        return "couldn't find the Miner's output to give it a faster belt"
+    src = {"x": out["cx"], "y": out["cy"], "z": out["cz"]}
+    if out.get("connected"):  # by the belt's own start, never the Miner (a forced Miner removal breaks its node)
+        got = call("dismantle", **src, radius_m=0.6, name="ConveyorBelt", force=True)
+        if not got.get("dismantled"):
+            return f"the Miner's first belt is still Mk.1 (60/min): {got.get('error')}"
+    sp = belts._conns(call, splitter["x"], splitter["y"], splitter["z"], "Splitter", 3.0)
+    into = next((c for c in (sp or {}).get("connections", []) if c["dir"] == "in"), None)
+    if into and belts.Run(call).belt(src, {"x": into["cx"], "y": into["cy"], "z": into["cz"]}):
+        return None
+    return "the Miner's first belt didn't go back in"
+
+
 def efficient(call: Call, near: tuple[float, float], product: str) -> dict[str, Any]:
     """Take the ore line on the Pure node nearest `near` (up to its product box, which stays with whatever it
     feeds) down and build it again on the nearest clear patch as a full-node tower; belt the Miner in and the
@@ -275,8 +312,7 @@ def efficient(call: Call, near: tuple[float, float], product: str) -> dict[str, 
     if not keep:
         return {"error": f"the {product} line has no box at its end to feed"}
     miner = base["miner"]
-    site = base.get("site") or (find_site(call, (miner["x"], miner["y"]), floors=len(spec), nv=NV_EFFICIENT)
-            or find_site(call, (miner["x"], miner["y"]), floors=len(spec), nv=NV_EFFICIENT, max_r=320))
+    site = base.get("site") or (find_site(call, (miner["x"], miner["y"]), floors=len(spec), nv=NV_EFFICIENT, max_r=320, z=miner["z"]))
     if not site:
         return {"error": "no clear, level 48 x 64 m patch within 300 m of the Miner"}
     keepf.parent.mkdir(parents=True, exist_ok=True)
@@ -304,6 +340,9 @@ def efficient(call: Call, near: tuple[float, float], product: str) -> dict[str, 
         r = build(call, spec, frame, site["z1"], {}, nv=NV_EFFICIENT)
         T: Tower = r.pop("tower")
         probs = list(td["problems"]) + list(r["problems"])
+        slow = faster_first_belt(call, miner, first) if first else None
+        if slow:
+            probs.append(slow)
         # ore in: the Miner's free output -> floor 1's first splitter (long belt, Mk.2)
         mo = belts._port(T.fresh(miner), "out") if not first else {"cx": 0.0, "cy": 0.0, "cz": 0.0}
         f1 = [m for m in T.B.pieces if m[0] == "machines" and "Splitter" in m[1]]
@@ -590,8 +629,7 @@ def fresh(call: Call, near: tuple[float, float], product: str) -> dict[str, Any]
     miner = _miner_on(call, node)
     if not miner:
         return {"error": f"the game wouldn't take a Miner on the iron node at ({node['x']:.0f}, {node['y']:.0f})"}
-    site = (find_site(call, (node["x"], node["y"]), floors=len(spec), nv=NV_EFFICIENT)
-            or find_site(call, (node["x"], node["y"]), floors=len(spec), nv=NV_EFFICIENT, max_r=320))
+    site = (find_site(call, (node["x"], node["y"]), floors=len(spec), nv=NV_EFFICIENT, max_r=320, z=node["z"]))
     if not site:
         return {"error": "no clear, level 48 x 64 m patch within 300 m of the node"}
     call("save_game", name=f"MCP before {product.lower()} tower")

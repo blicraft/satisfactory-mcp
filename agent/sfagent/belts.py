@@ -270,6 +270,10 @@ def run(call: Call, src: dict[str, float], dst: dict[str, float], dst_facing: tu
     grid.free_at(*first)
     cells = grid.path(first, [p for p in starts if grid.ok(*grid.idx(*p))])
     if not cells:
+        grid.blocked = list(grid.coarse)
+        grid.free_at(*first)
+        cells = grid.path(first, [p for p in starts if grid.ok(*grid.idx(*p))])
+    if not cells:
         return {"error": "I can't find a way for a belt between them (cliffs too steep for a lift, or machines and "
                          "walls all round)"}
     steps = plan(grid, cells)
@@ -333,6 +337,7 @@ BELT_SLOPE = 0.5  # rise per metre a hop may take (the game refuses belts much s
 LIFT_MIN_M = 2.0  # a step bigger than this between neighbouring cells is a cliff: a lift there (4 m left a
 # 2-4 m shore step by the Space Elevator with no way across: too steep for a belt, too low for a lift)
 LIFT_COST_M = 40.0
+FINE_M = 1.0  # sample spacing that can't miss a belt
 STAND_M = 0.7  # top this far above the floor: something stands there
 
 
@@ -349,6 +354,8 @@ class Grid:
         self.x0, self.y0, self.step, self.nx, self.ny = g["x0"], g["y0"], g["step"], g["nx"], g["ny"]
         self.floor = g["floor"]
         self.blocked = [f is None or t is None or t - f > STAND_M for f, t in zip(g["floor"], g["top"])]
+        self.coarse = list(self.blocked)  # what the wide samples alone saw (a fallback when the fine look closes every way)
+        self._fine(call, x0, y0, x1, y1)
         # walls are floor-height pieces too (lightweight): mark the cells along each one
         cx, cy = (x0 + x1) / 2, (y0 + y1) / 2
         r = math.dist((x0, y0), (x1, y1)) / 2
@@ -359,6 +366,22 @@ class Grid:
             along = (-math.sin(yaw), math.cos(yaw))  # a Basic Wall at yaw 0 runs north-south
             for t in range(-5, 6):
                 self.block_at(w["x"] + along[0] * t, w["y"] + along[1] * t)
+
+    def _fine(self, call: Call, x0: float, y0: float, x1: float, y1: float) -> None:
+        """Mark belts already on the ground: about 1 m wide, they fall between samples 2-3 m apart (Dec 30: the plate
+        tower's belt was planned straight through the rod tower's and got stuck there). Strips of 1 m samples."""
+        if self.step <= FINE_M:
+            return
+        rows = max(1, int(30000 / ((x1 - x0) / FINE_M + 1)))
+        y = y0
+        while y <= y1:
+            g = call("ground_grid", x0=x0, y0=y, x1=x1, y1=min(y1, y + (rows - 1) * FINE_M), step_m=FINE_M)
+            if "error" in g or not g.get("ny"):
+                return
+            for k, (f, t) in enumerate(zip(g["floor"], g["top"])):
+                if f is not None and t is not None and t - f > STAND_M:
+                    self.block_at(g["x0"] + (k % g["nx"]) * g["step"], g["y0"] + (k // g["nx"]) * g["step"])
+            y += rows * FINE_M
 
     def idx(self, x: float, y: float) -> tuple[int, int]:
         return round((x - self.x0) / self.step), round((y - self.y0) / self.step)

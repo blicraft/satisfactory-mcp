@@ -92,3 +92,18 @@ def test_a_hop_is_one_belt_straight_on_without_a_merger():
     assert e and abs(e["x"] - 30.0) < 0.1
     assert "build" not in calls
     assert [k for k, _ in R.pieces] == ["pole", "belt"]
+
+
+def test_a_thin_belt_between_the_samples_is_gone_round():
+    # Dec 30: a belt 1 m wide along y = 31, x 0..80; samples every 2 m (even y) never land on it.
+    def call(name, **a):
+        if name == "lightweight_list":
+            return {"items": []}
+        nx, ny = int((a["x1"] - a["x0"]) / a["step_m"]) + 1, int((a["y1"] - a["y0"]) / a["step_m"]) + 1
+        top = [1.2 if abs(a["y0"] + j * a["step_m"] - 31) < 0.5 and 0 <= a["x0"] + i * a["step_m"] <= 80 else 0.0
+               for j in range(ny) for i in range(nx)]
+        return {"x0": a["x0"], "y0": a["y0"], "step": a["step_m"], "nx": nx, "ny": ny, "floor": [0.0] * len(top), "top": top}
+    g = belts.Grid(call, (40.0, 0.0), (40.0, 60.0), margin=60.0)
+    assert not any(g.coarse)
+    cells = g.path((40.0, 0.0), [(40.0, 60.0)])
+    assert all(x <= 0 or x >= 80 for x, y in (g.xy(i, j) for i, j, _ in cells) if y == 32)  # the row the belt is in

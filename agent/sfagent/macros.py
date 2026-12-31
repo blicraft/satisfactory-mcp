@@ -101,6 +101,14 @@ def _in_cell(c: tuple[float, float], p: tuple[float, float], margin: float = 0.0
     return abs(p[0] - c[0]) <= 4 + margin and abs(p[1] - c[1]) <= 4 + margin
 
 
+def on_pad(cells: list[tuple[float, float]], q: str, x: float, y: float, yaw: float) -> bool:
+    """The whole of a piece stands on the pad, not just its centre (Dec 30: a Constructor's back edge hung 3 m over the
+    gap left for the Miner, 10 m above the ground: "Surface is too uneven!")."""
+    hu, hv = (2.0, 2.0) if q in SPLIT_MERGE else (5.0, 4.0)  # half its length along the line, half its width
+    return all(any(_in_cell(c, _along(x, y, yaw, u, v), 0.05) for c in cells)
+               for u in (-hu, 0.0, hu) for v in (-hv, 0.0, hv))
+
+
 def pad_clear(cells: list[tuple[float, float]], at: Callable[[float, float], tuple[float, float]], pad_top: float,
               z_out: float, u_in: float, miner: bool = True) -> list[tuple[float, float]]:
     """Leave out the pad cells a belt would clip (Dec 30, Steve: "belts are clipping through foundations I don't want
@@ -909,12 +917,11 @@ def build_production_line(call: Call, wait: Wait, args: dict[str, Any], bot: str
         need = (pad_top - z0) / STEEP_MAX - 5.0
         moved = 0.0
         for _ in range(7):
-            off = [q for q, _c, px, py in plan if q not in ("Miner Mk.1", POLE_QUERY)
-                   and not any(_in_cell(c, (px, py), 0.5) for c in pad)]
+            off = [q for q, _c, px, py in plan if q not in ("Miner Mk.1", POLE_QUERY) and not on_pad(pad, q, px, py, yaw)]
             step = min(12.0, need) if need > 0 and not moved else (4.0 if off else 0.0)
             if step <= 0 or moved + step > 28.0:
                 if off:
-                    problems.append(f"{off[0]} isn't on the pad (its belts may clip the pad's edge)")
+                    problems.append(f"{off[0]} isn't fully on the pad (it may not fit, or its belts may clip the pad's edge)")
                 break
             rows, uc = shift(step)
             moved += step
