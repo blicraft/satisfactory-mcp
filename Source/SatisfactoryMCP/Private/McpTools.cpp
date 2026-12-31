@@ -46,6 +46,9 @@
 #include "Hologram/FGWireHologram.h"
 #include "Hologram/FGResourceExtractorHologram.h"
 #include "Hologram/FGConveyorLiftHologram.h"
+#include "Hologram/FGConveyorBeltHologram.h"
+#include "Components/SplineComponent.h"
+#include "Engine/OverlapResult.h"
 #include "FGConstructDisqualifier.h"
 
 #include <atomic>
@@ -511,6 +514,107 @@ namespace
 			Root->SetBoolField(TEXT("paused"), bPaused);
 			Root->SetNumberField(TEXT("count"), N);
 			Root->SetArrayField(TEXT("machines"), Arr);
+			Result = FinishJson(Root);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
+	// Dec 30, Steve: "a belt should not clip with anything including other belts". The game lets a player build
+	// through a yellow "clipping may occur" warning (a soft disqualifier); the mod did too. For belts, lifts and
+	// conveyor poles that warning now blocks the build like a hard one. Initializing stays UI noise.
+	static bool McpTolerable(TSubclassOf<UFGConstructDisqualifier> D, const AFGHologram* H)
+	{
+		if (!D) return false;
+		const FString N = LowerUnicode(D->GetName());
+		if (N.Contains(TEXT("initializing"))) return true;
+		if (!UFGConstructDisqualifier::GetIsSoftDisqualifier(D)) return false;
+		const bool bConveyor = H && (H->IsA(AFGConveyorBeltHologram::StaticClass()) || H->IsA(AFGConveyorLiftHologram::StaticClass())
+			|| LowerUnicode(H->GetClass()->GetName()).Contains(TEXT("conveyorpole")));
+		return !(bConveyor && (N.Contains(TEXT("clearance")) || N.Contains(TEXT("encroach"))));
+	}
+
+	FMcpToolResult ToolFindClipping(const TSharedPtr<FJsonObject>& Args)
+	{
+		// Dec 30, Steve: "a belt should not clip with anything including other belts". Read-only: walks each belt's
+		// spline every 0.5 m (leaving 1.2 m at each end, where it meets its connectors) and asks the physics scene
+		// what a belt-sized box there overlaps: other belts, machines, lifts, poles, foundations, walls, the ground.
+		double X = 0, Y = 0, Radius = 150.0;
+		double Limit = 60;
+		Args->TryGetNumberField(TEXT("x"), X);
+		Args->TryGetNumberField(TEXT("y"), Y);
+		Args->TryGetNumberField(TEXT("radius_m"), Radius);
+		Args->TryGetNumberField(TEXT("limit"), Limit);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, X, Y, Radius, Limit, &Result]()
+		{
+			const FVector2D C(X * 100.0, Y * 100.0);
+			TArray<TSharedPtr<FJsonValue>> Out;
+			int32 Belts = 0, Clipping = 0;
+			const FCollisionShape Box = FCollisionShape::MakeBox(FVector(20.0, 45.0, 12.0));
+			FCollisionObjectQueryParams Obj(FCollisionObjectQueryParams::AllObjects);
+			for (TActorIterator<AFGBuildableConveyorBelt> It(World); It; ++It)
+			{
+				AFGBuildableConveyorBelt* Belt = *It;
+				if (!Belt || !IsValid(Belt)) continue;
+				if (FVector2D::Distance(FVector2D(Belt->GetActorLocation()), C) > Radius * 100.0) continue;
+				USplineComponent* Sp = Belt->GetSplineComponent();
+				if (!Sp) continue;
+				++Belts;
+				const float Len = Sp->GetSplineLength();
+				TSet<FString> Hits;
+				FVector First = FVector::ZeroVector;
+				FCollisionQueryParams Q(SCENE_QUERY_STAT(McpClip), false, Belt);
+				// The machines a belt is attached to are touched at its ends by design: not a clip.
+				TArray<AActor*> Ends;
+				for (UFGFactoryConnectionComponent* E : { Belt->GetConnection0(), Belt->GetConnection1() })
+				{
+					if (E && E->GetConnection() && E->GetConnection()->GetOuterBuildable()) Ends.Add(E->GetConnection()->GetOuterBuildable());
+				}
+				for (float D = 120.0f; D <= Len - 120.0f; D += 50.0f)
+				{
+					const FVector P = Sp->GetLocationAtDistanceAlongSpline(D, ESplineCoordinateSpace::World) + FVector(0, 0, 10.0);
+					const FQuat R = Sp->GetQuaternionAtDistanceAlongSpline(D, ESplineCoordinateSpace::World);
+					TArray<FOverlapResult> Ov;
+					World->OverlapMultiByObjectType(Ov, P, R, Obj, Box, Q);
+					for (const FOverlapResult& O : Ov)
+					{
+						AActor* A = O.GetActor();
+						if (!A || A == Belt) continue;
+						if (Ends.Contains(A) && (D < 300.0f || D > Len - 300.0f)) continue;
+						FString Name = A->GetClass()->GetName();
+						if (A->IsA(APawn::StaticClass()) || Name.Contains(TEXT("Hologram")) || Name.Contains(TEXT("Character"))) continue;
+						if (Name.Contains(TEXT("Landscape")) || Name.Contains(TEXT("WorldGrid"))) Name = TEXT("ground");
+						else if (Name.Contains(TEXT("Lightweight")) || Name.Contains(TEXT("AbstractInstance"))) Name = TEXT("foundation/wall");
+						else if (Name.Contains(TEXT("StaticMeshActor"))) Name = TEXT("rock/terrain");
+						if (Hits.Num() == 0) First = P;
+						Hits.Add(Name);
+					}
+				}
+				if (Hits.Num() == 0) continue;
+				++Clipping;
+				if (Out.Num() >= (int32)Limit) continue;
+				const FVector L = Belt->GetActorLocation() / 100.0;
+				TSharedRef<FJsonObject> J = MakeShared<FJsonObject>();
+				J->SetNumberField(TEXT("x"), FMath::RoundToDouble(L.X * 10) / 10);
+				J->SetNumberField(TEXT("y"), FMath::RoundToDouble(L.Y * 10) / 10);
+				J->SetNumberField(TEXT("z"), FMath::RoundToDouble(L.Z * 10) / 10);
+				J->SetNumberField(TEXT("lengthM"), FMath::RoundToDouble(Len / 10.0) / 10.0);
+				TSharedRef<FJsonObject> F = MakeShared<FJsonObject>();
+				F->SetNumberField(TEXT("x"), FMath::RoundToDouble(First.X / 10.0) / 10.0);
+				F->SetNumberField(TEXT("y"), FMath::RoundToDouble(First.Y / 10.0) / 10.0);
+				F->SetNumberField(TEXT("z"), FMath::RoundToDouble(First.Z / 10.0) / 10.0);
+				J->SetObjectField(TEXT("firstHit"), F);
+				TArray<TSharedPtr<FJsonValue>> HA;
+				for (const FString& H : Hits) HA.Add(MakeShared<FJsonValueString>(H));
+				J->SetArrayField(TEXT("clipsWith"), HA);
+				Out.Add(MakeShared<FJsonValueObject>(J));
+			}
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			Root->SetNumberField(TEXT("belts"), Belts);
+			Root->SetNumberField(TEXT("clipping"), Clipping);
+			Root->SetArrayField(TEXT("items"), Out);
 			Result = FinishJson(Root);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -1557,7 +1661,7 @@ namespace
 				bValid = DqDry.Num() > 0;
 				for (TSubclassOf<UFGConstructDisqualifier> D : DqDry)
 				{
-					if (!D || !(LowerUnicode(D->GetName()).Contains(TEXT("initializing")) || UFGConstructDisqualifier::GetIsSoftDisqualifier(D)))
+					if (!D || !McpTolerable(D, H))
 					{
 						bValid = false;
 						break;
@@ -1580,7 +1684,7 @@ namespace
 			bool bOnlyInit = DqSoft.Num() > 0;
 			for (TSubclassOf<UFGConstructDisqualifier> D : DqSoft)
 			{
-				if (!D || !(LowerUnicode(D->GetName()).Contains(TEXT("initializing")) || UFGConstructDisqualifier::GetIsSoftDisqualifier(D)))
+				if (!D || !McpTolerable(D, H))
 				{
 					bOnlyInit = false;
 					break;
@@ -2675,7 +2779,7 @@ namespace
 				H->GetConstructDisqualifiers(DqBelt);
 				for (TSubclassOf<UFGConstructDisqualifier> D : DqBelt)
 				{
-					if (!D || !(LowerUnicode(D->GetName()).Contains(TEXT("initializing")) || UFGConstructDisqualifier::GetIsSoftDisqualifier(D)))
+					if (!D || !McpTolerable(D, H))
 					{
 						bSoftOnly = false;
 						break;
@@ -5219,6 +5323,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_buildables_summary","description":"Histogram of all built objects grouped by class name, sorted by count.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters). Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
+	{"name":"find_clipping","description":"Read-only: belts that clip anything (other belts, machines, lifts, poles, foundations, walls, the ground), found by testing a belt-sized box every 0.5 m along each belt (not the 1.2 m at each end). Args: x, y (meters, default 0,0), radius_m (default 150), limit (default 60). Returns belts, clipping, items [{x,y,z (belt start), lengthM, firstHit, clipsWith}].","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
 	{"name":"set_clock","description":"Set one machine's clock speed (its potential slider), like the game's own: 1-100% needs nothing, above 100% needs Power Shards and is clamped to what its shards allow. Underclock a machine that's short of input so it runs all the time at the same output. Args: x, y, z (meters, the machine's spot), percent, radius_m (default 1). Takes effect when its current cycle ends.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"percent":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y","z","percent"]}},
 	{"name":"set_paused","description":"Pause (or resume) every production machine (smelters, constructors, assemblers...) within radius_m of x,y,z (meters), like the machine's own standby switch. Args: x, y, z, radius_m (default 20), paused (default true).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"paused":{"type":"boolean"}},"required":["x","y","z"]}},
 	{"name":"set_recipe","description":"Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z","product"]}},
@@ -5390,6 +5495,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("set_paused"))
 	{
 		return ToolSetPaused(Args);
+	}
+	if (ToolName == TEXT("find_clipping"))
+	{
+		return ToolFindClipping(Args);
 	}
 	if (ToolName == TEXT("set_clock"))
 	{

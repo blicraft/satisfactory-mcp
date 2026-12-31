@@ -130,6 +130,11 @@ An AI bot for Satisfactory that works with any LLM.
   (-1940, -292), into the old boxes. Fixed: on_pad checks a machine's whole footprint (a Constructor hung over the Miner's
   gap: "too uneven"); find_site counts the climb (it picked a plateau 33 m up); the belt planner samples at 1 m (it planned
   through belts it couldn't see); efficient() gives the kept first belt the new tier (Mk.1 halved the node).
+- NO CLIPPING (Steve, Dec 30, standing rule): "a belt should not clip with anything including other belts": not other
+  belts, machines, lifts, poles, foundations, walls or the ground. The mod used to build through the game's yellow
+  "clipping may occur" warning (soft disqualifier) like the build gun allows; for belts, lifts and conveyor poles it now
+  refuses (McpTolerable in McpTools.cpp). Mod tool find_clipping (read-only) lists belts in the world that clip. Route
+  around (poles, lifts, mergers) instead; when no route is clean, say so rather than build a clipping belt.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 
