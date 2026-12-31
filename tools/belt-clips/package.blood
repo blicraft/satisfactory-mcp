@@ -1,0 +1,5 @@
+Package {
+    name: "belt_clips"
+    version: "0.1.0"
+    entry: "belt_clips.main"
+}

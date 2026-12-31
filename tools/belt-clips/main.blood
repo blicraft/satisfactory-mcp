@@ -1,0 +1,96 @@
+/// Finds conveyor belts that clip foundation tiles. JSON in, JSON out.
+namespace belt_clips
+
+/// A point in metres.
+@derive(std.Json, Copy)
+pub struct Point { pub x: f64, pub y: f64, pub z: f64 }
+
+/// A belt between two connectors.
+@derive(std.Json, Copy)
+pub struct Belt { pub a: Point, pub b: Point }
+
+/// Everything one check needs.
+@derive(std.Json)
+pub struct Scene { pub belts: Vec<Belt>, pub tiles: Vec<Point> }
+
+/// One belt (by index) and the tile (by index) it clips.
+@derive(std.Json, Copy, Eq, Show)
+pub struct Clip { pub belt: u64, pub tile: u64 }
+
+/// The part of a belt, from 0.0 to 1.0, that lies over something.
+@derive(Copy)
+priv struct Span { lo: f64, hi: f64 }
+
+priv const HALF_TILE_M: f64 = 3.9
+priv const BELOW_M: f64 = 0.5
+priv const ABOVE_M: f64 = 0.8
+
+/// Narrows `s` to where `from + (to - from) * t` is within `HALF_TILE_M` of `mid`.
+priv fn narrow(s: Span, from: f64, to: f64, mid: f64) -> Option<Span> {
+    let d = to - from
+    if d == 0.0 {
+        return if (from - mid).abs() < HALF_TILE_M { .Some(s) } else { .None }
+    }
+    let p = (mid - HALF_TILE_M - from) / d
+    let q = (mid + HALF_TILE_M - from) / d
+    let lo = std.num.max(s.lo, std.num.min(p, q))
+    let hi = std.num.min(s.hi, std.num.max(p, q))
+    if lo < hi { .Some(Span { lo, hi }) } else { .None }
+}
+
+/// Belt height at `t`: level at both ends, steepest in the middle.
+priv fn height(belt: Belt, t: f64) -> f64 {
+    belt.a.z + (belt.b.z - belt.a.z) * (3.0 * t * t - 2.0 * t * t * t)
+}
+
+/// Whether the belt passes through the tile. Height only rises or only falls, so the ends of the span bound it.
+pub fn clips(belt: Belt, tile: Point) -> bool {
+    let .Some(sx) = narrow(Span { lo: 0.0, hi: 1.0 }, belt.a.x, belt.b.x, tile.x) else { return false }
+    let .Some(s) = narrow(sx, belt.a.y, belt.b.y, tile.y) else { return false }
+    let p = height(belt, s.lo)
+    let q = height(belt, s.hi)
+    std.num.min(p, q) < tile.z + ABOVE_M && std.num.max(p, q) > tile.z - BELOW_M
+}
+
+/// Every clip in the scene, in belt order.
+pub fn find(scene: Scene) -> Vec<Clip> {
+    let out: Vec<Clip> = []
+    for i in 0..scene.belts.len() {
+        for j in 0..scene.tiles.len() {
+            if clips(scene.belts[i], scene.tiles[j]) { out.push(Clip { belt: i, tile: j }) }
+        }
+    }
+    out
+}
+
+/// Reads a scene from the file named first, and prints its clips.
+pub fn main() fails { std.sys.IoError, std.Malformed, std.json.Bad } {
+    provide { std.sys.Host } {
+        let args = std.os.args()
+        let text = if args.len() > 0 { std.sys.Fs.read_text(args[0])? } else { std.sys.Stdio.read_all_bytes(std.u64.MAX)?.to_str()? }
+        let scene = std.json.decode<Scene>(text)?
+        std.sys.Stdio.write_out(std.json.encode(find(scene)))?
+        std.sys.Stdio.write_out("\n")?
+    }
+}
+
+priv fn belt(ax: f64, az: f64, bx: f64, bz: f64) -> Belt {
+    Belt { a: Point { x: ax, y: 0.0, z: az }, b: Point { x: bx, y: 0.0, z: bz } }
+}
+
+test "a level belt at tile height clips" {
+    assert clips(belt(0.0, 0.0, 20.0, 0.0), Point { x: 10.0, y: 0.0, z: 0.0 })
+}
+
+test "a belt one metre above is clear" {
+    assert !clips(belt(0.0, 1.0, 20.0, 1.0), Point { x: 10.0, y: 0.0, z: 0.0 })
+}
+
+test "a belt beside the tile is clear" {
+    assert !clips(belt(0.0, 0.0, 20.0, 0.0), Point { x: 10.0, y: 4.0, z: 0.0 })
+}
+
+test "a corner cut between two samples is found" {
+    let b = Belt { a: Point { x: 0.0, y: 0.0, z: 0.0 }, b: Point { x: 40.0, y: 40.0, z: 0.0 } }
+    assert clips(b, Point { x: 16.2, y: 23.8, z: 0.0 })
+}
