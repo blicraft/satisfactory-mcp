@@ -516,6 +516,54 @@ namespace
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
 	}
 
+	FMcpToolResult ToolSetClock(const TSharedPtr<FJsonObject>& Args)
+	{
+		// Dec 30, Steve: "You can also underclock machines to be 100 percent efficient". The machine's own clock
+		// slider: 1-100% needs nothing, above 100% needs Power Shards (clamped to what its shards allow).
+		double X = 0, Y = 0, Z = 0, Radius = 1.0, Percent = 100.0;
+		if (!Args->TryGetNumberField(TEXT("x"), X) || !Args->TryGetNumberField(TEXT("y"), Y) || !Args->TryGetNumberField(TEXT("z"), Z)
+			|| !Args->TryGetNumberField(TEXT("percent"), Percent))
+		{
+			return {true, TEXT("{\"error\":\"x,y,z (meters) and percent required\"}")};
+		}
+		Args->TryGetNumberField(TEXT("radius_m"), Radius);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, X, Y, Z, Radius, Percent, &Result]()
+		{
+			const FVector C(X * 100.0, Y * 100.0, Z * 100.0);
+			AFGBuildableFactory* Best = nullptr;
+			double BestD = Radius * 100.0;
+			for (TActorIterator<AFGBuildableFactory> It(World); It; ++It)
+			{
+				if (!*It || !IsValid(*It) || !(*It)->GetCanChangePotential()) continue;
+				const double D = FVector::Dist((*It)->GetActorLocation(), C);
+				if (D <= BestD) { Best = *It; BestD = D; }
+			}
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			if (!Best)
+			{
+				Root->SetStringField(TEXT("error"), TEXT("no machine with a clock within radius_m"));
+			}
+			else
+			{
+				const float Want = FMath::Clamp((float)(Percent / 100.0), Best->GetCurrentMinPotential(), Best->GetCurrentMaxPotential());
+				Best->SetPendingPotential(Want);
+				const FVector L = Best->GetActorLocation() / 100.0;
+				Root->SetStringField(TEXT("class"), Best->GetClass()->GetName());
+				Root->SetNumberField(TEXT("x"), FMath::RoundToDouble(L.X * 10) / 10);
+				Root->SetNumberField(TEXT("y"), FMath::RoundToDouble(L.Y * 10) / 10);
+				Root->SetNumberField(TEXT("z"), FMath::RoundToDouble(L.Z * 10) / 10);
+				Root->SetNumberField(TEXT("clockPercent"), FMath::RoundToDouble(Want * 1000.0) / 10.0);
+				Root->SetNumberField(TEXT("maxPercent"), FMath::RoundToDouble(Best->GetCurrentMaxPotential() * 1000.0) / 10.0);
+				Root->SetStringField(TEXT("note"), TEXT("takes effect when the current production cycle ends"));
+			}
+			Result = FinishJson(Root);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
 	FMcpToolResult ToolSetRecipe(const TSharedPtr<FJsonObject>& Args)
 	{
 		double X = 0, Y = 0, Z = 0;
@@ -3221,6 +3269,8 @@ namespace
 					J->SetBoolField(TEXT("producing"), M->IsProducing());
 					J->SetNumberField(TEXT("productivity"), FMath::RoundToDouble(M->GetProductivity() * 100.0) / 100.0);
 					J->SetBoolField(TEXT("hasPower"), M->HasPower());
+					J->SetNumberField(TEXT("clockPercent"), FMath::RoundToDouble(M->GetPendingPotential() * 1000.0) / 10.0);
+					if (M->IsProductionPaused()) J->SetBoolField(TEXT("paused"), true);
 				}
 				if (AFGBuildableStorage* Store = Cast<AFGBuildableStorage>(B))
 				{
@@ -5169,6 +5219,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"get_buildables_summary","description":"Histogram of all built objects grouped by class name, sorted by count.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters). Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
+	{"name":"set_clock","description":"Set one machine's clock speed (its potential slider), like the game's own: 1-100% needs nothing, above 100% needs Power Shards and is clamped to what its shards allow. Underclock a machine that's short of input so it runs all the time at the same output. Args: x, y, z (meters, the machine's spot), percent, radius_m (default 1). Takes effect when its current cycle ends.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"percent":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y","z","percent"]}},
 	{"name":"set_paused","description":"Pause (or resume) every production machine (smelters, constructors, assemblers...) within radius_m of x,y,z (meters), like the machine's own standby switch. Args: x, y, z, radius_m (default 20), paused (default true).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"paused":{"type":"boolean"}},"required":["x","y","z"]}},
 	{"name":"set_recipe","description":"Set production recipe on nearest manufacturer to point by product name (localized substring). Args: x,y,z (meters), product, radius_m (default 10).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"product":{"type":"string"},"radius_m":{"type":"number"}},"required":["x","y","z","product"]}},
 	{"name":"get_ground_z","description":"Terrain/building surface Z (meters) at x,y via down-ward trace; hit = what it landed on. Args: x,y (meters), skip_machines (bool: see through machines, containers and belts; floors still count).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"skip_machines":{"type":"boolean"}},"required":["x","y"]}},
@@ -5339,6 +5390,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("set_paused"))
 	{
 		return ToolSetPaused(Args);
+	}
+	if (ToolName == TEXT("set_clock"))
+	{
+		return ToolSetClock(Args);
 	}
 	if (ToolName == TEXT("set_recipe"))
 	{
