@@ -29,7 +29,8 @@ BOX_SLOTS = 24  # a Storage Container Mk.1 has 24 stacks
 # makers, so they're never in the scan.
 # Box-fed MF + Rotor towers, and VF towers 1 + 2 with their Miners: their readings follow box levels (frame shortages), not real need.
 HANDS_OFF = [((-1016.0, -1284.0), 45.0), ((-996.0, -1188.0), 35.0),
-             ((-1085.0, -1300.0), 60.0), ((-1100.0, -485.0), 45.0), ((-1874.0, -1165.0), 30.0)]
+             ((-1085.0, -1300.0), 60.0), ((-1100.0, -485.0), 45.0), ((-1874.0, -1165.0), 30.0),
+             ((-1084.0, -1164.0), 30.0)]  # phase 3 box-fed MF tower (the Motor tower at (-992,-1252) is inside the first circle)
 
 
 def main() -> None:
