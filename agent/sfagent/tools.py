@@ -40,7 +40,7 @@ TOOLS = [
                      "into its boxes), 'Steel Beam' (same without the last floor), 'Reinforced Iron Plate' (a Pure iron node -> "
                      "smelters, rods, screws, plates -> 2 Assemblers, 10/min, into a box), 'Iron Rod' or 'Iron Plate' (a Pure iron node "
                      "at full rate). from_storage true: a tower fed from the storage containers instead of ore ('Modular Frame', 'Rotor', "
-                     "'Reinforced Iron Plate'). near_x/near_y: where to look for the nodes (default: the player)."),
+                     "'Reinforced Iron Plate', 'Motor', 'Modular Frame From Plates'). near_x/near_y: where to look for the nodes (default: the player)."),
      "inputSchema": {"type": "object", "properties": {
          "product": {"type": "string"}, "near_x": {"type": "number"}, "near_y": {"type": "number"},
          "from_storage": {"type": "boolean"}},
@@ -133,7 +133,7 @@ def build_factory(call: Call, args: dict[str, Any]) -> dict[str, Any]:
     me = (call("get_player_state").get("positionMeters") or {"x": 0, "y": 0})
     near = (float(args.get("near_x", me["x"])), float(args.get("near_y", me["y"])))
     if args.get("from_storage"):  # Dec 31: use up what's in the containers
-        from . import boxfed
+        from . import boxfed, power
         if product not in boxfed.SPECS:
             return {"error": f"from storage I can build: {', '.join(boxfed.SPECS)}"}
         s = boxfed.SPECS[product]
@@ -143,6 +143,7 @@ def build_factory(call: Call, args: dict[str, Any]) -> dict[str, Any]:
         cls = s.get("cls", "Assembler")
         pieces, mw = supply.tower_pieces([{"groups": [{"cls": cls, "n": k}], "boxes": dict.fromkeys(range(k + 2))}] * n,
                                          (8 if k > 1 else 5) * boxfed.NV * n)
+        mw = n * sum(power.MW[f"Build_{'AssemblerMk1' if cls == 'Assembler' else 'ConstructorMk1'}_C"] * (c / 100) ** 1.321929 for _, _, c in s["stages"])
         why = supply.check(call, pieces, mw)
         return {"error": why} if why else boxfed.build(call, product, near)
     if spec := _spec(product):

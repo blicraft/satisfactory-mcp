@@ -6,8 +6,11 @@ for them; a line can be belted into an input container later. No model call.
 from __future__ import annotations
 
 import difflib
+import json
 import math
 import re
+import time
+from pathlib import Path
 from typing import Any, Callable
 
 from .storage import FIRST_M
@@ -165,13 +168,17 @@ def build_cell(call: Call, product: str, at: tuple[float, float, float] | None =
             "outBox": next((b for kind, b in boxes if kind == "out"), None)}
 
 
-ELEVATOR_RE = re.compile(r"\b(smart plat\w*|versatile framework\w*|automated wiring|modular engines?|adaptive control units?)\b"
-                         r".*\belevator\b|\belevator\b.*\b(smart plat\w*)", re.I)
+# Only an order to make it. "transfer the automated wiring to the space elevator" once built this cell (Dec 31).
+ELEVATOR_RE = re.compile(r"^(?:please |can you |could you |let'?s )?(?:build|make|produce|set up|start|supply|craft)\b.*"
+                         r"(?:\bsmart plat\w*.*\belevator\b|\belevator\b.*\bsmart plat\w*)", re.I)
 
 
 def elevator_cell(call: Call, product: str) -> dict[str, Any]:
     """'make smart plating for the space elevator': an Assembler cell beside the Space Elevator, its output box
     belted into a free Elevator input, its input boxes filled from the player's storage."""
+    costs = (call("get_progress").get("elevator") or {}).get("cost") or []
+    if costs and not any(c["item"] == product and c["paid"] < c["need"] for c in costs):
+        return {"error": f"the Space Elevator doesn't need any more {product} for this phase, so I built nothing"}
     found = call("find_buildables", name="SpaceElevator", near_x=0, near_y=0, near_z=0, radius_m=100000, limit=1)
     el = (found.get("items") or [None])[0]
     if not el:
@@ -182,6 +189,7 @@ def elevator_cell(call: Call, product: str) -> dict[str, Any]:
     if not ins:
         return {"error": "the Space Elevator has no free belt input"}
     best = None
+    ins.sort(key=lambda c: c["cy"] - el["y"])  # the Assembler's output faces +y: south of the Elevator it faces it
     for port in ins:  # the input face nearest the base first; the cell stands 28 m out from it
         dx, dy = port["cx"] - el["x"], port["cy"] - el["y"]
         n = math.hypot(dx, dy) or 1.0
@@ -200,3 +208,86 @@ def elevator_cell(call: Call, product: str) -> dict[str, Any]:
     note = (" Its output box is belted into the Space Elevator." if "built" in b
             else f" The belt into the Space Elevator failed: {b.get('reasons') or b.get('error')}.")
     return {**r, "report": r["report"] + note}
+
+
+# ---- taking a cell down again (Dec 31, Steve: "remove the last line you built", a Smart Plating cell in the wrong place) ----
+
+LAST = Path.home() / ".sfagent" / "cell_last.json"
+REMOVE_RE = re.compile(r"^(?:please |can you |could you )?(?:tear down|take down|dismantle|remove|scrap|demolish|delete) (?:the |that |this |your )?"
+                       r"(?:(last) (?:line|thing|assembler|cell|factory)(?: (?:that )?you(?:'ve| have)? (?:just )?(?:built|made))?"
+                       r"|(?:([a-z ]+?) )?(?:assembler|cell)(?: (?:by|beside|at|near|next to) .+)?)[.!? ]*$", re.I)
+
+
+def remember(r: dict[str, Any]) -> dict[str, Any]:
+    """Note the cell just built, for "remove the last line you built"."""
+    if a := r.get("assembler"):
+        LAST.parent.mkdir(exist_ok=True)
+        LAST.write_text(json.dumps({"x": a["x"], "y": a["y"], "z": a["z"], "time": time.time()}))
+    return r
+
+
+def last_cell() -> dict[str, float] | None:
+    try:
+        return json.loads(LAST.read_text())
+    except (OSError, ValueError):
+        return None
+
+
+def cell_at(call: Call, x: float, y: float, z: float, radius: float, product: str | None = None) -> dict[str, Any] | None:
+    """The nearest Assembler standing alone with its own boxes: every port on a box that nothing else is joined to.
+    {"assembler", "product", "boxes", "belts": [their start points]}. An Assembler in a line never counts."""
+    ms = call("get_machine_status", near_x=x, near_y=y, near_z=z, radius_m=radius, limit=100, **{"class": "Assembler"}).get("machines", [])
+    for a in sorted(ms, key=lambda m: math.dist((m["x"], m["y"], m["z"]), (x, y, z))):
+        made = (a.get("recipeProducts") or [{}])[0].get("item")
+        if "Assembler" not in a["class"] or (product and made != product):
+            continue
+        boxes, belts, alone = [], [], True
+        for c in a.get("connections", []):
+            p = c.get("peer")
+            if not c.get("connected"):
+                continue
+            box = next((b for b in _status(call, p["x"], p["y"], p["z"], 1.5) if "StorageContainer" in b["class"]), None) if p else None
+            far = "out" if c["dir"] == "in" else "in"  # the box's side toward the Assembler
+            near = next((q for q in (box or {}).get("connections", []) if q["dir"] == far), None)
+            if not near or p.get("belts") != 1 or any(q["dir"] != far and q.get("connected") for q in box["connections"]):
+                alone = False
+                break
+            boxes.append(box)
+            s = near if far == "out" else c
+            belts.append((s["cx"], s["cy"], s["cz"]))
+        if alone and boxes:
+            return {"assembler": a, "product": made, "boxes": boxes, "belts": belts}
+    return None
+
+
+def remove_cell(call: Call, x: float, y: float, z: float) -> dict[str, Any]:
+    """Take the cell there down piece by piece; what its boxes held and the refunds go into the storage containers,
+    and the player keeps exactly what they carried."""
+    from . import ask, supply, tidy
+    cell = cell_at(call, x, y, z, 2.0)
+    if not cell:
+        return {"error": "I don't see an Assembler with only its own boxes there, so I left it standing"}
+    call("save_game", name="MCP before cell removal")
+
+    bag = tidy.PutBack(call, (x, y), {ask._at(b) for b in cell["boxes"]})
+    for b in cell["boxes"]:
+        items = supply.Counter()
+        for st in call("list_storages", near_x=b["x"], near_y=b["y"], near_z=b["z"], radius_m=1.5, limit=3).get("storages", []):
+            for i in st.get("items", []):
+                items[i["item"]] += int(i["count"])
+        if items:
+            call("stash", take=[{"item": i, "count": n} for i, n in items.items()], near_x=b["x"], near_y=b["y"], near_z=b["z"], radius_m=1.5)
+            bag.store()
+    a = cell["assembler"]
+    todo = ([(p, "ConveyorBelt") for p in cell["belts"]] + [((b["x"], b["y"], b["z"]), "StorageContainer") for b in cell["boxes"]]
+            + [((a["x"], a["y"], a["z"]), "Assembler")])
+    done = 0
+    for p, name in todo:
+        r = call("dismantle", x=p[0], y=p[1], z=p[2], radius_m=1.5, name=name)
+        if "error" in r:
+            bag.store()
+            return {"error": f"took down {done} of {len(todo)} pieces, then the {name} at ({p[0]:.0f}, {p[1]:.0f}) wouldn't go: {r['error']}"}
+        done += 1
+        bag.store()
+    call("save_game", name="MCP cell removed")  # a restart once loaded the save from before and brought the cell back
+    return {"report": f"Took down the {cell['product']} Assembler, its {len(cell['boxes'])} boxes and {len(cell['belts'])} belts. " + bag.text()}

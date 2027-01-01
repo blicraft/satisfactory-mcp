@@ -33,5 +33,5 @@ def test_parts_are_what_he_lacks_and_may_use_the_reserve(monkeypatch):
 def test_wiring_waits_for_the_unlock():
     assert "still locked" in goals.wiring(lambda n, **a: {"error": "product not in machine recipes"})["report"]
     done = []
-    assert "is making" in goals.wiring(lambda n, **a: done.append(a["product"]) or {"recipeSet": True})["report"]
+    assert "can't make any" in goals.wiring(lambda n, **a: (done.append(a["product"]) if n == "set_recipe" else None) or {})["error"]
     assert done == ["Stator", "Automated Wiring"]

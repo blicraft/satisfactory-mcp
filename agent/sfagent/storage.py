@@ -122,7 +122,7 @@ def _fill(call: Call, empty: list[tuple[float, float, float]], built: list[tuple
 
 
 TAKE_RE = re.compile(r"^(?:please |can you |could you )?(?:(?:collect|get|grab|bring|fetch|take|give)(?: me| out)?|i need|i want|we need|(?:can|could) i (?:have|get)) "
-                     r"(?:(\d+) |all (?:the |my )?|some |the |my )?([a-z][a-z .]*?)"
+                     r"(?:(\d+) (?:of )?(?:the |those |that )?|all (?:of )?(?:the |my |that |those |these |our )?|some (?:of )?(?:the |that |those )?|the |my |that |those |these )?([a-z][a-z .]*?)"
                      r"(?: (?:from|out of) (?:the |my )?(?:storage|containers?|boxes|box))?(?: (?:in|into|to) my (?:inventory|pockets?|hands|bag))?[.!?]?$", re.I)
 
 

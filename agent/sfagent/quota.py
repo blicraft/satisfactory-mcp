@@ -57,7 +57,7 @@ def start(call: Call, item: str, n: int) -> str:
     phase, paid, need = _paid(call, item)
     save({"item": item, "n": n, "phase": phase, "before": 0, "need": need, "told_full": False})
     return (f"OK: I'll pause the {item} factories once the Space Elevator has {n}. "
-            f"It has {paid}/{need} for this phase now.")
+            + (f"It has {paid}/{need} for this phase now." if need else f"This phase doesn't take any {item}, though."))
 
 
 def _at(call: Call, x: float, y: float, z: float) -> dict[str, Any] | None:
@@ -110,6 +110,8 @@ def check(call: Call) -> str | None:
     if total >= q["n"]:
         k = pause(call, q["item"])
         save(None)
+        if not k:  # nothing left to pause (the machines were taken down): nothing to say
+            return None
         return (f"The Space Elevator has {total} {q['item']} (you asked for {q['n']}): "
                 f"paused {k} machines making it and feeding it. Say \"resume {q['item']}\" to start them again.")
     if need and paid >= need and not q["told_full"]:

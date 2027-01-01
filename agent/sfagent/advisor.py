@@ -39,13 +39,13 @@ ORES = {"Iron Ore", "Copper Ore", "Limestone", "Coal", "Caterium Ore", "Raw Quar
 SMELTED = {"Iron Ingot": "Iron Ore", "Copper Ingot": "Copper Ore", "Caterium Ingot": "Caterium Ore"}
 
 YES = {"do it", "yes", "yes please", "go", "go ahead", "ok", "okay", "sounds good", "do that", "please do",
-       "yep", "sure", "let's do it", "lets do it"}
-NO = {"no", "no thanks", "skip", "never mind", "nevermind", "cancel that", "not now"}
+       "yep", "yeah", "yup", "y", "yes do it", "yes, do it", "yes go", "go for it", "all", "all of them", "do all", "sure", "let's do it", "lets do it"}
+NO = {"no", "no thanks", "skip", "never mind", "nevermind", "cancel that", "not now", "none", "none of them", "nope", "don't"}
 ADVISE_RE = re.compile(r"^(?:what (?:should|do|can) (?:i|we) do( next)?|what next|what now|advise|advice|any advice|"
                        r"help|help me|help out|what do you think|ideas?)\??[.!]?$", re.I)
 FOR_RE = re.compile(r"^(?:help (?:me )?(?:with|build|make|get)|what do i need for|plan|how do i (?:build|make|get))\s+"
                     r"(?:a |an |the |some )?(?:(\d+)\s+)?(.+?)\??[.!]?$", re.I)
-PICK_RE = re.compile(r"^(?:just |only )?(?:do |steps? )?((?:\d+)(?:\s*(?:,|and|&)\s*\d+)*)(?: only| please)?[.!]?$", re.I)
+PICK_RE = re.compile(r"^(?:just |only )?(?:do |steps? )?((?:\d+)(?:(?:\s*(?:,|and|&)+\s*|\s+)\d+)*)(?: only| please)?[.!]?$", re.I)
 
 # Direct orders, done right away (no plan to agree to, no model):
 #   "collect resources from the miners" -> empty the portable miners;
@@ -286,7 +286,7 @@ def pick(text: str, plan: Plan) -> list[Step] | None:
     m = PICK_RE.match(t)
     if m:
         nums = [int(x) for x in re.findall(r"\d+", m.group(1))]
-        return [plan.steps[k - 1] for k in nums if 1 <= k <= len(plan.steps)]
+        return [plan.steps[k - 1] for k in dict.fromkeys(nums) if 1 <= k <= len(plan.steps)] or None
     return None
 
 

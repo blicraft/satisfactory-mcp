@@ -88,7 +88,7 @@ def stocked(call: Call, tool: str, args: dict[str, Any], r: dict[str, Any]) -> d
     if tool not in TOOLS:
         return r
     at = (float(args.get("x", args.get("from_x", args.get("x1", 0.0)))), float(args.get("y", args.get("from_y", args.get("y1", 0.0)))))
-    for _ in range(3):  # a second kind of part may turn up short once the first is there
+    for _ in range(8 if tool == "build_many" else 3):  # a second kind of part may turn up short once the first is there
         if tool == "build_many":
             bad = [(k, x) for k, x in enumerate(r.get("results", [])) if _short(call, x, args["items"][k])]
             if not bad:

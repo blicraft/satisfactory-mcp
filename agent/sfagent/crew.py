@@ -22,7 +22,7 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
-from . import goals, understand, upgrade, boxfed, clear, factory, quota, tools as tools_mod, advisor, assembly, belts, extend, research, storage, tower
+from . import ask, goals, understand, upgrade, boxfed, clear, factory, quota, tools as tools_mod, advisor, assembly, belts, extend, gate, research, storage, tidy, tower
 from .gamedata import RAW_RESOURCES, RECIPES
 from .lines import LineBook, built_onto, own_pieces, rebuild_line, refund_text, still_there, take_down
 from .macros import build_production_line, needs_short, where
@@ -70,6 +70,8 @@ class Order:
     steps: list | None = None  # an agreed advisor plan: carried out without a model
     line: dict | None = None  # build_production_line args: built straight away without a model
     think: bool = False  # not clearly a known order: the AI says what was meant first
+    agreed: bool = False  # the player said yes to exactly this
+    words: str = ""  # what the player typed, when the AI put it into other words
 
 
 @dataclass
@@ -81,6 +83,8 @@ class BotWorker:
     stop: threading.Event = field(default_factory=threading.Event)
     results: list[AgentResult] = field(default_factory=list)
 
+
+OPEN_S = 300.0  # how long an answer without the bot's name still counts
 
 GREETINGS = {"", "hi", "hello", "hey", "yo", "hiya", "sup", "hi there", "hello there", "hey there", "you there",
              "are you there", "you awake", "are you awake", "anyone there", "howdy", "good morning"}
@@ -175,6 +179,12 @@ class Crew:
         self.on_event = on_event or (lambda e: None)
         self.last_chat_id = 0
         self.pending: dict[str, advisor.Plan] = {}  # bot -> the plan it suggested, waiting for a yes
+        self.confirm = False  # say what was understood and wait for a yes before changing anything (the crew command turns it on)
+        self.words: dict[str, str] = {}  # bot -> what the player typed, for the check that the job fits it
+        self.waiting: dict[str, Order] = {}  # bot -> the job it read back, waiting for that yes
+        self.open: dict[str, float] = {}  # bot -> when it last asked something: a bare "yes" or "2" answers it for a while
+        self.talking = ""  # the player it was asking ("" = anyone: a suggestion of its own)
+        self.choices: dict[str, list[str]] = {}  # bot -> the options of the question it asked
         self.meant: dict[str, str] = {}  # bot -> the order the AI thinks was meant, waiting for a yes (it takes things down)
         self.asked: set[str] = set()  # bots waiting for the answer to a question of theirs
         self.history: deque[str] = deque(maxlen=14)  # the last chat lines, for the AI
@@ -196,6 +206,8 @@ class Crew:
 
     def say(self, bot: str, text: str) -> None:
         self.history.append(f"{bot}: {text[:300]}")
+        if re.search(r"\?|\bSay\b", text) and any(bot in x for x in (self.waiting, self.pending, self.meant, self.choices, self.asked)):
+            self.open[bot] = time.monotonic()
         self._call("send_chat_message", sender=bot, text=text[:480])
         self.on_event({"event": "chat", "bot": bot, "text": text})
 
@@ -234,13 +246,17 @@ class Crew:
         """One player chat line: answer it, or turn it into a job (returned). The playtest calls this directly."""
         parsed = parse_order(m["text"], list(self.workers))
         if not parsed:
-            return None
+            bot = self._answers(m)  # no name, but it fits the question this player was just asked
+            return self.handle({**m, "text": f"{bot}, {m['text'].strip()}"}) if bot else None
         bot, text = parsed
         low = text.lower().strip()
         targets = [bot] if bot else list(self.workers)
         known = bool(m.get("known"))  # put into Rusty's own words by the AI: run it by the rules
         if not known:
             self.history.append(f"{m['sender']}: {m['text'][:300]}")
+            self.talking = m["sender"]
+            for b in targets:
+                self.open.pop(b, None)  # answered, or a new order
         if _strip_punct(low) in GREETINGS:
             b = bot or targets[0]
             self.say(b, f'Hi! Try: "{b}, what should I do next?", "{b}, build an iron ingot line", '
@@ -256,9 +272,24 @@ class Crew:
                 self.workers[b].stop.set()
                 self.say(b, "Stopping.")
             return None
-        if self._watch_command(bot or targets[0], text):
-            return None
         b = bot or targets[0]
+        if not known and (self._setting(b, text) or self._read_back(b, _strip_punct(low))):
+            return None
+        if not known and b in self.choices:
+            options = self.choices[b]
+            if _strip_punct(low) in advisor.YES:  # "yes" to A or B says nothing: never pick one (Steve, Dec 31)
+                self.say(b, "Which one: " + " or ".join(f"{k}) {o}" for k, o in enumerate(options, 1)) + "?")
+                return None
+            del self.choices[b]
+            if re.search(r"\d|\b(?:first|second|third)\b", low):
+                text = gate.option(text, options) or text
+                low = text.lower().strip()
+        if self._watch_command(b, text):
+            return None
+        told = ask.answer(self._call, text)  # "how's the wire line going?", "how many rotors do we have?" (Dec 31)
+        if told:
+            self.say(b, told)
+            return None
         if not known:
             guess = self.meant.pop(b, None)
             if guess and _strip_punct(low) in advisor.YES:
@@ -271,9 +302,11 @@ class Crew:
             self.asked.discard(b)
             plan = self.pending.get(b)
             if not (plan and advisor.pick(text, plan) is not None) and (guess or answered or understand.unsure(text)):
+                self.words[b] = text
                 order = Order(b, text, m["sender"], m["id"], think=True)
                 self._assign(order)
                 return order
+        self.words[b] = m.get("words") or text
         if self._advice(b, text, m):
             return None
         if self._teardown(bot or targets[0], text, m):
@@ -304,21 +337,28 @@ class Crew:
             return None
         done = AgentResult(True, True, "", 1, 0, usage)
         if d.get("order"):
-            if understand.risky(d["order"]):  # never act on a guess that takes things down
+            if understand.risky(d["order"]) and not self.confirm:  # never act on a guess that takes things down
                 self.pending.pop(w.name, None)
                 self.meant[w.name] = d["order"]
                 self.say(w.name, f"Do you mean \"{d['order']}\"? Say \"{w.name}, yes\" or tell me what you'd like instead.")
                 return done
             w.current = None
-            self.handle({"id": order.message_id, "sender": order.sender, "text": f"{w.name}, {d['order']}", "known": True})
+            self.handle({"id": order.message_id, "sender": order.sender, "text": f"{w.name}, {d['order']}", "known": True,
+                         "words": order.text})
             return done
         if d.get("ask"):
             self.asked.add(w.name)
+            if options := gate.choices(d["ask"]):
+                self.choices[w.name] = options
         if d.get("ask") or d.get("say"):
             self.say(w.name, d.get("ask") or d["say"])
             return done
         if d.get("free"):
             order.text = d["free"]
+        if self.confirm and not order.agreed:  # step by step it may build anything: read it back first
+            order.think = False
+            self._hold(w.name, order, f"I'll work this out step by step: {order.text}. Go? Say \"{w.name}, yes\" or \"{w.name}, no\".")
+            return done
         return None
 
     def _second_look(self, w: BotWorker, order: Order) -> None:
@@ -347,6 +387,8 @@ class Crew:
             last = self.lines.latest(me["x"], me["y"], within_m=5000)
             if last and time.time() * 1000 - last["id"] < 30 * 60 * 1000:
                 near = last
+        if name and not product and not re.fullmatch(r"(?:(?:that|this|the|last|latest|ore|same|whole|line|setup|one|it|base|factory)\s*)+", name, re.I):
+            return False  # a part I have no line for: never the nearest one instead
         if not product and near is None:  # Dec 30: "rebuild this line" is the one by the player, built vertical (Steve's rule); it
             # once took "the last line I built" 950 m away and rebuilt that one flat, twice.
             self._assign(Order(bot, "rebuild the ore line by you as a tower (smelters on floor 1, a hallway on each floor)",
@@ -424,17 +466,56 @@ class Crew:
         """'tear down this screw line': the nearest line a bot built (within 150 m of the player), as a plan to agree
         to; its pieces and what they hold come back, and the items go into storage (Steve: "tearing down and
         rebuilding factories in the name of efficiency" is part of the game)."""
+        if tidy.CLEAN_RE.search(text):  # "clean up any machines that are not essential" (Dec 31)
+            found = tidy.idle(self._call)
+            if not found:
+                self.say(bot, "Every machine and every empty box has a belt on it, so nothing is clearly unused. Name what you want gone.")
+                return True
+            steps = [advisor.Step(what, "clean_up", {"spots": spots}) for what, spots in tidy.groups(found)]
+            self.pending[bot] = advisor.Plan("the cleanup", steps=steps)
+            self.say(bot, "No belt touches these, so they do nothing: " + "; ".join(f"{k}) {s.text}" for k, s in enumerate(steps, 1))
+                     + ". Which should I take down? The parts go into the containers. Say the numbers, all or none.")
+            return True
+        cut = assembly.REMOVE_RE.match(text.strip())
+        if cut:
+            last = assembly.last_cell() if cut.group(1) else None
+            lines = self.lines.all() if self.lines else []
+            if cut.group(1) and lines and (not last or lines[-1]["id"] / 1000 > last["time"]):
+                n = lines[-1]["node"]  # a whole line is newer than any cell
+                return self._teardown(bot, f"tear down this line at {n['x']:.0f}, {n['y']:.0f}", m)
+            me = last or self._call("get_player_state").get("positionMeters") or {"x": 0, "y": 0, "z": 0}
+            said = (cut.group(2) or "").strip()
+            product = assembly.product_for(f"build {said}") if said else None
+            cell = assembly.cell_at(self._call, me["x"], me["y"], me["z"], 2.0 if last else 150.0, product) if product or not said else None
+            if not cell:
+                self.say(bot, "I don't see an Assembler with only its own boxes within 150 m of you, so I'm leaving everything standing.")
+                return True
+            a = cell["assembler"]
+            step = advisor.Step(f"Take down the {cell['product']} Assembler at ({a['x']:.0f}, {a['y']:.0f}), its {len(cell['boxes'])} boxes and "
+                                f"{len(cell['belts'])} belts, and put it all into the containers", "remove_cell", {"at": [a["x"], a["y"], a["z"]]})
+            self.pending[bot] = advisor.Plan(f"the {cell['product']} Assembler", steps=[step])
+            self.say(bot, f"1) {step.text}. Say \"{bot}, do it\" or \"{bot}, no\".")
+            return True
         spot = re.search(r"\s+at\s*\(?\s*(-?\d+(?:\.\d+)?)\s*[, ]\s*(-?\d+(?:\.\d+)?)\s*\)?\s*$", text.strip())
         r = TEARDOWN_RE.match(text.strip()[:spot.start()] if spot else text.strip())
         if not r or self.lines is None:
             return False
-        product = line_product(r.group(1)) if r.group(1) else None
+        name = re.sub(r"\s*\b(?:line|setup|factory|last|nearest|old)\b", "", r.group(1) or "", flags=re.I).strip()
+        product = line_product(name) if name else None
+        if name and not product:  # Dec 31: "the screw line" wasn't understood and the nearest line, plates, was offered
+            self.say(bot, f"I have no {name} line on my list of lines I built, so I'm leaving everything standing.")
+            return True
         # "... at (-1667, -266)": that line; otherwise the one nearest the player.
         me = ({"x": float(spot.group(1)), "y": float(spot.group(2))} if spot else
               self._call("get_player_state").get("positionMeters", {"x": 0, "y": 0}))
         line = self.lines.nearest(me["x"], me["y"], product=product, within_m=150)
         if not line:
-            self.say(bot, "I only tear down lines I built, and none is within 150 m of you.")
+            self.say(bot, f"I only tear down lines I built, and no {product + ' line' if product else 'line of mine'} is within 150 m of you.")
+            return True
+        standing = still_there(self._call, line)
+        if len(standing) < 0.8 * len(line["pieces"]):  # replaced since (a tower on the same node may use its Miner)
+            self.say(bot, f"Most of the {line['product']} line I built at ({line['node']['x']:.0f}, {line['node']['y']:.0f}) is already gone, "
+                          "so I'm leaving what's there.")
             return True
         if built_onto(self._call, line):
             self.say(bot, f"You've built onto the {line['product']} line here (its container feeds something), so "
@@ -527,13 +608,29 @@ class Crew:
                 if not steps:
                     self.say(bot, "OK, I'll leave that to you.")
                 else:
-                    self._assign(Order(bot, f"the plan for {plan.goal}", m["sender"], m["id"], steps=steps))
+                    if spots := [x for s in steps if s.tool == "clean_up" for x in s.args["spots"]]:  # one job, one save
+                        steps = [s for s in steps if s.tool != "clean_up"] + [advisor.Step("the cleanup", "clean_up", {"spots": spots})]
+                    self._assign(Order(bot, f"the plan for {plan.goal}", m["sender"], m["id"], steps=steps, agreed=True))
                 return True
         t = text.strip()
         if plan is None and advisor.pick(t, advisor.Plan("")) is not None:
             # "do it" / "yes" / "no" with nothing suggested: never let the model guess what "it" is.
             self.say(bot, "I don't have a plan waiting (I forget plans when I restart). Ask me "
                           f'"{bot}, what should I do next?" or "{bot}, rebuild that line" first.')
+            return True
+        load = ask.deliver(self._call, t)
+        if load:  # "transfer the automated wiring to the space elevator" (Dec 31)
+            if "error" in load:
+                self.say(bot, load["error"])
+            else:
+                self._assign(Order(bot, f"put {load['item'] or 'the parts it needs'} in the Space Elevator", m["sender"], m["id"],
+                                   steps=[advisor.Step("the parts into the Space Elevator", "elevator_pay", load)]))
+            return True
+        give = ask.want(self._call, t)
+        if give:  # "give me all that automated wiring", "I need 500 concrete" with 8,000 in the depot (Dec 31)
+            (item, n), = give.items()
+            self._assign(Order(bot, f"bring you {n} {item} from the containers", m["sender"], m["id"],
+                               steps=[advisor.Step(f"{n} {item} into your inventory", "bring_items", {"items": give})]))
             return True
         ms = goals.named(t, self._call)
         if ms is not None:  # "I need all the resources for the current milestone in my inventory" (Dec 31)
@@ -549,6 +646,22 @@ class Crew:
         if goals.WIRING_RE.search(t):
             self._assign(Order(bot, "start Automated Wiring in tower 2", m["sender"], m["id"],
                                steps=[advisor.Step("Automated Wiring in tower 2", "start_wiring", {})]))
+            return True
+        if goals.REVIEW_RE.search(t) and not upgrade.parse(t) and not EFFICIENT_RE.search(t):  # "reconfigure all factories"
+            lines, nxt = goals.review(self._call)
+            for ln in lines:
+                self.say(bot, ln)
+            if nxt:
+                self.pending[bot] = nxt
+                self.say(bot, "What I'd do: " + "; ".join(f"{k}) {s.text}" for k, s in enumerate(nxt.steps, 1)) + ". Say the numbers, all or none.")
+            return True
+        if goals.PHASE_RE.search(t):  # "help build the next phase of the factories" (Dec 31)
+            lines, nxt = goals.phase(self._call)
+            for ln in lines:
+                self.say(bot, ln)
+            if nxt:
+                self.pending[bot] = nxt
+                self.say(bot, " ".join(f"{k}) {s.text}." for k, s in enumerate(nxt.steps, 1)) + f' Say "{bot}, do it", "{bot}, do 1" or "{bot}, no".')
             return True
         if goals.POWER_RE.search(t):
             self.say(bot, goals.power_text(self._call))
@@ -695,12 +808,64 @@ class Crew:
         m = BUILD_PATTERN_RE.match(text.strip())
         return self.patterns.get(m.group(1)) if m else None
 
+    def _hold(self, bot: str, order: Order, text: str) -> None:
+        self.waiting[bot] = order
+        self.say(bot, text)
+
+    def _read_back(self, bot: str, low: str) -> bool:
+        """The answer to a job that was read back. Anything but a yes or no drops it and is taken as a new order."""
+        order = self.waiting.pop(bot, None)
+        if order and low in advisor.YES:
+            order.agreed = True
+            self._assign(order)
+            return True
+        if order and low in advisor.NO:
+            self.say(bot, "OK, I won't. Tell me in other words what you'd like.")
+            return True
+        return False
+
+    def _answers(self, m: dict[str, Any]) -> str | None:
+        """The bot whose open question a line without a name answers; None: ordinary chat."""
+        low = _strip_punct(m["text"].lower())
+        for bot, at in sorted(self.open.items(), key=lambda x: -x[1]):
+            if time.monotonic() - at > OPEN_S or (self.talking and m["sender"] != self.talking):
+                continue
+            plan, options = self.pending.get(bot), self.choices.get(bot)
+            asks = bot in self.waiting or bot in self.meant or bot in self.asked or bool(options)
+            if (asks and low in advisor.YES | advisor.NO or plan and advisor.pick(low, plan) is not None
+                    or options and gate.option(low, options) or bot in self.asked and low.isdigit()):
+                return bot
+        return None
+
+    def _setting(self, bot: str, text: str) -> bool:
+        """'stop asking' / 'ask me first'."""
+        on = True if gate.ON_RE.match(text.strip()) else False if gate.OFF_RE.match(text.strip()) else None
+        if on is None:
+            return False
+        self.confirm = on
+        gate.save(on)
+        self.say(bot, "OK, I'll say what I understood and wait for your yes before I build, take down or move anything." if on else
+                 f"OK, I'll start jobs right away. I still list what I'd take down first. Say \"{bot}, ask me first\" to change it back.")
+        return True
+
     def _assign(self, order: Order) -> None:
         if order.bot is None:
             free = [w for w in self.workers.values() if w.current is None and w.jobs.empty()]
             w = free[0] if free else min(self.workers.values(), key=lambda w: w.jobs.qsize())
             order.bot = w.name
         w = self.workers[order.bot]
+        if not order.agreed and not order.think:
+            for words in {self.words.get(w.name, ""), order.words} - {""}:
+                if why := gate.mismatch(words, order):
+                    self.say(w.name, why)
+                    return
+            if self.confirm and (gate.needs_yes(order) or not order.steps):  # without steps: a slab, a saved pattern
+                text, go = gate.echo(self._call, w.name, order)
+                if go:
+                    self._hold(w.name, order, text)
+                else:
+                    self.say(w.name, text)
+                return
         if w.current is not None or not w.jobs.empty():
             self.say(w.name, f"Queued after my current job: {order.text}")
         w.jobs.put(order)
@@ -729,12 +894,16 @@ class Crew:
                                             "teardown_line": self._teardown_job(agent._game_json),
                                             "build_line": self._line_job(w.name, agent._wait, agent._game_json),
                                             "put_away": lambda args, c=agent._game_json: storage.put_away(c, args.get("keep")),
-                                            "assembler_cell": lambda args, c=agent._game_json: assembly.build_cell(c, args["product"]),
-                                            "elevator_cell": lambda args, c=agent._game_json: assembly.elevator_cell(c, args["product"]),
+                                            "assembler_cell": lambda args, c=agent._game_json: assembly.remember(assembly.build_cell(c, args["product"])),
+                                            "elevator_cell": lambda args, c=agent._game_json: assembly.remember(assembly.elevator_cell(c, args["product"])),
                                             "tower": lambda args, c=agent._game_json: tower.rebuild(c, tuple(args["near"])),
                                             "efficient": lambda args, c=agent._game_json: factory.efficient(c, tuple(args["near"]), args["product"]),
                                             "milestone_parts": lambda args, c=agent._game_json: goals.fetch_parts(c, args["name"]),
                                             "upgrade_pieces": lambda args, c=agent._game_json: upgrade.run(c, args["what"], args["tier"], args["all"], args["at"], fitted=args["fit"]),
+                                            "bring_items": lambda args, c=agent._game_json: ask.bring(c, args["items"]),
+                                            "elevator_pay": lambda args, c=agent._game_json: ask.pay(c, args["item"], args.get("count")),
+                                            "remove_cell": lambda args, c=agent._game_json: assembly.remove_cell(c, *args["at"]),
+                                            "clean_up": lambda args, c=agent._game_json: tidy.clean(c, args["spots"]),
                                             "start_wiring": lambda args, c=agent._game_json: goals.wiring(c),
                                             "refill_towers": lambda args, c=agent._game_json: boxfed.refill(c, int(args["keep"])),
                                             "build_factory": lambda args, c=agent._game_json: tools_mod.build_factory(c, args),
@@ -823,6 +992,7 @@ class Crew:
         if not self.workers:
             return
         bot = next(iter(self.workers))
+        busy = self.open.get(bot, -OPEN_S) > time.monotonic() - OPEN_S
         msgs, plan = self.progress.check(self._call, bot, self.lines.all() if self.lines is not None else None)
         if any("Unlocked:" in x and goals.WIRING in x for x in msgs):  # the tower for it has been waiting (Dec 31)
             r = goals.wiring(self._call)
@@ -832,7 +1002,8 @@ class Crew:
             msgs = [*msgs, q]
         for m in msgs:
             self.say(bot, m)
-        if plan and bot not in self.pending and bot not in self.meant:
+        if plan and not busy and not any(bot in x for x in (self.pending, self.meant, self.waiting, self.choices)):
+            self.talking = ""
             self.pending[bot] = plan
             msg = plan.message(bot)
             while msg:

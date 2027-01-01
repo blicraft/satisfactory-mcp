@@ -20,6 +20,7 @@
 #include "FGHealthComponent.h"
 #include "Buildables/FGBuildable.h"
 #include "Buildables/FGBuildableStorage.h"
+#include "Buildables/FGBuildableSpaceElevator.h"
 #include "Buildables/FGBuildableGeneratorFuel.h"
 #include "FGInventoryComponent.h"
 #include "FGRecipe.h"
@@ -48,6 +49,7 @@
 #include "Buildables/FGBuildableConveyorBelt.h"
 #include "Buildables/FGBuildableConveyorBase.h"
 #include "Buildables/FGBuildableConveyorLift.h"
+#include "AbstractInstanceManager.h"
 #include "Hologram/FGWireHologram.h"
 #include "Hologram/FGResourceExtractorHologram.h"
 #include "Hologram/FGConveyorLiftHologram.h"
@@ -593,6 +595,15 @@ namespace
 					{
 						AActor* A = O.GetActor();
 						if (!A || A == Belt) continue;
+						// Most buildings are drawn as instances of one shared actor: ask it whose this one is. Dec 31: the
+						// Blood clip checker found no foundation where this said "foundation/wall": it was lifts, mergers and poles.
+						if (AAbstractInstanceManager* AIM = Cast<AAbstractInstanceManager>(A))
+						{
+							FInstanceHandle Handle;
+							AActor* Owner = AIM->ResolveOverlap(O, Handle) ? AAbstractInstanceManager::GetOwnerByHandle(Handle) : nullptr;
+							if (Owner == Belt) continue;
+							if (Owner && Owner->IsA(AFGBuildable::StaticClass())) A = Owner;
+						}
 						if (Ends.Contains(A) && (D < 300.0f || D > Len - 300.0f)) continue;
 						FString Name = A->GetClass()->GetName();
 						if (A->IsA(APawn::StaticClass()) || Name.Contains(TEXT("Hologram")) || Name.Contains(TEXT("Character"))) continue;
@@ -642,6 +653,63 @@ namespace
 			Root->SetNumberField(TEXT("belts"), Belts);
 			Root->SetNumberField(TEXT("clipping"), Clipping);
 			Root->SetArrayField(TEXT("items"), Out);
+			Result = FinishJson(Root);
+		});
+		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
+	}
+
+	// Dec 31, Steve: "transfer the automated wiring to the space elevator". Pays the current phase from the player's
+	// inventory with the Elevator's own drop-in function, which takes only what the phase still needs.
+	FMcpToolResult ToolElevatorPay(const TSharedPtr<FJsonObject>& Args)
+	{
+		FString Item;
+		Args->TryGetStringField(TEXT("item"), Item);
+		UWorld* World = GetGameWorld();
+		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
+		FString Result;
+		RunOnGameThread([&World, &Item, &Result]()
+		{
+			TSharedRef<FJsonObject> Root = MakeShared<FJsonObject>();
+			APlayerController* PC = World->GetFirstPlayerController();
+			AFGCharacterPlayer* Char = PC ? Cast<AFGCharacterPlayer>(PC->GetPawn()) : nullptr;
+			UFGInventoryComponent* Inv = Char ? Char->GetInventory() : nullptr;
+			AFGGamePhaseManager* PM = AFGGamePhaseManager::Get(World);
+			AFGBuildableSpaceElevator* Elevator = nullptr;
+			for (TActorIterator<AFGBuildableSpaceElevator> It(World); It; ++It)
+			{
+				if (IsValid(*It)) { Elevator = *It; break; }
+			}
+			const TCHAR* Why = !Inv ? TEXT("no player inventory") : !Elevator ? TEXT("there's no Space Elevator built yet")
+				: (!PM || !PM->GetTargetGamePhase()) ? TEXT("the Space Elevator isn't working toward a phase right now") : nullptr;
+			if (Why)
+			{
+				Root->SetStringField(TEXT("error"), Why);
+				Result = FinishJson(Root);
+				return;
+			}
+			TSharedRef<FJsonObject> Paid = MakeShared<FJsonObject>();
+			TArray<FRemainingPhaseCost> Rem;
+			PM->GetRemainingPhaseCosts(Rem);
+			for (const FRemainingPhaseCost& C : Rem)
+			{
+				if (!C.ItemClass || C.RemainingCost <= 0) continue;
+				const FString Name = UFGItemDescriptor::GetItemName(C.ItemClass).ToString();
+				if (!Item.IsEmpty() && !Name.Equals(Item, ESearchCase::IgnoreCase)) continue;
+				const int32 Before = Inv->GetNumItems(C.ItemClass);
+				int32 Left = C.RemainingCost;
+				for (int32 i = 0; i < Inv->GetSizeLinear() && Left > 0; ++i)
+				{
+					FInventoryStack Stack;
+					if (!Inv->GetStackFromIndex(i, Stack) || !Stack.HasItems() || Stack.Item.GetItemClass() != C.ItemClass) continue;
+					const int32 Had = Inv->GetNumItems(C.ItemClass);
+					Elevator->PayOffFromInventory(Inv, i);
+					Left -= Had - Inv->GetNumItems(C.ItemClass);
+				}
+				const int32 Moved = Before - Inv->GetNumItems(C.ItemClass);
+				if (Moved > 0) Paid->SetNumberField(Name, Moved);
+			}
+			Root->SetObjectField(TEXT("paid"), Paid);
+			Root->SetBoolField(TEXT("ready"), Elevator->IsReadyToUpgrade());
 			Result = FinishJson(Root);
 		});
 		return Result.IsEmpty() ? FMcpToolResult{true, TEXT("{\"error\":\"game thread timeout\"}")} : FMcpToolResult{false, Result};
@@ -2146,12 +2214,14 @@ namespace
 
 	FMcpToolResult ToolConveyorNetwork(const TSharedPtr<FJsonObject>& Args)
 	{
+		bool bShape = false;
+		Args->TryGetBoolField(TEXT("shape"), bShape);
 		// Dec 31, Steve: "upgrade all belts to their most efficient speed". Read-only: every building with a belt port,
 		// what it makes and takes a minute at its clock, and every belt run between two of them, piece by piece.
 		UWorld* World = GetGameWorld();
 		if (!World) return {true, TEXT("{\"error\":\"no active game world\"}")};
 		FString Result;
-		RunOnGameThread([&World, &Result]()
+		RunOnGameThread([&World, bShape, &Result]()
 		{
 			TMap<AFGBuildable*, int32> Ids;
 			TArray<AFGBuildable*> List;
@@ -2227,6 +2297,21 @@ namespace
 						if (!CB) break;
 						TSharedRef<FJsonObject> PJ = MakeShared<FJsonObject>();
 						Put(PJ, CB);
+						AFGBuildableConveyorBelt* AsBelt = Cast<AFGBuildableConveyorBelt>(CB);
+						if (USplineComponent* Sp = bShape && AsBelt ? AsBelt->GetSplineComponent() : nullptr)
+						{
+							TArray<TSharedPtr<FJsonValue>> Pts;
+							const float Len = Sp->GetSplineLength();
+							const int32 Steps = FMath::Max(1, FMath::CeilToInt(Len / 50.0f));
+							for (int32 i = 0; i <= Steps; ++i)
+							{
+								const FVector V = Sp->GetLocationAtDistanceAlongSpline(Len * i / Steps, ESplineCoordinateSpace::World);
+								TArray<TSharedPtr<FJsonValue>> Pt;
+								for (double Q : { V.X, V.Y, V.Z }) Pt.Add(MakeShared<FJsonValueNumber>(FMath::RoundToDouble(Q) / 100.0));
+								Pts.Add(MakeShared<FJsonValueArray>(Pt));
+							}
+							PJ->SetArrayField(TEXT("points"), Pts);
+						}
 						Pieces.Add(MakeShared<FJsonValueObject>(PJ));
 						UFGFactoryConnectionComponent* Far = (P == CB->GetConnection0()) ? CB->GetConnection1() : CB->GetConnection0();
 						P = Far ? Far->GetConnection() : nullptr;
@@ -5949,7 +6034,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"find_buildables","description":"Find buildables by class-name substring and/or radius around a point (meters). Args: name (string), near_x/near_y/near_z (numbers), radius_m (default 100), limit (default 50).","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
 	{"name":"get_player_inventory","description":"Player inventory: item display names and counts, total slots.","inputSchema":{"type":"object","properties":{}}},
 	{"name":"find_clipping","description":"Read-only: belts that clip anything (other belts, machines, lifts, poles, foundations, walls, the ground), found by testing a belt-sized box every 0.5 m along each belt (not the 1.2 m at each end). Args: x, y (meters, default 0,0), radius_m (default 150), limit (default 60). Returns belts, clipping, items [{x,y,z (belt start), lengthM, firstHit, clipsWith}].","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"radius_m":{"type":"number"},"limit":{"type":"integer"}}}},
-	{"name":"conveyor_network","description":"Read-only: every building with a belt port (nodes: class, x, y, z, clock, paused, makes and takes per minute, storage) and every belt run between two of them (links: from and to as node numbers, to -1 when it ends loose, pieces: the belts and lifts in order). No args.","inputSchema":{"type":"object","properties":{}}},
+	{"name":"conveyor_network","description":"Read-only: every building with a belt port (nodes: class, x, y, z, clock, paused, makes and takes per minute, storage) and every belt run between two of them (links: from and to as node numbers, to -1 when it ends loose, pieces: the belts and lifts in order). shape (bool): each belt piece also gets points, its real path every 0.5 m as [x, y, z].","inputSchema":{"type":"object","properties":{"shape":{"type":"boolean"}}}},
 	{"name":"upgrade","description":"Replace a belt, lift, pipe or Miner in place with a better one, like aiming the build gun at it: same shape, its items and connections kept, the old piece refunded, the new one paid from the player's inventory. The old piece only goes once the new one stands. Args: x, y, z (meters, the old piece's spot as find_buildables gives it), query (the better piece, e.g. 'Conveyor Belt Mk.2', 'Miner Mk.2'), name (optional class filter for the old piece), radius_m (default 1), dry_run. Returns built, cost, refunded, connectionsBefore/After.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"query":{"type":"string"},"name":{"type":"string"},"radius_m":{"type":"number"},"dry_run":{"type":"boolean"}},"required":["x","y","z","query"]}},
 	{"name":"set_clock","description":"Set one machine's clock speed (its potential slider), like the game's own: 1-100% needs nothing, above 100% needs Power Shards and is clamped to what its shards allow. Underclock a machine that's short of input so it runs all the time at the same output. Args: x, y, z (meters, the machine's spot), percent, radius_m (default 1). Takes effect when its current cycle ends.","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"percent":{"type":"number"},"radius_m":{"type":"number"}},"required":["x","y","z","percent"]}},
 	{"name":"set_paused","description":"Pause (or resume) every production machine (smelters, constructors, assemblers...) within radius_m of x,y,z (meters), like the machine's own standby switch. Args: x, y, z, radius_m (default 20), paused (default true).","inputSchema":{"type":"object","properties":{"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"radius_m":{"type":"number"},"paused":{"type":"boolean"}},"required":["x","y","z"]}},
@@ -5966,6 +6051,7 @@ FString FMcpTools::GetToolsListJson()
 	{"name":"move_buildable","description":"Move the nearest buildable whose class contains 'name' (from near_x/y/z within radius_m) to x,y,z. Useful for relocating stasis-parked buildables. Args: name, near_x,near_y,near_z, radius_m, x,y,z.","inputSchema":{"type":"object","properties":{"name":{"type":"string"},"near_x":{"type":"number"},"near_y":{"type":"number"},"near_z":{"type":"number"},"radius_m":{"type":"number"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"}},"required":["name","x","y","z"]}},
 )json";
 	static const TCHAR* ToolsJsonA2 = LR"json(
+	{"name":"elevator_pay","description":"Put project parts from the player's inventory into the Space Elevator, like dropping them in by hand: only what the current phase still needs. Args: item (exact name; default every part it needs). Returns paid {item: count} and ready.","inputSchema":{"type":"object","properties":{"item":{"type":"string"}}}},
 	{"name":"set_phase","description":"Set the game phase (legit advanced game rule, unlocks research trees up to that phase). Args: index (0-based phase number).","inputSchema":{"type":"object","properties":{"index":{"type":"integer"}},"required":["index"]}},
 	{"name":"give_item","description":"Give items to the player inventory (or nearest storage at storage_x/y/z). Args: item (display name like 'Steel Ingot' or class), count (default 1, max 10000), optional storage_x/storage_y/storage_z.","inputSchema":{"type":"object","properties":{"item":{"type":"string"},"count":{"type":"integer"},"storage_x":{"type":"number"},"storage_y":{"type":"number"},"storage_z":{"type":"number"}},"required":["item"]}},
 	{"name":"build","description":"Build through the game's hologram pipeline exactly like a player: recipe match -> hologram placement/snapping/ground adjust -> game validates (clearance, floor, materials) -> Construct. Consumes cost from player inventory. Args: query (product display name or class substring, e.g. 'Smelter', 'Foundation'), x,y,z (meters), yaw (deg), grid (number: snap x,y to world-grid cell centers, use 8 for foundations), flat_z (number meters: force the whole piece onto one absolute Z plane, level floors over uneven terrain), top_z (Conveyor Lift: absolute height in meters of the lift's other end, the build gun's second click; at a free belt end or port the lift snaps onto it, and from an output with a lower top_z it carries items down), snap (bool, default true: splitters/mergers snap onto the nearest belt; false places one on the floor), dry_run (bool: run full placement+validation, report valid/reasons WITHOUT constructing).","inputSchema":{"type":"object","properties":{"query":{"type":"string"},"x":{"type":"number"},"y":{"type":"number"},"z":{"type":"number"},"yaw":{"type":"number"},"grid":{"type":"number"},"flat_z":{"type":"number"},"top_z":{"type":"number"},"snap":{"type":"boolean"},"top_turn":{"type":"number","description":"conveyor lift: turn its top opening by this many degrees (180 = back the other way)"},"at_z":{"type":"boolean","description":"aim from 3 m above z instead of 30 m: place on a chosen floor of a multi-floor building (a floor or tree higher up is ignored)"},"dry_run":{"type":"boolean"}},"required":["query","x","y","z"]}},
@@ -6136,6 +6222,10 @@ FMcpToolResult FMcpTools::Call(const FString& ToolName, const FString& ParamsJso
 	if (ToolName == TEXT("upgrade"))
 	{
 		return ToolUpgrade(Args);
+	}
+	if (ToolName == TEXT("elevator_pay"))
+	{
+		return ToolElevatorPay(Args);
 	}
 	if (ToolName == TEXT("set_clock"))
 	{

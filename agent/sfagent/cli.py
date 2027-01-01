@@ -109,6 +109,7 @@ def _cmd_run(args) -> int:
 
 
 def _cmd_crew(args) -> int:
+    from . import gate
     from .crew import Crew
     from .llm import LiteLLMChat
 
@@ -126,6 +127,7 @@ def _cmd_crew(args) -> int:
                 reconnect=lambda: ToolRouter(_servers(args)),
                 agent_kwargs={"creative": not args.survival, "allow": set(args.allow), "max_steps": args.max_steps,
                               "log_path": args.log, "toolset": args.tools})
+    crew.confirm = gate.load()
     crew.ensure_bots()
     print(f"crew ready: {', '.join(models)}. Talk to them in game chat, e.g. \"{next(iter(models))}, build an iron ingot line\".")
     try:

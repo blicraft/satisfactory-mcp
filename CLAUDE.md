@@ -186,6 +186,40 @@ An AI bot for Satisfactory that works with any LLM.
   "yes". A ready-made job that fails gets a second AI look that suggests what to do. ADDING AN ORDER: add it to understand.KNOWN too
   (a test checks the rules take every one). Encased Industrial Beam line from the depot: boxfed EIB, built at (-1044, -1316).
   A machine that shows no power right after building: check worldTimeSeconds, the game may be paused.
+- Clip checks (Dec 31): `agent/scripts/clip_check.py TOKENFILE` runs every belt's real path (mod tool conveyor_network, shape=true)
+  through the Blood checker (tools/belt-clips) and the mod's find_clipping, in seconds. Most buildings are drawn as instances of one
+  shared actor: find_clipping called them all "foundation/wall" until it asked the instance manager (ResolveOverlap) whose they are.
+- Reinforced Iron Plate tower re-routed (Dec 31), no clips left in it; `agent/scripts/rip_reroute.py` has the pieces to do it (take down,
+  build, put back). Steve: make changes while he plays, and go with the recommended option without waiting for him.
+  How to lay a floor so nothing crosses: join each row's outputs in mergers right beside the machines, not at the hallway; split off
+  what passes a floor BEFORE its splitter row, and lift it straight past floors that don't use it; lift tops face the deck
+  (top_turn 90), never the next lift; nest the top floor's inputs (westmost lift to the farthest port). factory.py still builds the old
+  way. An old belt goes back exactly with build_belt's DEFAULT mode + allow_clip (curve mode is refused); a lift goes back only once the
+  belts around it are off, and there is no allow_clip for lifts. Prove both before a teardown, and stop at the first failed restore.
+- Rusty's chat of Dec 31 -> `sfagent/ask.py`, no model: "give me all that automated wiring" / "I need 500 concrete" (from any container on
+  the map when that many are there), "how's the X line going?" (and why it stopped), "how many X do we have?". A box that feeds a machine is
+  never stock (ask.feeding). goals.wiring fills tower 2's Wire and Cable boxes and says so when it can't.
+- Space Elevator hand-over (Dec 31): "transfer the automated wiring to the space elevator" built a Smart Plating cell, because
+  assembly.ELEVATOR_RE took any mention of both. Now it needs a build word, and builds nothing the phase doesn't need. Handing parts
+  over = ask.deliver/pay -> mod tool elevator_pay (installed Jan 1; tested: 5 Versatile Framework paid from the inventory. It takes
+  ALL the player carries of a part, up to what the phase needs). "remove the smart plating assembler" / "remove the last line you built" -> assembly.remove_cell: only an Assembler
+  alone with its own boxes; everything goes into the containers. Such cells are not in lines.json. The mod's tool list is split into
+  string pieces: a piece over 16 KB doesn't compile (C2026).
+- Elevator phase 3 (Dec 31: Versatile Framework 2500, Modular Engine 500, Adaptive Control Unit 100): "help build the next phase" ->
+  goals.phase, no model: what it still needs, what's locked, the next towers as a plan. Frames are the bottleneck, not framework
+  machines. Built from the depot: Modular Frames out of stored RIP (boxfed MF_RIP, (-1084, -1164), 6/min, ~1500) and Motors (boxfed
+  Motor, (-992, -1252), 2.5/min, ~350; its pipes come from tower 2's full, self-refilling pipe box). The RIP tower (-1552, -440) is
+  paused for its 83 MW while 5,000+ RIP are in stock. Way on: Oil Processing -> Industrial Manufacturing (Modular Engine, ACU).
+- "clean up what is not essential" -> `sfagent/tidy.py`: only machines and empty boxes no belt touches, listed first, each checked again.
+  LESSON: compare places from two mod tools with ask._at, never plain round(): z 0.5 vs 0.4999 made a full box look empty.
+  After taking something down save again: a restart once loaded the save from before it.
+- Asking before acting (Dec 31, Steve: on by default) -> `sfagent/gate.py`, no model. Every job passes Crew._assign: (1) gate.mismatch
+  compares the player's own words with the job (another part, or a build for "put X in Y") and refuses; (2) gate.echo says what was
+  understood, where and the rough cost, and waits for a yes. Fetching to the inventory and questions aren't asked about. "stop asking" /
+  "ask me first" switches it (~/.sfagent/confirm.json). Vague orders ("clean up", "reconfigure all factories", "next phase") look first
+  and give a numbered list. "yes" to an A-or-B question asks again. While a question is open (5 min) the same player can answer without
+  "Rusty". Crew.confirm is False in scripts and tests; only `sfagent crew` turns it on. ADDING A JOB: if it changes the world, add its
+  tool to gate.CHANGES (and gate.BUILDS if it makes a part). Never fall back to "the nearest line" when a named one isn't found.
 - YouTube is for grounding only, from transcripts Steve saves himself. No
   downloading or scraping of YouTube.
 

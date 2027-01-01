@@ -14,7 +14,7 @@ import re
 from pathlib import Path
 from typing import Any, Callable
 
-from . import factory, power, tower
+from . import ask, factory, power, tower
 from .factory import _free, _near
 from .tower import CELL, FLOOR_H, Frame
 
@@ -22,6 +22,7 @@ Call = Callable[..., dict[str, Any]]
 
 RIP = "Reinforced Iron Plate"
 EIB = "Encased Industrial Beam"
+MF_RIP = "Modular Frame From Plates"
 # stages: (product, its box-fed inputs, clock %). A stage's other input is the stage before it. need: per product.
 SPECS: dict[str, dict[str, Any]] = {
     # 5 RIP/min feeds 3.3 MF/min, one MF Assembler makes 2: the RIP one runs at 60% (less power, same output)
@@ -32,8 +33,15 @@ SPECS: dict[str, dict[str, Any]] = {
     # Dec 31: for Miner Mk.2 (10 each) and the next milestones; max leaves Steel Beams for Mk.3 belts
     EIB: {"stages": [(EIB, ["Steel Beam", "Concrete"], 100)], "need": {"Steel Beam": 3, "Concrete": 6}, "rate": 6.0, "max": 600},
     RIP: {"stages": [(RIP, ["Iron Plate", "Screws"], 100)], "need": {"Iron Plate": 6, "Screws": 12}, "rate": 5.0},
+    # Dec 31 (elevator phase 3): 5,771 RIP in stock and both framework towers out of Modular Frames
+    MF_RIP: {"stages": [("Modular Frame", [RIP, "Iron Rod"], 100)], "need": {RIP: 1.5, "Iron Rod": 6}, "rate": 2.0, "max": 1500},
+    # a Stator Assembler makes 5/min, a Motor one wants 10: it runs at 50%. 350 cover the tier 5-6 milestones on the way to
+    # Modular Engines. also: a full box that feeds something but is refilled by its own line: {item: (where, how many stay)}
+    "Motor": {"stages": [("Stator", ["Steel Pipe", "Wire"], 100), ("Motor", ["Rotor"], 50)],
+              "need": {"Steel Pipe": 6, "Wire": 16, "Rotor": 2}, "rate": 2.5, "max": 350,
+              "also": {"Steel Pipe": ((-1085.0, -470.0, 224.0), 1500)}},
 }
-STACK = {"Iron Plate": 200, "Screws": 500, "Iron Rod": 200, "Modular Frame": 50, "Copper Ingot": 100, "Copper Sheet": 200, "Steel Beam": 200, "Concrete": 500}
+STACK = {"Wire": 500, "Cable": 200, "Iron Plate": 200, "Screws": 500, "Iron Rod": 200, "Modular Frame": 50, "Copper Ingot": 100, "Copper Sheet": 200, "Steel Beam": 200, "Concrete": 500, RIP: 100, "Rotor": 100, "Steel Pipe": 200}
 SLOTS = 24
 MAX_FLOORS, HOURS = 3, 5.0
 NV = 3  # tiles are 8 m: a floor is 64 x 24 m
@@ -54,6 +62,11 @@ def product_of(text: str) -> str | None:
     if re.search(r"\b(?:build|make|need|want|produce)\b.*\bencased (?:industrial )?beams?\b", text, re.I) \
             and not re.search(r"\b(?:inventory|pockets?)\b", text, re.I):
         return EIB
+    if re.search(r"\b(?:build|make|need|want|produce)\b.*\b(?<!turbo )motors?\b.*\b(?:line|tower|production|factory|depot|storage|containers?|stock)\b", text, re.I) \
+            and not re.search(r"\b(?:inventory|pockets?)\b", text, re.I):
+        return "Motor"
+    if re.search(r"\b(?:build|make|produce)\b.*\bmodular frames?\b.*\b(?:from|using|out of|with)\b.*\b(?:reinforced|rips?|plates?)\b", text, re.I):
+        return MF_RIP
     m = ORDER_RE.search(text)
     if not m or re.search(r"\b(?:inventory|pockets?)\b", text, re.I):
         return None
@@ -83,7 +96,7 @@ def amounts(product: str, have: dict[str, int], floors: int) -> tuple[int, dict[
     need = SPECS[product]["need"]
     n = min(min(have.get(i, 0) // floors, SLOTS * STACK[i]) // k for i, k in need.items())
     n = min(n, SPECS[product].get("max", n * floors) // floors)
-    return n, {i: n * k for i, k in need.items()}
+    return int(n), {i: int(n * k) for i, k in need.items()}
 
 
 def floors_for(product: str, have: dict[str, int]) -> int:
@@ -181,6 +194,9 @@ def build(call: Call, product: str, near: tuple[float, float], src_r: float = 48
     boxes = [m for m in call("list_storages", near_x=near[0], near_y=near[1], near_z=0.0, radius_m=2500, limit=200).get("storages", [])]
     if not boxes:
         return {"error": "I see no storage containers with anything in them within 2.5 km"}
+    # Dec 31: it picked the last beam line's own input boxes as the depot and said "0 Steel Beam, 0 Concrete"
+    fed = ask.feeding(ask._net(call))
+    boxes = [b for b in boxes if ask._at(b) not in fed] or boxes
     d = depot(boxes, spec["need"])
     pile = [b for b in boxes if math.dist((b["x"], b["y"]), (d["x"], d["y"])) < 25]
     zs = [b["z"] for b in pile]  # Dec 31: a fixed 48 m sphere missed the top 12 boxes (685 Modular Frames in one)
@@ -194,6 +210,11 @@ def build(call: Call, product: str, near: tuple[float, float], src_r: float = 48
             if n := stock(call, at, 2.5).get(i, 0):  # not a box that feeds a machine
                 have[i], where[i] = n, (at, 2.5)
                 break
+    for i, (at, stay) in spec.get("also", {}).items():
+        full = sum(int(e["count"]) for st in call("list_storages", near_x=at[0], near_y=at[1], near_z=at[2], radius_m=2.5, limit=3).get("storages", [])
+                   for e in st.get("items", []) if e["item"] == i) - stay
+        if full > have.get(i, 0):
+            have[i], where[i] = full, (at, 2.5)
     floors = floors_for(product, have)
     each, fill = amounts(product, have, floors)
     if each < 10:
